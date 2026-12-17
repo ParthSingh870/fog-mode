@@ -1,4 +1,4 @@
-import type { JourneyStatus, RiskLevel } from '../types';
+import type { JourneyStatus, MissedCertainty, RiskLevel } from '../types';
 
 export const POLLING_CONFIG = {
   /** Base polling intervals (minutes) by time-to-interchange bucket */
@@ -22,6 +22,7 @@ export interface ComputePollingInput {
   nowIso: string;
   interchangeTargetIso?: string;
   riskLevel: RiskLevel;
+  missedCertainty?: MissedCertainty;
   journeyStatus: JourneyStatus;
   usableRemaining?: number;
   effectiveLimit?: number;
@@ -59,7 +60,10 @@ function addMinutesIst(baseMs: number, minutes: number): string {
  * Stops monitoring (`shouldMonitor: false`) when journey is completed/stopped or MISSED.
  */
 export function computeAdaptivePolling(input: ComputePollingInput): PollingScheduleResult {
-  if (input.journeyStatus !== 'ACTIVE' || input.riskLevel === 'MISSED') {
+  const isConfirmedMissed =
+    input.riskLevel === 'MISSED' && input.missedCertainty !== 'ESTIMATED';
+
+  if (input.journeyStatus !== 'ACTIVE' || isConfirmedMissed) {
     return {
       shouldMonitor: false,
       baseIntervalMinutes: null,
@@ -75,7 +79,11 @@ export function computeAdaptivePolling(input: ComputePollingInput): PollingSched
 
   let baseIntervalMinutes: number = POLLING_CONFIG.thirtyToSixtyMinutes;
 
-  if (input.riskLevel === 'AT_RISK' || input.riskLevel === 'CRITICAL') {
+  if (
+    input.riskLevel === 'AT_RISK' ||
+    input.riskLevel === 'CRITICAL' ||
+    (input.riskLevel === 'MISSED' && input.missedCertainty === 'ESTIMATED')
+  ) {
     baseIntervalMinutes = POLLING_CONFIG.highRiskOrCloseMinutes;
   } else if (input.interchangeTargetIso) {
     const targetMs = Date.parse(input.interchangeTargetIso);

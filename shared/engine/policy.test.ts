@@ -1,0 +1,1283 @@
+import { describe, expect, it } from 'vitest';
+import type { AckRecord, AlertState, RiskEvaluation, RiskLevel } from '../types';
+import { decide, POLICY_CONFIG } from './index';
+
+const CREATED_AT = '2026-12-17T10:00:00+05:30';
+const SCHED_A = '2026-12-17T16:48:00+05:30';
+const SCHED_B = '2026-12-17T17:30:00+05:30';
+
+function emptyAlertState(): AlertState {
+  return {
+    confirmedLevel: 'UNKNOWN',
+    pendingCount: 0,
+    lastFreshKey: '',
+    reminders: 0,
+  };
+}
+
+function makeEval(params: {
+  level: RiskLevel;
+  now: string;
+  srcA?: string;
+  srcB?: string;
+  missedCertainty?: 'CONFIRMED' | 'ESTIMATED';
+  stale?: boolean;
+  etdB?: string;
+  reasons?: RiskEvaluation['reasons'];
+}): RiskEvaluation {
+  return {
+    level: params.level,
+    missedCertainty: params.missedCertainty,
+    etaA: { at: '2026-12-17T16:50:00+05:30', provenance: 'observed' },
+    etdB: { at: params.etdB ?? SCHED_B, provenance: 'predicted' },
+    scheduledArrivalA: SCHED_A,
+    scheduledDepartureB: SCHED_B,
+    sourceUpdatedAtA: params.srcA,
+    sourceUpdatedAtB: params.srcB,
+    reasons: params.reasons ?? [],
+    dataLabel: 'SIMULATED',
+    evaluatedAt: params.now,
+    stale: params.stale ?? false,
+  };
+}
+
+function stepPolicy(params: {
+  state: AlertState;
+  level: RiskLevel;
+  now: string;
+  src: string;
+  ack?: AckRecord | null;
+  hasDelivered?: boolean;
+  criticalDeliveredAt?: string;
+  missedCertainty?: 'CONFIRMED' | 'ESTIMATED';
+  stale?: boolean;
+  etdB?: string;
+  reasons?: RiskEvaluation['reasons'];
+}) {
+  return decide({
+    previousState: params.state,
+    evaluation: makeEval({
+      level: params.level,
+      now: params.now,
+      srcA: params.src,
+      srcB: params.src,
+      missedCertainty: params.missedCertainty,
+      stale: params.stale,
+      etdB: params.etdB,
+      reasons: params.reasons,
+    }),
+    sourceUpdatedAtA: params.src,
+    sourceUpdatedAtB: params.src,
+    now: params.now,
+    journeyStatus: 'ACTIVE',
+    journeyCreatedAt: CREATED_AT,
+    scheduledArrivalA: SCHED_A,
+    scheduledDepartureB: SCHED_B,
+    expectedDepartureB: params.etdB ?? SCHED_B,
+    interchangeTargetIso: '2026-12-17T16:50:00+05:30',
+    ack: params.ack ?? null,
+    hasDeliveredAlertInEpisode: params.hasDelivered,
+    criticalDeliveredAt: params.criticalDeliveredAt,
+  });
+}
+
+describe('shared/engine decide() (Phase 4A pure alert policy)', () => {
+  it('establishes initial SAFE baseline silently without incrementing watch confirmation', () => {
+    const d1 = stepPolicy({
+      state: emptyAlertState(),
+      level: 'SAFE',
+      now: '2026-12-17T16:00:00+05:30',
+      src: '2026-12-17T16:00:00+05:30',
+    });
+    expect(d1.shouldNotify).toBe(false);
+    expect(d1.reason).toBe('INITIAL_BASELINE_SAFE');
+    expect(d1.nextState.confirmedLevel).toBe('SAFE');
+    expect(d1.nextState.pendingWatchCount).toBe(0);
+
+    const d2 = stepPolicy({
+      state: d1.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T16:02:00+05:30',
+      src: '2026-12-17T16:02:00+05:30',
+    });
+    expect(d2.shouldNotify).toBe(false);
+    expect(d2.nextState.confirmedLevel).toBe('SAFE');
+    expect(d2.nextState.pendingWatchCount).toBe(1);
+  });
+
+  it('requires two consecutive fresh WATCH evaluations before notifying', () => {
+    let state = stepPolicy({
+      state: emptyAlertState(),
+      level: 'SAFE',
+      now: '2026-12-17T16:00:00+05:30',
+      src: '2026-12-17T16:00:00+05:30',
+    }).nextState;
+
+    const w1 = stepPolicy({
+      state,
+      level: 'WATCH',
+      now: '2026-12-17T16:02:00+05:30',
+      src: '2026-12-17T16:02:00+05:30',
+    });
+    expect(w1.shouldNotify).toBe(false);
+    expect(w1.reason).toBe('AWAITING_SECOND_FRESH_CONFIRMATION');
+    expect(w1.nextState.pendingWatchCount).toBe(1);
+    expect(w1.nextState.episodeActive).toBeFalsy();
+    state = w1.nextState;
+
+    const w2 = stepPolicy({
+      state,
+      level: 'WATCH',
+      now: '2026-12-17T16:04:00+05:30',
+      src: '2026-12-17T16:04:00+05:30',
+    });
+    expect(w2.shouldNotify).toBe(true);
+    expect(w2.alertKind).toBe('ESCALATION');
+    expect(w2.notifyLevel).toBe('WATCH');
+    expect(w2.episodeKey).toBe('ep_1');
+    expect(w2.notificationKey).toBe('ESCALATION:ep_1:WATCH:1');
+    expect(w2.nextState.confirmedLevel).toBe('WATCH');
+    expect(w2.nextState.episodeActive).toBe(true);
+  });
+
+  it('never counts repeated cached reads (unchanged sourceUpdatedAt) toward confirmation or recovery', () => {
+    let state = stepPolicy({
+      state: emptyAlertState(),
+      level: 'SAFE',
+      now: '2026-12-17T16:00:00+05:30',
+      src: '2026-12-17T16:00:00+05:30',
+    }).nextState;
+
+    state = stepPolicy({
+      state,
+      level: 'WATCH',
+      now: '2026-12-17T16:02:00+05:30',
+      src: '2026-12-17T16:02:00+05:30',
+    }).nextState;
+
+    const cached = stepPolicy({
+      state,
+      level: 'WATCH',
+      now: '2026-12-17T16:03:00+05:30',
+      src: '2026-12-17T16:02:00+05:30', // UNCHANGED!
+    });
+    expect(cached.isFreshUpdate).toBe(false);
+    expect(cached.shouldNotify).toBe(false);
+    expect(cached.reason).toBe('CACHED_READ_NO_CONFIRMATION');
+    expect(cached.nextState.pendingWatchCount).toBe(1);
+
+    // Also test recovery cached non-counting
+    state = stepPolicy({
+      state: cached.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T16:04:00+05:30',
+      src: '2026-12-17T16:04:00+05:30',
+    }).nextState;
+
+    const rec1 = stepPolicy({
+      state,
+      level: 'SAFE',
+      now: '2026-12-17T16:06:00+05:30',
+      src: '2026-12-17T16:06:00+05:30',
+      hasDelivered: true,
+    });
+    expect(rec1.shouldNotify).toBe(false);
+    expect(rec1.nextState.pendingRecoveryCount).toBe(1);
+
+    const recCached = stepPolicy({
+      state: rec1.nextState,
+      level: 'SAFE',
+      now: '2026-12-17T16:07:00+05:30',
+      src: '2026-12-17T16:06:00+05:30', // UNCHANGED!
+      hasDelivered: true,
+    });
+    expect(recCached.shouldNotify).toBe(false);
+    expect(recCached.reason).toBe('CACHED_READ_NO_RECOVERY');
+    expect(recCached.nextState.pendingRecoveryCount).toBe(1);
+  });
+
+  it('rejects out-of-order older sourceUpdatedAt regressions', () => {
+    const d1 = stepPolicy({
+      state: emptyAlertState(),
+      level: 'WATCH',
+      now: '2026-12-17T16:05:00+05:30',
+      src: '2026-12-17T16:05:00+05:30',
+    });
+    expect(d1.isFreshUpdate).toBe(true);
+
+    const regressed = stepPolicy({
+      state: d1.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T16:06:00+05:30',
+      src: '2026-12-17T16:04:00+05:30', // older!
+    });
+    expect(regressed.isFreshUpdate).toBe(false);
+    expect(regressed.shouldNotify).toBe(false);
+    expect(regressed.nextState.pendingWatchCount).toBe(1);
+  });
+
+  it('handles mixed sequence SAFE -> WATCH -> AT_RISK without counting WATCH as AT_RISK tick 1', () => {
+    let state = stepPolicy({
+      state: emptyAlertState(),
+      level: 'SAFE',
+      now: '2026-12-17T16:00:00+05:30',
+      src: '2026-12-17T16:00:00+05:30',
+    }).nextState;
+
+    const s1 = stepPolicy({
+      state,
+      level: 'WATCH',
+      now: '2026-12-17T16:02:00+05:30',
+      src: '2026-12-17T16:02:00+05:30',
+    });
+    expect(s1.shouldNotify).toBe(false);
+    state = s1.nextState;
+
+    // 2nd evaluation is AT_RISK: confirms WATCH + opens ep_1, and sets pendingAtRiskCount = 1
+    const s2 = stepPolicy({
+      state,
+      level: 'AT_RISK',
+      now: '2026-12-17T16:04:00+05:30',
+      src: '2026-12-17T16:04:00+05:30',
+    });
+    expect(s2.shouldNotify).toBe(true);
+    expect(s2.notifyLevel).toBe('WATCH');
+    expect(s2.reason).toBe('WATCH_CONFIRMED_WITH_AT_RISK_SECOND_TICK');
+    expect(s2.nextState.confirmedLevel).toBe('WATCH');
+    expect(s2.nextState.pendingAtRiskCount).toBe(1);
+    state = s2.nextState;
+
+    // 3rd evaluation (AT_RISK #2) confirms AT_RISK
+    const s3 = stepPolicy({
+      state,
+      level: 'AT_RISK',
+      now: '2026-12-17T16:06:00+05:30',
+      src: '2026-12-17T16:06:00+05:30',
+    });
+    expect(s3.shouldNotify).toBe(true);
+    expect(s3.notifyLevel).toBe('AT_RISK');
+    expect(s3.episodeKey).toBe('ep_1');
+    expect(s3.notificationKey).toBe('ESCALATION:ep_1:AT_RISK:2');
+  });
+
+  it('resets pending WATCH streak on WATCH -> SAFE -> WATCH and skips directly to CRITICAL on WATCH -> CRITICAL', () => {
+    let state = stepPolicy({
+      state: emptyAlertState(),
+      level: 'SAFE',
+      now: '2026-12-17T16:00:00+05:30',
+      src: '2026-12-17T16:00:00+05:30',
+    }).nextState;
+
+    state = stepPolicy({
+      state,
+      level: 'WATCH',
+      now: '2026-12-17T16:02:00+05:30',
+      src: '2026-12-17T16:02:00+05:30',
+    }).nextState;
+    expect(state.pendingWatchCount).toBe(1);
+
+    const safeInterrupt = stepPolicy({
+      state,
+      level: 'SAFE',
+      now: '2026-12-17T16:04:00+05:30',
+      src: '2026-12-17T16:04:00+05:30',
+    });
+    expect(safeInterrupt.shouldNotify).toBe(false);
+    expect(safeInterrupt.nextState.pendingWatchCount).toBe(0);
+
+    const watchAgain = stepPolicy({
+      state: safeInterrupt.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T16:06:00+05:30',
+      src: '2026-12-17T16:06:00+05:30',
+    });
+    expect(watchAgain.shouldNotify).toBe(false);
+    expect(watchAgain.nextState.pendingWatchCount).toBe(1);
+
+    // Next evaluation jumps to CRITICAL -> immediate notification (no WATCH delay!)
+    const crit = stepPolicy({
+      state: watchAgain.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:08:00+05:30',
+      src: '2026-12-17T16:08:00+05:30',
+    });
+    expect(crit.shouldNotify).toBe(true);
+    expect(crit.notifyLevel).toBe('CRITICAL');
+    expect(crit.nextState.confirmedLevel).toBe('CRITICAL');
+    expect(crit.episodeKey).toBe('ep_1');
+  });
+
+  it('requires 2 fresh evaluations for AT_RISK -> WATCH step-down without sending recovery notice', () => {
+    let state: AlertState = {
+      confirmedLevel: 'CRITICAL',
+      pendingCount: 0,
+      lastFreshKey: '2026-12-17T10:30:00.000Z|2026-12-17T10:30:00.000Z',
+      lastSourceUpdatedAtA: '2026-12-17T10:30:00.000Z',
+      lastSourceUpdatedAtB: '2026-12-17T10:30:00.000Z',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      escalationSeq: 1,
+      channelNotifiedInEpisode: true,
+      reminders: 0,
+    };
+
+    const step1 = stepPolicy({
+      state,
+      level: 'WATCH',
+      now: '2026-12-17T16:05:00+05:30',
+      src: '2026-12-17T16:05:00+05:30',
+      hasDelivered: true,
+    });
+    expect(step1.shouldNotify).toBe(false);
+    expect(step1.nextState.confirmedLevel).toBe('CRITICAL');
+    expect(step1.nextState.pendingRecoveryCount).toBe(1);
+
+    const step2 = stepPolicy({
+      state: step1.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T16:07:00+05:30',
+      src: '2026-12-17T16:07:00+05:30',
+      hasDelivered: true,
+    });
+    expect(step2.shouldNotify).toBe(false);
+    expect(step2.reason).toBe('CONFIRMED_INTERMEDIATE_STEP_DOWN_NO_NOTIFY');
+    expect(step2.nextState.confirmedLevel).toBe('WATCH');
+    expect(step2.nextState.episodeActive).toBe(true);
+  });
+
+  it('sends RECOVERY only when confirmed to SAFE and a prior channel alert was delivered, then enables ep_2', () => {
+    // 1) No prior channel delivery -> silent closure
+    let silentState: AlertState = {
+      confirmedLevel: 'WATCH',
+      pendingCount: 0,
+      lastSourceUpdatedAtA: '2026-12-17T10:30:00.000Z',
+      lastSourceUpdatedAtB: '2026-12-17T10:30:00.000Z',
+      lastFreshKey: '',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      reminders: 0,
+    };
+    silentState = stepPolicy({
+      state: silentState,
+      level: 'SAFE',
+      now: '2026-12-17T16:05:00+05:30',
+      src: '2026-12-17T16:05:00+05:30',
+      hasDelivered: false,
+    }).nextState;
+    const silentRec = stepPolicy({
+      state: silentState,
+      level: 'SAFE',
+      now: '2026-12-17T16:07:00+05:30',
+      src: '2026-12-17T16:07:00+05:30',
+      hasDelivered: false,
+    });
+    expect(silentRec.shouldNotify).toBe(false);
+    expect(silentRec.nextState.episodeActive).toBe(false);
+
+    // 2) With prior channel delivery -> RECOVERY alert emitted, then ep_2 starts on next deterioration
+    let activeState: AlertState = {
+      confirmedLevel: 'AT_RISK',
+      pendingCount: 0,
+      lastSourceUpdatedAtA: '2026-12-17T10:30:00.000Z',
+      lastSourceUpdatedAtB: '2026-12-17T10:30:00.000Z',
+      lastFreshKey: '',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      escalationSeq: 2,
+      channelNotifiedInEpisode: true,
+      reminders: 0,
+    };
+    activeState = stepPolicy({
+      state: activeState,
+      level: 'SAFE',
+      now: '2026-12-17T16:05:00+05:30',
+      src: '2026-12-17T16:05:00+05:30',
+      hasDelivered: true,
+    }).nextState;
+    const rec = stepPolicy({
+      state: activeState,
+      level: 'SAFE',
+      now: '2026-12-17T16:07:00+05:30',
+      src: '2026-12-17T16:07:00+05:30',
+      hasDelivered: true,
+    });
+    expect(rec.shouldNotify).toBe(true);
+    expect(rec.alertKind).toBe('RECOVERY');
+    expect(rec.notificationKey).toBe('RECOVERY:ep_1:SAFE');
+    expect(rec.nextState.episodeActive).toBe(false);
+
+    // Deterioration after recovery starts ep_2
+    const ep2Tick1 = stepPolicy({
+      state: rec.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T16:09:00+05:30',
+      src: '2026-12-17T16:09:00+05:30',
+    });
+    const ep2Tick2 = stepPolicy({
+      state: ep2Tick1.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T16:11:00+05:30',
+      src: '2026-12-17T16:11:00+05:30',
+    });
+    expect(ep2Tick2.shouldNotify).toBe(true);
+    expect(ep2Tick2.episodeKey).toBe('ep_2');
+    expect(ep2Tick2.notificationKey).toBe('ESCALATION:ep_2:WATCH:1');
+  });
+
+  it('enforces 15-minute cooldown per level on boundary oscillation while bypassing cooldown on escalation', () => {
+    let state = stepPolicy({
+      state: emptyAlertState(),
+      level: 'SAFE',
+      now: '2026-12-17T16:00:00+05:30',
+      src: '2026-12-17T16:00:00+05:30',
+    }).nextState;
+
+    state = stepPolicy({
+      state,
+      level: 'WATCH',
+      now: '2026-12-17T16:02:00+05:30',
+      src: '2026-12-17T16:02:00+05:30',
+    }).nextState;
+    const watchConfirm = stepPolicy({
+      state,
+      level: 'WATCH',
+      now: '2026-12-17T16:04:00+05:30',
+      src: '2026-12-17T16:04:00+05:30',
+    });
+    expect(watchConfirm.shouldNotify).toBe(true);
+    state = watchConfirm.nextState;
+
+    // Immediate escalation to AT_RISK bypasses WATCH cooldown within 15 minutes
+    state = stepPolicy({
+      state,
+      level: 'AT_RISK',
+      now: '2026-12-17T16:06:00+05:30',
+      src: '2026-12-17T16:06:00+05:30',
+    }).nextState;
+    const atRiskConfirm = stepPolicy({
+      state,
+      level: 'AT_RISK',
+      now: '2026-12-17T16:08:00+05:30',
+      src: '2026-12-17T16:08:00+05:30',
+    });
+    expect(atRiskConfirm.shouldNotify).toBe(true);
+    state = atRiskConfirm.nextState;
+
+    // Silent step-down to WATCH, then re-escalate to AT_RISK within 15 minutes -> suppressed by AT_RISK cooldown!
+    state = stepPolicy({
+      state,
+      level: 'WATCH',
+      now: '2026-12-17T16:10:00+05:30',
+      src: '2026-12-17T16:10:00+05:30',
+    }).nextState;
+    state = stepPolicy({
+      state,
+      level: 'WATCH',
+      now: '2026-12-17T16:12:00+05:30',
+      src: '2026-12-17T16:12:00+05:30',
+    }).nextState;
+    expect(state.confirmedLevel).toBe('WATCH');
+
+    state = stepPolicy({
+      state,
+      level: 'AT_RISK',
+      now: '2026-12-17T16:14:00+05:30',
+      src: '2026-12-17T16:14:00+05:30',
+    }).nextState;
+    const suppressedOsc = stepPolicy({
+      state,
+      level: 'AT_RISK',
+      now: '2026-12-17T16:16:00+05:30', // only 8 min since 16:08 AT_RISK alert (< 15 min)
+      src: '2026-12-17T16:16:00+05:30',
+    });
+    expect(suppressedOsc.shouldNotify).toBe(false);
+    expect(suppressedOsc.reason).toBe('AT_RISK_COOLDOWN_ACTIVE');
+  });
+
+  it('triggers CRITICAL reminders at +5m and +10m anchored on criticalDeliveredAt and stops at 2', () => {
+    let state: AlertState = {
+      confirmedLevel: 'CRITICAL',
+      pendingCount: 0,
+      lastFreshKey: '2026-12-17T10:30:00.000Z|2026-12-17T10:30:00.000Z',
+      lastSourceUpdatedAtA: '2026-12-17T10:30:00.000Z',
+      lastSourceUpdatedAtB: '2026-12-17T10:30:00.000Z',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      escalationSeq: 1,
+      reminders: 0,
+    };
+    const deliveredAt = '2026-12-17T16:00:00+05:30';
+
+    // Before 5m -> no reminder
+    const before = stepPolicy({
+      state,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:04:59+05:30',
+      src: '2026-12-17T16:00:00+05:30',
+      criticalDeliveredAt: deliveredAt,
+    });
+    expect(before.shouldNotify).toBe(false);
+
+    // At +5m (even with cached unchanged sourceUpdatedAt) -> Reminder #1
+    const rem1 = stepPolicy({
+      state: before.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:05:00+05:30',
+      src: '2026-12-17T16:00:00+05:30',
+      criticalDeliveredAt: deliveredAt,
+    });
+    expect(rem1.shouldNotify).toBe(true);
+    expect(rem1.alertKind).toBe('REMINDER');
+    expect(rem1.reminderNumber).toBe(1);
+    expect(rem1.notificationKey).toBe('REMINDER:ep_1:CRITICAL:1');
+
+    // At +10m -> Reminder #2
+    const rem2 = stepPolicy({
+      state: rem1.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:10:00+05:30',
+      src: '2026-12-17T16:00:00+05:30',
+      criticalDeliveredAt: deliveredAt,
+    });
+    expect(rem2.shouldNotify).toBe(true);
+    expect(rem2.reminderNumber).toBe(2);
+    expect(rem2.notificationKey).toBe('REMINDER:ep_1:CRITICAL:2');
+
+    // At +20m -> no 3rd reminder
+    const rem3 = stepPolicy({
+      state: rem2.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:20:00+05:30',
+      src: '2026-12-17T16:00:00+05:30',
+      criticalDeliveredAt: deliveredAt,
+    });
+    expect(rem3.shouldNotify).toBe(false);
+    expect(rem3.reason).toBe('CRITICAL_REMINDERS_EXHAUSTED');
+  });
+
+  it('suppresses equal/lower severity and reminders on ACK while allowing higher escalation & MISSED_CONFIRMED', () => {
+    let state: AlertState = {
+      confirmedLevel: 'WATCH',
+      pendingCount: 0,
+      lastSourceUpdatedAtA: '2026-12-17T10:30:00.000Z',
+      lastSourceUpdatedAtB: '2026-12-17T10:30:00.000Z',
+      lastFreshKey: '',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      escalationSeq: 1,
+      reminders: 0,
+    };
+
+    const ackWatch: AckRecord = {
+      journeyId: 'j1',
+      ackedLevel: 'WATCH',
+      ackedEpisodeId: 'ep_1',
+      ackedAt: '2026-12-17T16:03:00+05:30',
+      ackVersion: 1,
+      updatedAt: '2026-12-17T16:03:00+05:30',
+    };
+
+    // Escalation to CRITICAL > acked WATCH -> MUST notify!
+    const crit = stepPolicy({
+      state,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:05:00+05:30',
+      src: '2026-12-17T16:05:00+05:30',
+      ack: ackWatch,
+    });
+    expect(crit.shouldNotify).toBe(true);
+    expect(crit.notifyLevel).toBe('CRITICAL');
+
+    // Now ACK CRITICAL -> reminder suppressed, yet MISSED_CONFIRMED STILL bypasses ACK and closes journey
+    const ackCrit: AckRecord = {
+      ...ackWatch,
+      ackedLevel: 'CRITICAL',
+      ackVersion: 2,
+    };
+    const remSuppressed = stepPolicy({
+      state: crit.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:12:00+05:30',
+      src: '2026-12-17T16:12:00+05:30',
+      ack: ackCrit,
+      criticalDeliveredAt: '2026-12-17T16:05:00+05:30',
+    });
+    expect(remSuppressed.shouldNotify).toBe(false);
+    expect(remSuppressed.reason).toBe('CRITICAL_REMINDER_SUPPRESSED_BY_ACK');
+
+    const missedConf = stepPolicy({
+      state: remSuppressed.nextState,
+      level: 'MISSED',
+      missedCertainty: 'CONFIRMED',
+      now: '2026-12-17T17:40:00+05:30',
+      src: '2026-12-17T17:40:00+05:30',
+      ack: ackCrit,
+    });
+    expect(missedConf.shouldNotify).toBe(true);
+    expect(missedConf.alertKind).toBe('MISSED_CONFIRMED');
+    expect(missedConf.closeStatus).toBe('RESOLVED_MISSED_CONFIRMED');
+  });
+
+  it('keeps journey ACTIVE on MISSED_ESTIMATED, later notifies MISSED_CONFIRMED, or emits ESTIMATED_MISSED_CLEARED if disproved', () => {
+    const est = stepPolicy({
+      state: emptyAlertState(),
+      level: 'MISSED',
+      missedCertainty: 'ESTIMATED',
+      now: '2026-12-17T17:32:00+05:30',
+      src: '2026-12-17T17:32:00+05:30',
+    });
+    expect(est.shouldNotify).toBe(true);
+    expect(est.alertKind).toBe('MISSED_ESTIMATED');
+    expect(est.closeStatus).toBeUndefined();
+    expect(est.notificationKey).toBe('MISSED_ESTIMATED:ep_1:MISSED');
+
+    // Repeated MISSED_ESTIMATED does not spam
+    const estDup = stepPolicy({
+      state: est.nextState,
+      level: 'MISSED',
+      missedCertainty: 'ESTIMATED',
+      now: '2026-12-17T17:34:00+05:30',
+      src: '2026-12-17T17:34:00+05:30',
+    });
+    expect(estDup.shouldNotify).toBe(false);
+
+    // Scenario A: Confirmed missed later -> distinct notification + resolves journey
+    const conf = stepPolicy({
+      state: est.nextState,
+      level: 'MISSED',
+      missedCertainty: 'CONFIRMED',
+      now: '2026-12-17T17:42:00+05:30',
+      src: '2026-12-17T17:42:00+05:30',
+    });
+    expect(conf.shouldNotify).toBe(true);
+    expect(conf.alertKind).toBe('MISSED_CONFIRMED');
+    expect(conf.notificationKey).toBe('MISSED_CONFIRMED:ep_1:MISSED');
+    expect(conf.closeStatus).toBe('RESOLVED_MISSED_CONFIRMED');
+
+    // Scenario B: Disproved by fresh non-missed data -> ESTIMATED_MISSED_CLEARED
+    const cleared = stepPolicy({
+      state: est.nextState,
+      level: 'AT_RISK',
+      now: '2026-12-17T17:36:00+05:30',
+      src: '2026-12-17T17:36:00+05:30',
+    });
+    expect(cleared.shouldNotify).toBe(true);
+    expect(cleared.alertKind).toBe('ESTIMATED_MISSED_CLEARED');
+  });
+
+  it('preserves confirmedLevel across UNKNOWN, gates UNKNOWN_NOTICE, and expires to COMPLETED_OUTCOME_UNKNOWN after +180m', () => {
+    const watchState: AlertState = {
+      confirmedLevel: 'WATCH',
+      pendingCount: 2,
+      pendingAtRiskCount: 1,
+      lastSourceUpdatedAtA: '2026-12-17T10:30:00.000Z',
+      lastSourceUpdatedAtB: '2026-12-17T10:30:00.000Z',
+      lastFreshKey: '',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      reminders: 0,
+    };
+
+    const unk1 = stepPolicy({
+      state: watchState,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:10:00+05:30',
+      src: '2026-12-17T10:30:00+05:30',
+    });
+    expect(unk1.shouldNotify).toBe(true);
+    expect(unk1.alertKind).toBe('UNKNOWN_NOTICE');
+    expect(unk1.nextState.confirmedLevel).toBe('WATCH');
+    expect(unk1.nextState.pendingAtRiskCount).toBe(0);
+
+    // Second UNKNOWN in same outage does not spam UNKNOWN_NOTICE
+    const unk2 = stepPolicy({
+      state: unk1.nextState,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:12:00+05:30',
+      src: '2026-12-17T10:30:00+05:30',
+    });
+    expect(unk2.shouldNotify).toBe(false);
+
+    // Monitoring window deadline: delayed expectedDepartureB = 18:00 + 180 min = 21:00
+    const beforeDeadline = stepPolicy({
+      state: watchState,
+      level: 'UNKNOWN',
+      now: '2026-12-17T20:59:00+05:30',
+      src: '2026-12-17T18:00:00+05:30',
+      etdB: '2026-12-17T18:00:00+05:30',
+    });
+    expect(beforeDeadline.closeStatus).toBeUndefined();
+
+    const atDeadline = stepPolicy({
+      state: watchState,
+      level: 'UNKNOWN',
+      now: '2026-12-17T21:00:00+05:30',
+      src: '2026-12-17T18:00:00+05:30',
+      etdB: '2026-12-17T18:00:00+05:30',
+    });
+    expect(atDeadline.closeStatus).toBe('COMPLETED_OUTCOME_UNKNOWN');
+    expect(atDeadline.shouldNotify).toBe(false);
+    expect(POLICY_CONFIG.maxMonitoringWindowAfterDepartureMinutes).toBe(180);
+  });
+
+  it('uses 48h fallback deadline when schedule absent, ignores non-ACTIVE journeys, and gates UNKNOWN far in advance at SAFE', () => {
+    // 1. Far in advance (>90m) at SAFE -> no UNKNOWN_NOTICE spam
+    const farUnk = decide({
+      previousState: { ...emptyAlertState(), confirmedLevel: 'SAFE' },
+      evaluation: makeEval({
+        level: 'UNKNOWN',
+        stale: true,
+        now: '2026-12-17T12:00:00+05:30',
+        srcA: '2026-12-17T10:00:00+05:30',
+        srcB: '2026-12-17T10:00:00+05:30',
+      }),
+      now: '2026-12-17T12:00:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: CREATED_AT,
+      interchangeTargetIso: '2026-12-17T16:50:00+05:30',
+    });
+    expect(farUnk.shouldNotify).toBe(false);
+    expect(farUnk.reason).toBe('UNKNOWN_LOW_RISK_FAR_INTERCHANGE');
+
+    // 2. Fallback 48h deadline when neither scheduledDepartureB nor expectedDepartureB exists
+    const noSchedAt48h = decide({
+      previousState: emptyAlertState(),
+      evaluation: {
+        level: 'UNKNOWN',
+        reasons: ['MISSING_ARRIVAL_A'],
+        dataLabel: 'LIVE',
+        evaluatedAt: '2026-12-19T10:00:00+05:30',
+        stale: false,
+      },
+      now: '2026-12-19T10:00:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: CREATED_AT,
+    });
+    expect(noSchedAt48h.closeStatus).toBe('COMPLETED_OUTCOME_UNKNOWN');
+
+    // 3. Non-ACTIVE journey returns no-op without notifications
+    const stopped = decide({
+      previousState: emptyAlertState(),
+      evaluation: makeEval({
+        level: 'CRITICAL',
+        now: '2026-12-17T16:50:00+05:30',
+        srcA: '2026-12-17T16:50:00+05:30',
+        srcB: '2026-12-17T16:50:00+05:30',
+      }),
+      now: '2026-12-17T16:50:00+05:30',
+      journeyStatus: 'STOPPED_BY_USER',
+      journeyCreatedAt: CREATED_AT,
+    });
+    expect(stopped.shouldNotify).toBe(false);
+    expect(stopped.reason).toBe('JOURNEY_NOT_ACTIVE');
+  });
+
+  it('escalates immediately from initial UNKNOWN directly to CRITICAL', () => {
+    const d = stepPolicy({
+      state: emptyAlertState(),
+      level: 'CRITICAL',
+      now: '2026-12-17T16:40:00+05:30',
+      src: '2026-12-17T16:40:00+05:30',
+    });
+    expect(d.shouldNotify).toBe(true);
+    expect(d.alertKind).toBe('ESCALATION');
+    expect(d.notifyLevel).toBe('CRITICAL');
+    expect(d.episodeKey).toBe('ep_1');
+    expect(d.nextState.confirmedLevel).toBe('CRITICAL');
+  });
+
+  it('resets incomplete pending watch/at-risk streak when fresh SAFE arrives', () => {
+    const w1 = stepPolicy({
+      state: emptyAlertState(),
+      level: 'AT_RISK',
+      now: '2026-12-17T16:00:00+05:30',
+      src: '2026-12-17T16:00:00+05:30',
+    });
+    expect(w1.nextState.pendingAtRiskCount).toBe(1);
+    const backSafe = stepPolicy({
+      state: w1.nextState,
+      level: 'SAFE',
+      now: '2026-12-17T16:02:00+05:30',
+      src: '2026-12-17T16:02:00+05:30',
+    });
+    expect(backSafe.shouldNotify).toBe(false);
+    expect(backSafe.nextState.pendingWatchCount).toBe(0);
+    expect(backSafe.nextState.pendingAtRiskCount).toBe(0);
+  });
+
+  it('confirms AT_RISK directly after two consecutive fresh AT_RISK ticks', () => {
+    const a1 = stepPolicy({
+      state: { ...emptyAlertState(), confirmedLevel: 'SAFE' },
+      level: 'AT_RISK',
+      now: '2026-12-17T16:01:00+05:30',
+      src: '2026-12-17T16:01:00+05:30',
+    });
+    expect(a1.shouldNotify).toBe(false);
+    const a2 = stepPolicy({
+      state: a1.nextState,
+      level: 'AT_RISK',
+      now: '2026-12-17T16:03:00+05:30',
+      src: '2026-12-17T16:03:00+05:30',
+    });
+    expect(a2.shouldNotify).toBe(true);
+    expect(a2.notifyLevel).toBe('AT_RISK');
+    expect(a2.reason).toBe('AT_RISK_TWO_FRESH_CONFIRMATIONS');
+  });
+
+  it('triggers CRITICAL time-based escalation even on unchanged cached sourceUpdatedAt', () => {
+    const baseState: AlertState = {
+      confirmedLevel: 'WATCH',
+      pendingCount: 0,
+      lastFreshKey: '',
+      lastSourceUpdatedAtA: '2026-12-17T16:00:00.000Z',
+      lastSourceUpdatedAtB: '2026-12-17T16:00:00.000Z',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      reminders: 0,
+    };
+    const d = stepPolicy({
+      state: baseState,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:25:00+05:30',
+      src: '2026-12-17T16:00:00.000Z',
+    });
+    expect(d.shouldNotify).toBe(true);
+    expect(d.notifyLevel).toBe('CRITICAL');
+    expect(d.reason).toBe('CRITICAL_TIME_BASED_ESCALATION');
+  });
+
+  it('enforces 15-minute cooldown for WATCH re-notification in the same episode', () => {
+    const watchState: AlertState = {
+      confirmedLevel: 'SAFE',
+      pendingCount: 0,
+      pendingWatchCount: 1,
+      lastFreshKey: '',
+      lastSourceUpdatedAtA: '2026-12-17T10:30:00.000Z',
+      lastSourceUpdatedAtB: '2026-12-17T10:30:00.000Z',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      lastNotifiedLevel: 'WATCH',
+      lastCooldownByLevel: { WATCH: '2026-12-17T16:00:00+05:30' },
+      reminders: 0,
+    };
+    const cooled = stepPolicy({
+      state: watchState,
+      level: 'WATCH',
+      now: '2026-12-17T16:10:00+05:30',
+      src: '2026-12-17T16:10:00+05:30',
+    });
+    expect(cooled.shouldNotify).toBe(false);
+    expect(cooled.reason).toBe('WATCH_COOLDOWN_ACTIVE');
+  });
+
+  it('allows AT_RISK notification once 15-minute AT_RISK cooldown expires', () => {
+    const atRiskState: AlertState = {
+      confirmedLevel: 'WATCH',
+      pendingCount: 1,
+      pendingAtRiskCount: 1,
+      lastFreshKey: '',
+      lastSourceUpdatedAtA: '2026-12-17T10:30:00.000Z',
+      lastSourceUpdatedAtB: '2026-12-17T10:30:00.000Z',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      lastNotifiedLevel: 'AT_RISK',
+      lastCooldownByLevel: { AT_RISK: '2026-12-17T16:00:00+05:30' },
+      reminders: 0,
+    };
+    const afterCooldown = stepPolicy({
+      state: atRiskState,
+      level: 'AT_RISK',
+      now: '2026-12-17T16:16:00+05:30',
+      src: '2026-12-17T16:16:00+05:30',
+    });
+    expect(afterCooldown.shouldNotify).toBe(true);
+    expect(afterCooldown.notifyLevel).toBe('AT_RISK');
+  });
+
+  it('suppresses WATCH escalation when episode WATCH or higher is already ACKed', () => {
+    const state: AlertState = {
+      confirmedLevel: 'SAFE',
+      pendingCount: 1,
+      pendingWatchCount: 1,
+      lastFreshKey: '',
+      lastSourceUpdatedAtA: '2026-12-17T10:30:00.000Z',
+      lastSourceUpdatedAtB: '2026-12-17T10:30:00.000Z',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      reminders: 0,
+    };
+    const ack: AckRecord = {
+      journeyId: 'j1',
+      ackedLevel: 'WATCH',
+      ackedEpisodeId: 'ep_1',
+      ackedAt: '2026-12-17T16:05:00+05:30',
+      ackVersion: 1,
+      updatedAt: '2026-12-17T16:05:00+05:30',
+    };
+    const d = stepPolicy({
+      state,
+      level: 'WATCH',
+      now: '2026-12-17T16:10:00+05:30',
+      src: '2026-12-17T16:10:00+05:30',
+      ack,
+    });
+    expect(d.shouldNotify).toBe(false);
+    expect(d.reason).toBe('WATCH_CONFIRMED_SUPPRESSED_BY_ACK');
+  });
+
+  it('does NOT allow AT_RISK ACK to suppress higher CRITICAL escalation', () => {
+    const state: AlertState = {
+      confirmedLevel: 'AT_RISK',
+      pendingCount: 0,
+      lastFreshKey: '',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      reminders: 0,
+    };
+    const ack: AckRecord = {
+      journeyId: 'j1',
+      ackedLevel: 'AT_RISK',
+      ackedEpisodeId: 'ep_1',
+      ackedAt: '2026-12-17T16:05:00+05:30',
+      ackVersion: 1,
+      updatedAt: '2026-12-17T16:05:00+05:30',
+    };
+    const d = stepPolicy({
+      state,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:12:00+05:30',
+      src: '2026-12-17T16:12:00+05:30',
+      ack,
+    });
+    expect(d.shouldNotify).toBe(true);
+    expect(d.notifyLevel).toBe('CRITICAL');
+  });
+
+  it('ignores stale ep_1 ACK once ep_2 opens after SAFE recovery', () => {
+    const recovered: AlertState = {
+      confirmedLevel: 'SAFE',
+      pendingCount: 0,
+      lastFreshKey: '',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: false,
+      reminders: 0,
+    };
+    const oldAck: AckRecord = {
+      journeyId: 'j1',
+      ackedLevel: 'CRITICAL',
+      ackedEpisodeId: 'ep_1',
+      ackedAt: '2026-12-17T16:05:00+05:30',
+      ackVersion: 1,
+      updatedAt: '2026-12-17T16:05:00+05:30',
+    };
+    const d = stepPolicy({
+      state: recovered,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:20:00+05:30',
+      src: '2026-12-17T16:20:00+05:30',
+      ack: oldAck,
+    });
+    expect(d.shouldNotify).toBe(true);
+    expect(d.episodeKey).toBe('ep_2');
+    expect(d.notifyLevel).toBe('CRITICAL');
+  });
+
+  it('delivers CRITICAL reminder #1, reminder #2, and caps at maxCriticalRemindersPerEpisode=2', () => {
+    const critDeliveredAt = '2026-12-17T16:30:00+05:30';
+    let state: AlertState = {
+      confirmedLevel: 'CRITICAL',
+      pendingCount: 0,
+      lastFreshKey: '',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      reminders: 0,
+    };
+
+    const r1 = stepPolicy({
+      state,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:36:00+05:30',
+      src: '2026-12-17T16:36:00+05:30',
+      criticalDeliveredAt: critDeliveredAt,
+    });
+    expect(r1.shouldNotify).toBe(true);
+    expect(r1.reminderNumber).toBe(1);
+    expect(r1.notificationKey).toBe('REMINDER:ep_1:CRITICAL:1');
+    state = r1.nextState;
+
+    const r2 = stepPolicy({
+      state,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:42:00+05:30',
+      src: '2026-12-17T16:42:00+05:30',
+      criticalDeliveredAt: critDeliveredAt,
+    });
+    expect(r2.shouldNotify).toBe(true);
+    expect(r2.reminderNumber).toBe(2);
+    expect(r2.notificationKey).toBe('REMINDER:ep_1:CRITICAL:2');
+    state = r2.nextState;
+
+    const r3 = stepPolicy({
+      state,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:50:00+05:30',
+      src: '2026-12-17T16:50:00+05:30',
+      criticalDeliveredAt: critDeliveredAt,
+    });
+    expect(r3.shouldNotify).toBe(false);
+    expect(r3.reason).toBe('CRITICAL_REMINDERS_EXHAUSTED');
+  });
+
+  it('holds CRITICAL reminders until original delivery timestamp is recorded', () => {
+    const state: AlertState = {
+      confirmedLevel: 'CRITICAL',
+      pendingCount: 0,
+      lastFreshKey: '',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      reminders: 0,
+    };
+    const waiting = stepPolicy({
+      state,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:40:00+05:30',
+      src: '2026-12-17T16:40:00+05:30',
+      criticalDeliveredAt: undefined,
+    });
+    expect(waiting.shouldNotify).toBe(false);
+    expect(waiting.reason).toBe('REMINDER_WAITING_FOR_ORIGINAL_DELIVERY');
+  });
+
+  it('still emits one-time UNKNOWN_NOTICE after CRITICAL is acknowledged (Finding C)', () => {
+    const state: AlertState = {
+      confirmedLevel: 'CRITICAL',
+      pendingCount: 0,
+      lastFreshKey: '',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      reminders: 0,
+    };
+    const ack: AckRecord = {
+      journeyId: 'j1',
+      ackedLevel: 'CRITICAL',
+      ackedEpisodeId: 'ep_1',
+      ackedAt: '2026-12-17T16:25:00+05:30',
+      ackVersion: 1,
+      updatedAt: '2026-12-17T16:25:00+05:30',
+    };
+    const d = stepPolicy({
+      state,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:30:00+05:30',
+      src: '2026-12-17T16:00:00+05:30',
+      ack,
+    });
+    expect(d.shouldNotify).toBe(true);
+    expect(d.alertKind).toBe('UNKNOWN_NOTICE');
+    expect(d.notificationKey).toBe('UNKNOWN:ep_1:1');
+    expect(d.nextState.confirmedLevel).toBe('CRITICAL');
+  });
+
+  it('increments unknownNoticeSeq across distinct outages separated by fresh data', () => {
+    const state: AlertState = {
+      confirmedLevel: 'WATCH',
+      pendingCount: 0,
+      lastFreshKey: '',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      reminders: 0,
+    };
+    const u1 = stepPolicy({
+      state,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:05:00+05:30',
+      src: '2026-12-17T15:00:00+05:30',
+    });
+    expect(u1.notificationKey).toBe('UNKNOWN:ep_1:1');
+
+    const back = stepPolicy({
+      state: u1.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T16:07:00+05:30',
+      src: '2026-12-17T16:07:00+05:30',
+    });
+    expect(back.nextState.unknownNoticeActive).toBe(false);
+
+    const u2 = stepPolicy({
+      state: back.nextState,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:12:00+05:30',
+      src: '2026-12-17T16:07:00+05:30',
+    });
+    expect(u2.shouldNotify).toBe(true);
+    expect(u2.notificationKey).toBe('UNKNOWN:ep_1:2');
+  });
+
+  it('emits UNKNOWN_NOTICE when SAFE is within the 90-minute interchange window', () => {
+    const d = stepPolicy({
+      state: { ...emptyAlertState(), confirmedLevel: 'SAFE' },
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:00:00+05:30',
+      src: '2026-12-17T15:00:00+05:30',
+    });
+    expect(d.shouldNotify).toBe(true);
+    expect(d.alertKind).toBe('UNKNOWN_NOTICE');
+  });
+
+  it('steps down silently from CRITICAL to AT_RISK after 2 fresh evaluations', () => {
+    const critState: AlertState = {
+      confirmedLevel: 'CRITICAL',
+      pendingCount: 0,
+      lastFreshKey: '',
+      lastSourceUpdatedAtA: '2026-12-17T10:30:00.000Z',
+      lastSourceUpdatedAtB: '2026-12-17T10:30:00.000Z',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      reminders: 1,
+    };
+    const r1 = stepPolicy({
+      state: critState,
+      level: 'AT_RISK',
+      now: '2026-12-17T16:10:00+05:30',
+      src: '2026-12-17T16:10:00+05:30',
+      hasDelivered: true,
+    });
+    expect(r1.shouldNotify).toBe(false);
+    expect(r1.nextState.confirmedLevel).toBe('CRITICAL');
+
+    const r2 = stepPolicy({
+      state: r1.nextState,
+      level: 'AT_RISK',
+      now: '2026-12-17T16:12:00+05:30',
+      src: '2026-12-17T16:12:00+05:30',
+      hasDelivered: true,
+    });
+    expect(r2.shouldNotify).toBe(false);
+    expect(r2.reason).toBe('CONFIRMED_INTERMEDIATE_STEP_DOWN_NO_NOTIFY');
+    expect(r2.nextState.confirmedLevel).toBe('AT_RISK');
+    expect(r2.nextState.episodeActive).toBe(true);
+  });
+
+  it('suppresses SAFE recovery message if no prior alert was delivered in the episode', () => {
+    const watchState: AlertState = {
+      confirmedLevel: 'WATCH',
+      pendingCount: 0,
+      lastFreshKey: '',
+      lastSourceUpdatedAtA: '2026-12-17T10:30:00.000Z',
+      lastSourceUpdatedAtB: '2026-12-17T10:30:00.000Z',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      channelNotifiedInEpisode: false,
+      reminders: 0,
+    };
+    const s1 = stepPolicy({
+      state: watchState,
+      level: 'SAFE',
+      now: '2026-12-17T16:10:00+05:30',
+      src: '2026-12-17T16:10:00+05:30',
+      hasDelivered: false,
+    });
+    const s2 = stepPolicy({
+      state: s1.nextState,
+      level: 'SAFE',
+      now: '2026-12-17T16:12:00+05:30',
+      src: '2026-12-17T16:12:00+05:30',
+      hasDelivered: false,
+    });
+    expect(s2.shouldNotify).toBe(false);
+    expect(s2.reason).toBe('CONFIRMED_RECOVERY_TO_SAFE_NO_PRIOR_CHANNEL_ALERT');
+    expect(s2.nextState.episodeActive).toBe(false);
+  });
+
+  it('emits ESTIMATED_MISSED_CLEARED to AT_RISK while keeping episode active', () => {
+    const estState: AlertState = {
+      confirmedLevel: 'MISSED',
+      pendingCount: 0,
+      lastFreshKey: '',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      missedEstimatedNotifiedInEpisode: true,
+      reminders: 0,
+    };
+    const cleared = stepPolicy({
+      state: estState,
+      level: 'AT_RISK',
+      now: '2026-12-17T16:45:00+05:30',
+      src: '2026-12-17T16:45:00+05:30',
+    });
+    expect(cleared.shouldNotify).toBe(true);
+    expect(cleared.alertKind).toBe('ESTIMATED_MISSED_CLEARED');
+    expect(cleared.notifyLevel).toBe('AT_RISK');
+    expect(cleared.nextState.episodeActive).toBe(true);
+    expect(cleared.nextState.confirmedLevel).toBe('AT_RISK');
+    expect(cleared.nextState.missedEstimatedNotifiedInEpisode).toBe(false);
+  });
+
+  it('allows MISSED_CONFIRMED to bypass MISSED ACK and stops repeat notification on duplicate evaluation', () => {
+    const estState: AlertState = {
+      confirmedLevel: 'MISSED',
+      pendingCount: 0,
+      lastFreshKey: '',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      missedEstimatedNotifiedInEpisode: true,
+      reminders: 0,
+    };
+    const ack: AckRecord = {
+      journeyId: 'j1',
+      ackedLevel: 'MISSED',
+      ackedEpisodeId: 'ep_1',
+      ackedAt: '2026-12-17T16:40:00+05:30',
+      ackVersion: 1,
+      updatedAt: '2026-12-17T16:40:00+05:30',
+    };
+    const conf = stepPolicy({
+      state: estState,
+      level: 'MISSED',
+      missedCertainty: 'CONFIRMED',
+      now: '2026-12-17T16:55:00+05:30',
+      src: '2026-12-17T16:55:00+05:30',
+      ack,
+    });
+    expect(conf.shouldNotify).toBe(true);
+    expect(conf.alertKind).toBe('MISSED_CONFIRMED');
+    expect(conf.closeStatus).toBe('RESOLVED_MISSED_CONFIRMED');
+
+    const dup = stepPolicy({
+      state: conf.nextState,
+      level: 'MISSED',
+      missedCertainty: 'CONFIRMED',
+      now: '2026-12-17T16:56:00+05:30',
+      src: '2026-12-17T16:56:00+05:30',
+      ack,
+    });
+    expect(dup.shouldNotify).toBe(false);
+    expect(dup.reason).toBe('MISSED_CONFIRMED_ALREADY_NOTIFIED');
+  });
+});

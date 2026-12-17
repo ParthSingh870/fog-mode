@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  DeleteCommand,
   GetCommand,
   PutCommand,
   QueryCommand,
@@ -11,11 +12,14 @@ import { ENGINE_CONFIG } from '../../shared/engine/config';
 import {
   DEFAULT_BUDGET_LIMIT,
   DEFAULT_RESERVE_FLOOR,
+  type AckRecord,
+  type AckRepo,
   type AlertState,
   type BudgetRepo,
   type BudgetState,
   type CommitTickEvaluationParams,
   type CommitTickEvaluationResult,
+  type DashboardNotificationRecord,
   type DataLabel,
   type Journey,
   type JourneyRepo,
@@ -24,15 +28,21 @@ import {
   type NotificationRepo,
   type RiskEvaluation,
   type RiskHistoryEntry,
+  type RiskLevel,
   type RiskRepo,
   type SnapshotRepo,
+  type TelegramBindingConsumeResult,
+  type TelegramPollerFencing,
+  type TelegramPollerLease,
+  type TelegramRepo,
+  type TelegramUpdateClaimResult,
   type TickDedupeRepo,
   type TrainSnapshot,
   type WatchdogRepo,
   type WatchdogState,
 } from '../../shared/types';
 import type { RepoBundle } from './inMemoryRepo';
-import { toUtcIso } from './timeUtils';
+import { PollerLeaseLostError, toUtcIso } from './timeUtils';
 
 function isConditionalFailure(err: unknown): boolean {
   return (
@@ -99,6 +109,150 @@ function buildBudgetState(params: {
     lastSyncedAt: params.lastSyncedAt,
     isSynced: params.isSynced,
   };
+}
+
+function stripNotificationKeys(item: Record<string, unknown>): NotificationRecord {
+  const {
+    PK: _pk,
+    SK: _sk,
+    entityType: _et,
+    gsi1pk: _g1,
+    gsi1sk: _g2,
+    ...rest
+  } = item;
+  return rest as unknown as NotificationRecord;
+}
+
+const LEVEL_RANK: Record<RiskLevel, number> = {
+  UNKNOWN: -1,
+  SAFE: 0,
+  WATCH: 1,
+  AT_RISK: 2,
+  CRITICAL: 3,
+  MISSED: 4,
+};
+
+function parseEpisodeOrder(episodeId?: string): number {
+  if (!episodeId) return 0;
+  const m = /^ep_(\d+)$/.exec(episodeId.trim());
+  return m ? Number(m[1]) : 0;
+}
+
+export class DynamoAckRepo implements AckRepo {
+  constructor(
+    private readonly doc: DynamoDBDocumentClient,
+    private readonly tableName: string
+  ) {}
+
+  async get(journeyId: string): Promise<AckRecord | null> {
+    const res = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: { PK: journeyPk(journeyId), SK: 'ACK' },
+        ConsistentRead: true,
+      })
+    );
+    if (!res.Item) return null;
+    const { PK: _pk, SK: _sk, entityType: _et, ...rest } = res.Item as Record<string, unknown>;
+    return rest as unknown as AckRecord;
+  }
+
+  async putAck(params: {
+    journeyId: string;
+    ackedLevel: RiskLevel;
+    ackedEpisodeId?: string;
+    ackedNotificationKey?: string;
+    ackedAtIso: string;
+  }): Promise<{ ack: AckRecord; updated: boolean; reason?: string }> {
+    const cleanId = params.journeyId.trim();
+    const updatedUtc = toUtcIso(params.ackedAtIso);
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const existing = await this.get(cleanId);
+      if (!existing) {
+        const record: AckRecord = {
+          journeyId: cleanId,
+          ackedLevel: params.ackedLevel,
+          ackedEpisodeId: params.ackedEpisodeId,
+          ackedNotificationKey: params.ackedNotificationKey,
+          ackedAt: params.ackedAtIso,
+          ackVersion: 1,
+          updatedAt: updatedUtc,
+        };
+        try {
+          await this.doc.send(
+            new PutCommand({
+              TableName: this.tableName,
+              Item: {
+                PK: journeyPk(cleanId),
+                SK: 'ACK',
+                entityType: 'ACK',
+                ...record,
+              },
+              ConditionExpression: 'attribute_not_exists(PK)',
+            })
+          );
+          return { ack: record, updated: true };
+        } catch (err) {
+          if (isConditionalFailure(err)) continue;
+          throw err;
+        }
+      }
+
+      const existingEp = parseEpisodeOrder(existing.ackedEpisodeId);
+      const incomingEp = parseEpisodeOrder(params.ackedEpisodeId);
+      if (existingEp > 0 && incomingEp > 0 && incomingEp < existingEp) {
+        return { ack: existing, updated: false, reason: 'OLDER_EPISODE_ACK_IGNORED' };
+      }
+
+      if (
+        existing.ackedEpisodeId === params.ackedEpisodeId &&
+        LEVEL_RANK[params.ackedLevel] < LEVEL_RANK[existing.ackedLevel]
+      ) {
+        return { ack: existing, updated: false, reason: 'LOWER_SEVERITY_ACK_IGNORED' };
+      }
+
+      if (
+        existing.ackedEpisodeId === params.ackedEpisodeId &&
+        existing.ackedLevel === params.ackedLevel
+      ) {
+        return { ack: existing, updated: false, reason: 'IDEMPOTENT_ACK' };
+      }
+
+      const nextRecord: AckRecord = {
+        journeyId: cleanId,
+        ackedLevel: params.ackedLevel,
+        ackedEpisodeId: params.ackedEpisodeId ?? existing.ackedEpisodeId,
+        ackedNotificationKey: params.ackedNotificationKey ?? existing.ackedNotificationKey,
+        ackedAt: params.ackedAtIso,
+        ackVersion: existing.ackVersion + 1,
+        updatedAt: updatedUtc,
+      };
+      try {
+        await this.doc.send(
+          new PutCommand({
+            TableName: this.tableName,
+            Item: {
+              PK: journeyPk(cleanId),
+              SK: 'ACK',
+              entityType: 'ACK',
+              ...nextRecord,
+            },
+            ConditionExpression: 'attribute_exists(PK) AND ackVersion = :expectedVersion',
+            ExpressionAttributeValues: {
+              ':expectedVersion': existing.ackVersion,
+            },
+          })
+        );
+        return { ack: nextRecord, updated: true };
+      } catch (err) {
+        if (isConditionalFailure(err)) continue;
+        throw err;
+      }
+    }
+
+    throw new Error('Failed to store acknowledgement after concurrent updates');
+  }
 }
 
 export class DynamoJourneyRepo implements JourneyRepo {
@@ -427,44 +581,83 @@ export class DynamoJourneyRepo implements JourneyRepo {
         },
       };
 
-      return [journeyUpdateItem, riskPutItem, tickPutItem];
+      const coreItems: Array<Record<string, unknown>> = [
+        journeyUpdateItem,
+        riskPutItem,
+        tickPutItem,
+      ];
+      if (params.expectedAckVersion !== undefined) {
+        coreItems.push(
+          params.expectedAckVersion === 0
+            ? {
+                ConditionCheck: {
+                  TableName: this.tableName,
+                  Key: { PK: journeyPk(params.journeyId), SK: 'ACK' },
+                  ConditionExpression: 'attribute_not_exists(PK)',
+                },
+              }
+            : {
+                ConditionCheck: {
+                  TableName: this.tableName,
+                  Key: { PK: journeyPk(params.journeyId), SK: 'ACK' },
+                  ConditionExpression: 'attribute_exists(PK) AND ackVersion = :expectedAckVersion',
+                  ExpressionAttributeValues: {
+                    ':expectedAckVersion': params.expectedAckVersion,
+                  },
+                },
+              }
+        );
+      }
+      return coreItems;
+    };
+
+    const intents =
+      params.notificationIntents && params.notificationIntents.length > 0
+        ? params.notificationIntents
+        : params.notificationIntent
+          ? [params.notificationIntent]
+          : [];
+    const ackCheckIdx = params.expectedAckVersion !== undefined ? 3 : -1;
+    const notifStartIdx = params.expectedAckVersion !== undefined ? 4 : 3;
+
+    const buildNotifPutItem = (intent: NotificationRecord) => {
+      const outboxKey = intent.notificationKey ?? `${intent.level}#${intent.episode}`;
+      const isOutboxV2 = intent.schemaVersion === 2 || intent.status === 'PENDING';
+      const nextAttemptUtc = toUtcIso(intent.nextAttemptAt ?? intent.createdAt);
+      const createdUtc = toUtcIso(intent.createdAt);
+      const item: Record<string, unknown> = {
+        PK: journeyPk(params.journeyId),
+        SK: `NOTIF#${outboxKey}`,
+        entityType: 'NOTIFICATION',
+        ...intent,
+      };
+      if (isOutboxV2) {
+        item.schemaVersion = 2;
+        item.nextAttemptAt = nextAttemptUtc;
+        item.gsi1pk = 'OUTBOX_PENDING';
+        item.gsi1sk = `${nextAttemptUtc}#${createdUtc}#${outboxKey}`;
+      }
+      return {
+        Put: {
+          TableName: this.tableName,
+          Item: item,
+          ConditionExpression: 'attribute_not_exists(PK)',
+        },
+      };
     };
 
     const initialNowIso = params.resolveCommitNowIso
       ? params.resolveCommitNowIso()
       : params.commitNowIso;
     const initialIntentStatus: RiskHistoryEntry['notificationIntentStatus'] =
-      params.notificationIntent ? 'PERSISTED_CLAIMED' : 'NONE';
+      intents.length > 0 ? 'PERSISTED_CLAIMED' : 'NONE';
     const baseItems = buildCoreItems(initialNowIso, initialIntentStatus);
-    const items = params.notificationIntent
-      ? [
-          ...baseItems,
-          {
-            Put: {
-              TableName: this.tableName,
-              Item: {
-                PK: journeyPk(params.journeyId),
-                SK: `NOTIF#${params.notificationIntent.level}#${params.notificationIntent.episode}`,
-                entityType: 'NOTIFICATION',
-                ...params.notificationIntent,
-              },
-              ConditionExpression: 'attribute_not_exists(PK)',
-            },
-          },
-        ]
-      : baseItems;
+    const notifPutItems = intents.map(buildNotifPutItem);
+    const items = [...baseItems, ...notifPutItems];
 
-    try {
-      await this.doc.send(new TransactWriteCommand({ TransactItems: items }));
-      return {
-        committed: true,
-        notificationClaimed: Boolean(params.notificationIntent),
-        notificationAlreadyExists: false,
-      };
-    } catch (err) {
-      const reasons = getTransactionCancellationReasons(err);
-      if (!reasons) throw err;
-
+    const handleCoreCancellation = async (
+      reasons: string[]
+    ): Promise<CommitTickEvaluationResult | null> => {
       if (reasons[0] === 'ConditionalCheckFailed') {
         return {
           committed: false,
@@ -473,7 +666,6 @@ export class DynamoJourneyRepo implements JourneyRepo {
           notificationAlreadyExists: false,
         };
       }
-
       if (reasons[2] === 'ConditionalCheckFailed') {
         await this.releaseLease(params.journeyId, params.leaseToken);
         return {
@@ -483,47 +675,73 @@ export class DynamoJourneyRepo implements JourneyRepo {
           notificationAlreadyExists: false,
         };
       }
+      if (ackCheckIdx >= 0 && reasons[ackCheckIdx] === 'ConditionalCheckFailed') {
+        return {
+          committed: false,
+          reason: 'ACK_VERSION_CONFLICT',
+          notificationClaimed: false,
+          notificationAlreadyExists: false,
+        };
+      }
+      return null;
+    };
 
-      // If only pre-existing notification claim caused conflict, rebuild items with fresh clock
-      // and ALREADY_EXISTS history status, then retry the 3-item core commit.
-      if (
-        params.notificationIntent &&
-        reasons[3] === 'ConditionalCheckFailed' &&
-        reasons[0] === 'None' &&
-        reasons[1] === 'None' &&
-        reasons[2] === 'None'
-      ) {
+    try {
+      await this.doc.send(
+        new TransactWriteCommand({
+          TransactItems: items as NonNullable<
+            ConstructorParameters<typeof TransactWriteCommand>[0]['TransactItems']
+          >,
+        })
+      );
+      return {
+        committed: true,
+        notificationClaimed: intents.length > 0,
+        notificationAlreadyExists: false,
+      };
+    } catch (err) {
+      const reasons = getTransactionCancellationReasons(err);
+      if (!reasons) throw err;
+
+      const coreOutcome = await handleCoreCancellation(reasons);
+      if (coreOutcome) return coreOutcome;
+
+      // If only pre-existing notification claim(s) caused conflict while core items passed,
+      // keep any non-conflicting channel intents and retry cleanly with fresh clock.
+      const priorAllNone = reasons
+        .slice(0, notifStartIdx)
+        .every((r) => r === 'None');
+      const notifReasons = reasons.slice(notifStartIdx);
+      const hasNotifConflict =
+        intents.length > 0 && notifReasons.some((r) => r === 'ConditionalCheckFailed');
+      if (hasNotifConflict && priorAllNone) {
+        const remainingIntents = intents.filter((_, idx) => notifReasons[idx] !== 'ConditionalCheckFailed');
         const retryNowIso = params.resolveCommitNowIso
           ? params.resolveCommitNowIso()
           : params.commitNowIso;
-        const retryItems = buildCoreItems(retryNowIso, 'ALREADY_EXISTS');
+        const retryCore = buildCoreItems(
+          retryNowIso,
+          remainingIntents.length > 0 ? 'PERSISTED_CLAIMED' : 'ALREADY_EXISTS'
+        );
+        const retryItems = [...retryCore, ...remainingIntents.map(buildNotifPutItem)];
         try {
-          await this.doc.send(new TransactWriteCommand({ TransactItems: retryItems }));
+          await this.doc.send(
+            new TransactWriteCommand({
+              TransactItems: retryItems as NonNullable<
+                ConstructorParameters<typeof TransactWriteCommand>[0]['TransactItems']
+              >,
+            })
+          );
           return {
             committed: true,
-            notificationClaimed: false,
+            notificationClaimed: remainingIntents.length > 0,
             notificationAlreadyExists: true,
           };
         } catch (retryErr) {
           const retryReasons = getTransactionCancellationReasons(retryErr);
           if (!retryReasons) throw retryErr;
-          if (retryReasons[0] === 'ConditionalCheckFailed') {
-            return {
-              committed: false,
-              reason: 'LEASE_LOST_OR_EXPIRED',
-              notificationClaimed: false,
-              notificationAlreadyExists: false,
-            };
-          }
-          if (retryReasons[2] === 'ConditionalCheckFailed') {
-            await this.releaseLease(params.journeyId, params.leaseToken);
-            return {
-              committed: false,
-              reason: 'DUPLICATE_TICK',
-              notificationClaimed: false,
-              notificationAlreadyExists: false,
-            };
-          }
+          const retryOutcome = await handleCoreCancellation(retryReasons);
+          if (retryOutcome) return retryOutcome;
           throw retryErr;
         }
       }
@@ -567,10 +785,11 @@ export class DynamoJourneyRepo implements JourneyRepo {
           Key: { PK: journeyPk(journeyId), SK: 'META' },
           UpdateExpression:
             'SET #status = :stopped, updatedAt = :stoppedAt REMOVE gsi1pk, gsi1sk',
-          ConditionExpression: 'attribute_exists(PK)',
+          ConditionExpression: 'attribute_exists(PK) AND #status = :active',
           ExpressionAttributeNames: { '#status': 'status' },
           ExpressionAttributeValues: {
-            ':stopped': 'STOPPED',
+            ':stopped': 'STOPPED_BY_USER',
+            ':active': 'ACTIVE',
             ':stoppedAt': stoppedAtIso,
           },
           ReturnValues: 'ALL_NEW',
@@ -578,7 +797,10 @@ export class DynamoJourneyRepo implements JourneyRepo {
       );
       return res.Attributes ? stripJourneyKeys(res.Attributes as Record<string, unknown>) : null;
     } catch (err) {
-      if (isConditionalFailure(err)) return null;
+      if (isConditionalFailure(err)) {
+        // Idempotent when already stopped or terminal
+        return this.getById(journeyId);
+      }
       throw err;
     }
   }
@@ -594,7 +816,8 @@ export class DynamoJourneyRepo implements JourneyRepo {
           TableName: this.tableName,
           Key: { PK: journeyPk(journeyId), SK: 'META' },
           UpdateExpression: 'SET telegramChatId = :chatId, updatedAt = :updatedAt',
-          ConditionExpression: 'attribute_exists(PK)',
+          ConditionExpression:
+            'attribute_exists(PK) AND (attribute_not_exists(telegramChatId) OR telegramChatId = :chatId)',
           ExpressionAttributeValues: {
             ':chatId': chatId,
             ':updatedAt': updatedAtIso,
@@ -785,21 +1008,41 @@ export class DynamoNotificationRepo implements NotificationRepo {
     private readonly tableName: string
   ) {}
 
-  private sk(level: NotificationRecord['level'], episode: string): string {
-    return `NOTIF#${level}#${episode}`;
+  private outboxKey(record: Pick<NotificationRecord, 'level' | 'episode' | 'notificationKey'>): string {
+    return record.notificationKey ?? `${record.level}#${record.episode}`;
+  }
+
+  private sk(outboxKey: string): string {
+    return `NOTIF#${outboxKey}`;
   }
 
   async claim(record: NotificationRecord): Promise<boolean> {
+    const k = this.outboxKey(record);
+    const isOutboxV2Pending =
+      record.schemaVersion === 2 &&
+      (record.status === 'PENDING' || record.status === 'FAILED' || record.status === 'CLAIMED');
+    const item: Record<string, unknown> = {
+      PK: journeyPk(record.journeyId),
+      SK: this.sk(k),
+      entityType: 'NOTIFICATION',
+      ...record,
+    };
+    if (isOutboxV2Pending) {
+      const nextAttemptUtc = toUtcIso(
+        record.status === 'CLAIMED' && record.claimExpiresAt
+          ? record.claimExpiresAt
+          : (record.nextAttemptAt ?? record.createdAt)
+      );
+      const createdUtc = toUtcIso(record.createdAt);
+      item.nextAttemptAt = nextAttemptUtc;
+      item.gsi1pk = 'OUTBOX_PENDING';
+      item.gsi1sk = `${nextAttemptUtc}#${createdUtc}#${k}`;
+    }
     try {
       await this.doc.send(
         new PutCommand({
           TableName: this.tableName,
-          Item: {
-            PK: journeyPk(record.journeyId),
-            SK: this.sk(record.level, record.episode),
-            entityType: 'NOTIFICATION',
-            ...record,
-          },
+          Item: item,
           ConditionExpression: 'attribute_not_exists(PK)',
         })
       );
@@ -819,7 +1062,7 @@ export class DynamoNotificationRepo implements NotificationRepo {
     await this.doc.send(
       new UpdateCommand({
         TableName: this.tableName,
-        Key: { PK: journeyPk(journeyId), SK: this.sk(level, episode) },
+        Key: { PK: journeyPk(journeyId), SK: this.sk(`${level}#${episode}`) },
         UpdateExpression: 'SET #status = :sent, sentAt = :sentAt',
         ConditionExpression: 'attribute_exists(PK)',
         ExpressionAttributeNames: { '#status': 'status' },
@@ -840,7 +1083,7 @@ export class DynamoNotificationRepo implements NotificationRepo {
     await this.doc.send(
       new UpdateCommand({
         TableName: this.tableName,
-        Key: { PK: journeyPk(journeyId), SK: this.sk(level, episode) },
+        Key: { PK: journeyPk(journeyId), SK: this.sk(`${level}#${episode}`) },
         UpdateExpression: 'SET #status = :failed, retryCount = :retryCount',
         ConditionExpression: 'attribute_exists(PK)',
         ExpressionAttributeNames: { '#status': 'status' },
@@ -861,7 +1104,7 @@ export class DynamoNotificationRepo implements NotificationRepo {
     await this.doc.send(
       new UpdateCommand({
         TableName: this.tableName,
-        Key: { PK: journeyPk(journeyId), SK: this.sk(level, episode) },
+        Key: { PK: journeyPk(journeyId), SK: this.sk(`${level}#${episode}`) },
         UpdateExpression: 'SET #status = :acked, ackedAt = :ackedAt',
         ConditionExpression: 'attribute_exists(PK)',
         ExpressionAttributeNames: { '#status': 'status' },
@@ -882,12 +1125,284 @@ export class DynamoNotificationRepo implements NotificationRepo {
           ':pk': journeyPk(journeyId),
           ':prefix': 'NOTIF#',
         },
+        ConsistentRead: true,
       })
     );
-    return (res.Items ?? []).map((item) => {
-      const { PK: _pk, SK: _sk, entityType: _et, ...rest } = item as Record<string, unknown>;
-      return rest as unknown as NotificationRecord;
-    });
+    return (res.Items ?? [])
+      .map((item) => stripNotificationKeys(item as Record<string, unknown>))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async listPageByJourney(
+    journeyId: string,
+    limit = 20,
+    cursor?: string
+  ): Promise<{ items: NotificationRecord[]; nextCursor?: string }> {
+    const res = await this.doc.send(
+      new QueryCommand({
+        TableName: this.tableName,
+        KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+        ExpressionAttributeValues: {
+          ':pk': journeyPk(journeyId),
+          ':prefix': 'NOTIF#',
+        },
+        ExclusiveStartKey: decodeCursor(cursor),
+        ScanIndexForward: false,
+        Limit: limit,
+        ConsistentRead: true,
+      })
+    );
+    return {
+      items: (res.Items ?? []).map((item) =>
+        stripNotificationKeys(item as Record<string, unknown>)
+      ),
+      nextCursor: encodeCursor(res.LastEvaluatedKey as Record<string, unknown> | undefined),
+    };
+  }
+
+  async listPendingOutboxPage(
+    nowUtcIso: string,
+    limit = 25,
+    cursor?: string
+  ): Promise<{ items: NotificationRecord[]; nextCursor?: string }> {
+    const upperBound = `${toUtcIso(nowUtcIso)}~`;
+    const res = await this.doc.send(
+      new QueryCommand({
+        TableName: this.tableName,
+        IndexName: 'GSI1',
+        KeyConditionExpression: 'gsi1pk = :pending AND gsi1sk <= :upper',
+        FilterExpression: 'schemaVersion = :v2',
+        ExpressionAttributeValues: {
+          ':pending': 'OUTBOX_PENDING',
+          ':upper': upperBound,
+          ':v2': 2,
+        },
+        ExclusiveStartKey: decodeCursor(cursor),
+        ScanIndexForward: true,
+        Limit: limit,
+      })
+    );
+    return {
+      items: (res.Items ?? []).map((item) =>
+        stripNotificationKeys(item as Record<string, unknown>)
+      ),
+      nextCursor: encodeCursor(res.LastEvaluatedKey as Record<string, unknown> | undefined),
+    };
+  }
+
+  async claimOutboxForDelivery(params: {
+    journeyId: string;
+    outboxKey: string;
+    claimToken: string;
+    nowUtcIso: string;
+    claimExpiresAtUtc: string;
+  }): Promise<boolean> {
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const expUtc = toUtcIso(params.claimExpiresAtUtc);
+    const cleanKey = params.outboxKey.trim();
+
+    const getRes = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: { PK: journeyPk(params.journeyId), SK: this.sk(cleanKey) },
+        ConsistentRead: true,
+      })
+    );
+    if (!getRes.Item || getRes.Item.schemaVersion !== 2) return false;
+    const createdUtc = toUtcIso(String(getRes.Item.createdAt));
+
+    try {
+      await this.doc.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { PK: journeyPk(params.journeyId), SK: this.sk(cleanKey) },
+          UpdateExpression:
+            'SET #status = :claimed, claimToken = :claimToken, claimExpiresAt = :expUtc, nextAttemptAt = :expUtc, gsi1pk = :outboxPending, gsi1sk = :nextGsiSk',
+          ConditionExpression:
+            'attribute_exists(PK) AND schemaVersion = :v2 AND ((#status = :pending AND nextAttemptAt <= :nowUtc) OR (#status = :failed AND nextAttemptAt <= :nowUtc) OR (#status = :claimed AND claimExpiresAt <= :nowUtc))',
+          ExpressionAttributeNames: { '#status': 'status' },
+          ExpressionAttributeValues: {
+            ':claimed': 'CLAIMED',
+            ':pending': 'PENDING',
+            ':failed': 'FAILED',
+            ':v2': 2,
+            ':claimToken': params.claimToken,
+            ':nowUtc': nowUtc,
+            ':expUtc': expUtc,
+            ':outboxPending': 'OUTBOX_PENDING',
+            ':nextGsiSk': `${expUtc}#${createdUtc}#${cleanKey}`,
+          },
+        })
+      );
+      return true;
+    } catch (err) {
+      if (isConditionalFailure(err)) return false;
+      throw err;
+    }
+  }
+
+  async completeOutboxDelivery(params: {
+    journeyId: string;
+    outboxKey: string;
+    claimToken: string;
+    nowUtcIso: string;
+    outcome: 'SENT' | 'SUPPRESSED';
+    suppressedReason?: string;
+    telegramMessageId?: number;
+  }): Promise<boolean> {
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const setClauses = ['#status = :outcome'];
+    const exprValues: Record<string, unknown> = {
+      ':outcome': params.outcome,
+      ':claimed': 'CLAIMED',
+      ':claimToken': params.claimToken,
+      ':nowUtc': nowUtc,
+    };
+    if (params.outcome === 'SENT') {
+      setClauses.push('sentAt = :nowUtc', 'deliveredAt = :nowUtc');
+      if (params.telegramMessageId !== undefined) {
+        setClauses.push('telegramMessageId = :tgMsgId');
+        exprValues[':tgMsgId'] = params.telegramMessageId;
+      }
+    } else {
+      setClauses.push('suppressedAt = :nowUtc');
+      if (params.suppressedReason) {
+        setClauses.push('suppressedReason = :supReason');
+        exprValues[':supReason'] = params.suppressedReason;
+      }
+    }
+
+    try {
+      await this.doc.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { PK: journeyPk(params.journeyId), SK: this.sk(params.outboxKey.trim()) },
+          UpdateExpression: `SET ${setClauses.join(', ')} REMOVE gsi1pk, gsi1sk, claimToken, claimExpiresAt, nextAttemptAt`,
+          ConditionExpression:
+            'attribute_exists(PK) AND #status = :claimed AND claimToken = :claimToken AND claimExpiresAt > :nowUtc',
+          ExpressionAttributeNames: { '#status': 'status' },
+          ExpressionAttributeValues: exprValues,
+        })
+      );
+      return true;
+    } catch (err) {
+      if (isConditionalFailure(err)) return false;
+      throw err;
+    }
+  }
+
+  async failOutboxDelivery(params: {
+    journeyId: string;
+    outboxKey: string;
+    claimToken: string;
+    nowUtcIso: string;
+    nextAttemptAtUtc: string;
+    retryCount: number;
+    maxAttempts: number;
+    errorMessage: string;
+  }): Promise<'FAILED' | 'PERMANENT_FAILED' | 'CLAIM_LOST'> {
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const nextAttemptUtc = toUtcIso(params.nextAttemptAtUtc);
+    const cleanKey = params.outboxKey.trim();
+
+    const getRes = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: { PK: journeyPk(params.journeyId), SK: this.sk(cleanKey) },
+        ConsistentRead: true,
+      })
+    );
+    if (!getRes.Item) return 'CLAIM_LOST';
+    const createdUtc = toUtcIso(String(getRes.Item.createdAt));
+
+    const exhausted = params.retryCount >= params.maxAttempts;
+    try {
+      await this.doc.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { PK: journeyPk(params.journeyId), SK: this.sk(cleanKey) },
+          UpdateExpression: exhausted
+            ? 'SET #status = :permFailed, retryCount = :retryCount, lastError = :err REMOVE gsi1pk, gsi1sk, claimToken, claimExpiresAt, nextAttemptAt'
+            : 'SET #status = :failed, retryCount = :retryCount, lastError = :err, nextAttemptAt = :nextAttempt, gsi1pk = :outboxPending, gsi1sk = :nextGsiSk REMOVE claimToken, claimExpiresAt',
+          ConditionExpression:
+            'attribute_exists(PK) AND #status = :claimed AND claimToken = :claimToken AND claimExpiresAt > :nowUtc',
+          ExpressionAttributeNames: { '#status': 'status' },
+          ExpressionAttributeValues: exhausted
+            ? {
+                ':permFailed': 'PERMANENT_FAILED',
+                ':claimed': 'CLAIMED',
+                ':claimToken': params.claimToken,
+                ':nowUtc': nowUtc,
+                ':retryCount': params.retryCount,
+                ':err': params.errorMessage.slice(0, 500),
+              }
+            : {
+                ':failed': 'FAILED',
+                ':claimed': 'CLAIMED',
+                ':claimToken': params.claimToken,
+                ':nowUtc': nowUtc,
+                ':retryCount': params.retryCount,
+                ':err': params.errorMessage.slice(0, 500),
+                ':nextAttempt': nextAttemptUtc,
+                ':outboxPending': 'OUTBOX_PENDING',
+                ':nextGsiSk': `${nextAttemptUtc}#${createdUtc}#${cleanKey}`,
+              },
+        })
+      );
+      return exhausted ? 'PERMANENT_FAILED' : 'FAILED';
+    } catch (err) {
+      if (isConditionalFailure(err)) return 'CLAIM_LOST';
+      throw err;
+    }
+  }
+
+  async saveDashboardNotification(record: DashboardNotificationRecord): Promise<boolean> {
+    try {
+      await this.doc.send(
+        new PutCommand({
+          TableName: this.tableName,
+          Item: {
+            PK: journeyPk(record.journeyId),
+            SK: `DASH#${record.notificationKey}`,
+            entityType: 'DASHBOARD_NOTIFICATION',
+            ...record,
+          },
+          ConditionExpression: 'attribute_not_exists(PK)',
+        })
+      );
+      return true;
+    } catch (err) {
+      if (isConditionalFailure(err)) return false;
+      throw err;
+    }
+  }
+
+  async listDashboardNotifications(
+    journeyId: string,
+    limit = 20,
+    cursor?: string
+  ): Promise<{ items: DashboardNotificationRecord[]; nextCursor?: string }> {
+    const res = await this.doc.send(
+      new QueryCommand({
+        TableName: this.tableName,
+        KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+        ExpressionAttributeValues: {
+          ':pk': journeyPk(journeyId),
+          ':prefix': 'DASH#',
+        },
+        ExclusiveStartKey: decodeCursor(cursor),
+        ScanIndexForward: false,
+        Limit: limit,
+        ConsistentRead: true,
+      })
+    );
+    return {
+      items: (res.Items ?? []).map((item) => {
+        const { PK: _pk, SK: _sk, entityType: _et, ...rest } = item as Record<string, unknown>;
+        return rest as unknown as DashboardNotificationRecord;
+      }),
+      nextCursor: encodeCursor(res.LastEvaluatedKey as Record<string, unknown> | undefined),
+    };
   }
 }
 
@@ -1355,6 +1870,828 @@ export class DynamoTickDedupeRepo implements TickDedupeRepo {
   }
 }
 
+export class DynamoTelegramRepo implements TelegramRepo {
+  constructor(
+    private readonly doc: DynamoDBDocumentClient,
+    private readonly tableName: string
+  ) {}
+
+  async createBindingCode(params: {
+    codeHash: string;
+    journeyId: string;
+    createdAtIso: string;
+    expiresAtIso: string;
+    ttlEpochSeconds: number;
+  }): Promise<void> {
+    await this.doc.send(
+      new PutCommand({
+        TableName: this.tableName,
+        Item: {
+          PK: `TG_BIND#${params.codeHash}`,
+          SK: 'META',
+          entityType: 'TELEGRAM_BINDING',
+          codeHash: params.codeHash,
+          journeyId: params.journeyId,
+          status: 'ACTIVE',
+          createdAt: toUtcIso(params.createdAtIso),
+          expiresAt: toUtcIso(params.expiresAtIso),
+          ttl: params.ttlEpochSeconds,
+        },
+        ConditionExpression: 'attribute_not_exists(PK)',
+      })
+    );
+  }
+
+  async bindChatWithCode(params: {
+    codeHash: string;
+    chatId: string;
+    nowUtcIso: string;
+  }): Promise<TelegramBindingConsumeResult> {
+    const nowUtc = toUtcIso(params.nowUtcIso);
+
+    const inspectState = async (): Promise<TelegramBindingConsumeResult & { journey?: Journey }> => {
+      const bindRes = await this.doc.send(
+        new GetCommand({
+          TableName: this.tableName,
+          Key: { PK: `TG_BIND#${params.codeHash}`, SK: 'META' },
+          ConsistentRead: true,
+        })
+      );
+      if (!bindRes.Item) return { status: 'INVALID' };
+      const b = bindRes.Item as Record<string, unknown>;
+      const journeyId = String(b.journeyId ?? '');
+      if (!journeyId) return { status: 'INVALID' };
+
+      const jRes = await this.doc.send(
+        new GetCommand({
+          TableName: this.tableName,
+          Key: { PK: journeyPk(journeyId), SK: 'META' },
+          ConsistentRead: true,
+        })
+      );
+      const journey = jRes.Item
+        ? stripJourneyKeys(jRes.Item as Record<string, unknown>)
+        : null;
+
+      if (b.status === 'CONSUMED') {
+        if (b.consumedByChatId === params.chatId && journey && journey.telegramChatId === params.chatId) {
+          return {
+            status: 'BOUND',
+            journeyId,
+            journey,
+            alreadyBoundToSameChat: true,
+          };
+        }
+        return { status: 'ALREADY_USED' };
+      }
+      if (b.status === 'REVOKED') return { status: 'REVOKED' };
+      if (typeof b.expiresAt === 'string' && b.expiresAt <= nowUtc) return { status: 'EXPIRED' };
+      if (!journey) return { status: 'JOURNEY_NOT_FOUND' };
+      if (journey.status !== 'ACTIVE') return { status: 'JOURNEY_NOT_ACTIVE' };
+      if (journey.telegramChatId && journey.telegramChatId !== params.chatId) {
+        return { status: 'JOURNEY_ALREADY_BOUND' };
+      }
+      return { status: 'BOUND', journeyId, journey };
+    };
+
+    const pre = await inspectState();
+    if (pre.status !== 'BOUND' || pre.alreadyBoundToSameChat) {
+      return pre;
+    }
+
+    const journeyId = pre.journeyId;
+    const prevSame = pre.journey?.telegramChatId === params.chatId;
+
+    try {
+      await this.doc.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              Update: {
+                TableName: this.tableName,
+                Key: { PK: `TG_BIND#${params.codeHash}`, SK: 'META' },
+                UpdateExpression:
+                  'SET #status = :consumed, consumedAt = :nowUtc, consumedByChatId = :chatId',
+                ConditionExpression:
+                  'attribute_exists(PK) AND #status = :active AND expiresAt > :nowUtc',
+                ExpressionAttributeNames: { '#status': 'status' },
+                ExpressionAttributeValues: {
+                  ':consumed': 'CONSUMED',
+                  ':active': 'ACTIVE',
+                  ':nowUtc': nowUtc,
+                  ':chatId': params.chatId,
+                },
+              },
+            },
+            {
+              Update: {
+                TableName: this.tableName,
+                Key: { PK: journeyPk(journeyId), SK: 'META' },
+                UpdateExpression: 'SET telegramChatId = :chatId, updatedAt = :updatedAt',
+                ConditionExpression:
+                  'attribute_exists(PK) AND #status = :jActive AND (attribute_not_exists(telegramChatId) OR telegramChatId = :chatId)',
+                ExpressionAttributeNames: { '#status': 'status' },
+                ExpressionAttributeValues: {
+                  ':chatId': params.chatId,
+                  ':updatedAt': nowUtc,
+                  ':jActive': 'ACTIVE',
+                },
+              },
+            },
+            {
+              Put: {
+                TableName: this.tableName,
+                Item: {
+                  PK: `TG_CHAT#${params.chatId}`,
+                  SK: `JOURNEY#${journeyId}`,
+                  entityType: 'TELEGRAM_CHAT_LINK',
+                  journeyId,
+                  linkedAt: nowUtc,
+                },
+              },
+            },
+          ],
+        })
+      );
+
+      const boundJourney: Journey | undefined = pre.journey
+        ? { ...pre.journey, telegramChatId: params.chatId, updatedAt: nowUtc }
+        : undefined;
+      return {
+        status: 'BOUND',
+        journeyId,
+        journey: boundJourney,
+        alreadyBoundToSameChat: prevSame,
+      };
+    } catch (err) {
+      const reasons = getTransactionCancellationReasons(err);
+      if (!reasons && !isConditionalFailure(err)) throw err;
+      const post = await inspectState();
+      if (post.status === 'BOUND') {
+        return post.alreadyBoundToSameChat ? post : { status: 'CONCURRENT_CONFLICT' };
+      }
+      return post;
+    }
+  }
+
+  async consumeBindingCode(params: {
+    codeHash: string;
+    nowUtcIso: string;
+  }): Promise<TelegramBindingConsumeResult> {
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    try {
+      const res = await this.doc.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { PK: `TG_BIND#${params.codeHash}`, SK: 'META' },
+          UpdateExpression: 'SET #status = :consumed, consumedAt = :nowUtc',
+          ConditionExpression: 'attribute_exists(PK) AND #status = :active AND expiresAt > :nowUtc',
+          ExpressionAttributeNames: { '#status': 'status' },
+          ExpressionAttributeValues: {
+            ':consumed': 'CONSUMED',
+            ':active': 'ACTIVE',
+            ':nowUtc': nowUtc,
+          },
+          ReturnValues: 'ALL_NEW',
+        })
+      );
+      const journeyId = String(res.Attributes?.journeyId ?? '');
+      return journeyId ? { status: 'BOUND', journeyId } : { status: 'INVALID' };
+    } catch (err) {
+      if (!isConditionalFailure(err)) throw err;
+      const existing = await this.doc.send(
+        new GetCommand({
+          TableName: this.tableName,
+          Key: { PK: `TG_BIND#${params.codeHash}`, SK: 'META' },
+          ConsistentRead: true,
+        })
+      );
+      if (!existing.Item) return { status: 'INVALID' };
+      if (existing.Item.status === 'CONSUMED') return { status: 'ALREADY_USED' };
+      if (existing.Item.status === 'REVOKED') return { status: 'REVOKED' };
+      if (typeof existing.Item.expiresAt === 'string' && existing.Item.expiresAt <= nowUtc) {
+        return { status: 'EXPIRED' };
+      }
+      return { status: 'CONCURRENT_CONFLICT' };
+    }
+  }
+
+  async invalidateBindingCode(codeHash: string, revokedAtIso: string): Promise<boolean> {
+    try {
+      await this.doc.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { PK: `TG_BIND#${codeHash}`, SK: 'META' },
+          UpdateExpression: 'SET #status = :revoked, revokedAt = :nowUtc',
+          ConditionExpression: 'attribute_exists(PK) AND #status = :active',
+          ExpressionAttributeNames: { '#status': 'status' },
+          ExpressionAttributeValues: {
+            ':revoked': 'REVOKED',
+            ':active': 'ACTIVE',
+            ':nowUtc': toUtcIso(revokedAtIso),
+          },
+        })
+      );
+      return true;
+    } catch (err) {
+      if (isConditionalFailure(err)) return false;
+      throw err;
+    }
+  }
+
+  async linkChatJourney(chatId: string, journeyId: string, linkedAtIso: string): Promise<void> {
+    await this.doc.send(
+      new PutCommand({
+        TableName: this.tableName,
+        Item: {
+          PK: `TG_CHAT#${chatId}`,
+          SK: `JOURNEY#${journeyId}`,
+          entityType: 'TELEGRAM_CHAT_LINK',
+          journeyId,
+          linkedAt: toUtcIso(linkedAtIso),
+        },
+      })
+    );
+  }
+
+  async listJourneyIdsForChat(chatId: string): Promise<string[]> {
+    const res = await this.doc.send(
+      new QueryCommand({
+        TableName: this.tableName,
+        KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+        ExpressionAttributeValues: {
+          ':pk': `TG_CHAT#${chatId}`,
+          ':prefix': 'JOURNEY#',
+        },
+        ConsistentRead: true,
+      })
+    );
+    return (res.Items ?? [])
+      .map((item) => String(item.journeyId ?? ''))
+      .filter((id) => id.length > 0);
+  }
+
+  async getPollOffset(): Promise<number> {
+    const res = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: { PK: 'TELEGRAM_POLLER', SK: 'OFFSET' },
+        ConsistentRead: true,
+      })
+    );
+    const val = res.Item?.nextOffset;
+    return typeof val === 'number' && Number.isInteger(val) && val >= 0 ? val : 0;
+  }
+
+  async setPollOffset(
+    nextOffset: number,
+    updatedAtIso: string,
+    fencing?: TelegramPollerFencing
+  ): Promise<void> {
+    const updatedUtc = toUtcIso(updatedAtIso);
+    if (fencing) {
+      const fenceNow = toUtcIso(fencing.nowUtcIso);
+      try {
+        await this.doc.send(
+          new TransactWriteCommand({
+            TransactItems: [
+              {
+                ConditionCheck: {
+                  TableName: this.tableName,
+                  Key: { PK: 'TELEGRAM_POLLER', SK: 'LEASE' },
+                  ConditionExpression:
+                    'attribute_exists(PK) AND ownerId = :ownerId AND claimToken = :claimToken AND leaseExpiresAt > :fenceNow',
+                  ExpressionAttributeValues: {
+                    ':ownerId': fencing.ownerId,
+                    ':claimToken': fencing.claimToken,
+                    ':fenceNow': fenceNow,
+                  },
+                },
+              },
+              {
+                Update: {
+                  TableName: this.tableName,
+                  Key: { PK: 'TELEGRAM_POLLER', SK: 'OFFSET' },
+                  UpdateExpression:
+                    'SET entityType = :et, nextOffset = :offset, updatedAt = :updatedAt',
+                  ConditionExpression: 'attribute_not_exists(nextOffset) OR nextOffset < :offset',
+                  ExpressionAttributeValues: {
+                    ':et': 'TELEGRAM_OFFSET',
+                    ':offset': nextOffset,
+                    ':updatedAt': updatedUtc,
+                  },
+                },
+              },
+            ],
+          })
+        );
+        return;
+      } catch (err) {
+        const reasons = getTransactionCancellationReasons(err);
+        if (reasons) {
+          if (reasons[0] === 'ConditionalCheckFailed') {
+            throw new PollerLeaseLostError(
+              `Telegram poller lease lost while advancing offset for ${fencing.ownerId}`
+            );
+          }
+          if (reasons[1] === 'ConditionalCheckFailed') {
+            return;
+          }
+        }
+        throw err;
+      }
+    }
+
+    try {
+      await this.doc.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { PK: 'TELEGRAM_POLLER', SK: 'OFFSET' },
+          UpdateExpression: 'SET entityType = :et, nextOffset = :offset, updatedAt = :updatedAt',
+          ConditionExpression: 'attribute_not_exists(nextOffset) OR nextOffset < :offset',
+          ExpressionAttributeValues: {
+            ':et': 'TELEGRAM_OFFSET',
+            ':offset': nextOffset,
+            ':updatedAt': updatedUtc,
+          },
+        })
+      );
+    } catch (err) {
+      if (isConditionalFailure(err)) return;
+      throw err;
+    }
+  }
+
+  async claimUpdateDedupe(updateId: number, ttlEpochSeconds: number): Promise<boolean> {
+    try {
+      await this.doc.send(
+        new PutCommand({
+          TableName: this.tableName,
+          Item: {
+            PK: `TELEGRAM_UPDATE#${updateId}`,
+            SK: 'DEDUPE',
+            entityType: 'TELEGRAM_UPDATE_DEDUPE',
+            status: 'DONE',
+            ttl: ttlEpochSeconds,
+          },
+          ConditionExpression: 'attribute_not_exists(PK)',
+        })
+      );
+      return true;
+    } catch (err) {
+      if (isConditionalFailure(err)) return false;
+      throw err;
+    }
+  }
+
+  async claimUpdateForProcessing(params: {
+    updateId: number;
+    claimToken: string;
+    nowUtcIso: string;
+    claimExpiresAtUtc: string;
+    ttlEpochSeconds: number;
+    maxAttempts?: number;
+  }): Promise<TelegramUpdateClaimResult> {
+    const maxAttempts = params.maxAttempts ?? 3;
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const expUtc = toUtcIso(params.claimExpiresAtUtc);
+
+    try {
+      const res = await this.doc.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { PK: `TELEGRAM_UPDATE#${params.updateId}`, SK: 'DEDUPE' },
+          UpdateExpression:
+            'SET entityType = :et, updateId = :uid, #status = :proc, claimToken = :token, claimExpiresAt = :exp, updatedAt = :nowUtc, #ttl = :ttl, attempts = if_not_exists(attempts, :zero) + :one, maxAttempts = :maxA, attemptsIncrementedOnClaim = :trueVal',
+          ConditionExpression:
+            'attribute_not_exists(PK) OR (#status = :retry AND (attribute_not_exists(attempts) OR attempts < :maxA)) OR (#status = :proc AND claimExpiresAt <= :nowUtc AND (attribute_not_exists(attempts) OR attempts < :maxA))',
+          ExpressionAttributeNames: {
+            '#status': 'status',
+            '#ttl': 'ttl',
+          },
+          ExpressionAttributeValues: {
+            ':et': 'TELEGRAM_UPDATE_DEDUPE',
+            ':uid': params.updateId,
+            ':proc': 'PROCESSING',
+            ':retry': 'FAILED_RETRYABLE',
+            ':token': params.claimToken,
+            ':exp': expUtc,
+            ':nowUtc': nowUtc,
+            ':ttl': params.ttlEpochSeconds,
+            ':zero': 0,
+            ':one': 1,
+            ':maxA': maxAttempts,
+            ':trueVal': true,
+          },
+          ReturnValues: 'ALL_NEW',
+        })
+      );
+      const attempts = Number(res.Attributes?.attempts ?? 1);
+      const pendingConfirmationCount = Number(res.Attributes?.pendingConfirmationCount ?? 0);
+      const pendingSinceUtc =
+        typeof res.Attributes?.pendingSinceUtc === 'string'
+          ? res.Attributes.pendingSinceUtc
+          : undefined;
+      return {
+        status: 'CLAIMED',
+        attempts,
+        maxAttempts,
+        ...(pendingConfirmationCount > 0 ? { pendingConfirmationCount } : {}),
+        ...(pendingSinceUtc ? { pendingSinceUtc } : {}),
+      };
+    } catch (err) {
+      if (!isConditionalFailure(err)) throw err;
+      const existing = await this.doc.send(
+        new GetCommand({
+          TableName: this.tableName,
+          Key: { PK: `TELEGRAM_UPDATE#${params.updateId}`, SK: 'DEDUPE' },
+          ConsistentRead: true,
+        })
+      );
+      const item = existing.Item as Record<string, unknown> | undefined;
+      if (!item) return { status: 'CONTENDED' };
+      if (item.status === 'DONE') return { status: 'ALREADY_DONE' };
+      if (item.status === 'FAILED_TERMINAL') return { status: 'ALREADY_TERMINAL' };
+
+      if (item.status === 'PENDING_CONFIRMATION') {
+        const nextAttempt = typeof item.nextAttemptAt === 'string' ? item.nextAttemptAt : undefined;
+        if (nextAttempt && nextAttempt > nowUtc) {
+          return { status: 'CONTENDED' };
+        }
+        try {
+          const pcRes = await this.doc.send(
+            new UpdateCommand({
+              TableName: this.tableName,
+              Key: { PK: `TELEGRAM_UPDATE#${params.updateId}`, SK: 'DEDUPE' },
+              UpdateExpression:
+                'SET #status = :proc, claimToken = :token, claimExpiresAt = :exp, updatedAt = :nowUtc, #ttl = :ttl, maxAttempts = :maxA, attemptsIncrementedOnClaim = :falseVal, pendingConfirmationCount = if_not_exists(pendingConfirmationCount, :zero) + :one REMOVE nextAttemptAt',
+              ConditionExpression:
+                '#status = :pendingConfirm AND (attribute_not_exists(nextAttemptAt) OR nextAttemptAt <= :nowUtc)',
+              ExpressionAttributeNames: {
+                '#status': 'status',
+                '#ttl': 'ttl',
+              },
+              ExpressionAttributeValues: {
+                ':proc': 'PROCESSING',
+                ':pendingConfirm': 'PENDING_CONFIRMATION',
+                ':token': params.claimToken,
+                ':exp': expUtc,
+                ':nowUtc': nowUtc,
+                ':ttl': params.ttlEpochSeconds,
+                ':maxA': maxAttempts,
+                ':falseVal': false,
+                ':zero': 0,
+                ':one': 1,
+              },
+              ReturnValues: 'ALL_NEW',
+            })
+          );
+          const attempts = Number(pcRes.Attributes?.attempts ?? 0);
+          const pendingConfirmationCount = Number(pcRes.Attributes?.pendingConfirmationCount ?? 1);
+          const pendingSinceUtc =
+            typeof pcRes.Attributes?.pendingSinceUtc === 'string'
+              ? pcRes.Attributes.pendingSinceUtc
+              : undefined;
+          return {
+            status: 'CLAIMED',
+            attempts,
+            maxAttempts,
+            pendingConfirmationCount,
+            pendingSinceUtc,
+            resumedFromPendingConfirmation: true,
+          };
+        } catch (pcErr) {
+          if (isConditionalFailure(pcErr)) return { status: 'CONTENDED' };
+          throw pcErr;
+        }
+      }
+
+      const attempts = typeof item.attempts === 'number' ? item.attempts : 0;
+      const claimExp = typeof item.claimExpiresAt === 'string' ? item.claimExpiresAt : '';
+      const retryExhausted = item.status === 'FAILED_RETRYABLE' && attempts >= maxAttempts;
+      const crashExhausted =
+        item.status === 'PROCESSING' &&
+        claimExp.length > 0 &&
+        claimExp <= nowUtc &&
+        attempts >= maxAttempts;
+
+      if (retryExhausted || crashExhausted) {
+        const condParts = ['#status = :expectedStatus', 'attempts = :expectedAttempts'];
+        const termValues: Record<string, unknown> = {
+          ':term': 'FAILED_TERMINAL',
+          ':nowUtc': nowUtc,
+          ':expectedStatus': item.status,
+          ':expectedAttempts': attempts,
+          ':falseVal': false,
+        };
+        if (crashExhausted) {
+          condParts.push('claimExpiresAt = :expectedClaimExp');
+          termValues[':expectedClaimExp'] = claimExp;
+        }
+
+        try {
+          await this.doc.send(
+            new UpdateCommand({
+              TableName: this.tableName,
+              Key: { PK: `TELEGRAM_UPDATE#${params.updateId}`, SK: 'DEDUPE' },
+              UpdateExpression:
+                'SET #status = :term, updatedAt = :nowUtc, attemptsIncrementedOnClaim = :falseVal REMOVE claimToken, claimExpiresAt',
+              ConditionExpression: condParts.join(' AND '),
+              ExpressionAttributeNames: { '#status': 'status' },
+              ExpressionAttributeValues: termValues,
+            })
+          );
+          return { status: 'ALREADY_TERMINAL' };
+        } catch (termErr) {
+          if (!isConditionalFailure(termErr)) throw termErr;
+          const verified = await this.doc.send(
+            new GetCommand({
+              TableName: this.tableName,
+              Key: { PK: `TELEGRAM_UPDATE#${params.updateId}`, SK: 'DEDUPE' },
+              ConsistentRead: true,
+            })
+          );
+          const vStatus = verified.Item?.status;
+          if (vStatus === 'DONE') return { status: 'ALREADY_DONE' };
+          if (vStatus === 'FAILED_TERMINAL') return { status: 'ALREADY_TERMINAL' };
+          return { status: 'CONTENDED' };
+        }
+      }
+
+      return { status: 'CONTENDED' };
+    }
+  }
+
+  async completeUpdateProcessing(params: {
+    updateId: number;
+    claimToken: string;
+    nowUtcIso: string;
+    outcome: 'DONE' | 'FAILED_RETRYABLE' | 'FAILED_TERMINAL' | 'PENDING_CONFIRMATION';
+    ttlEpochSeconds?: number;
+    nextAttemptAtUtc?: string;
+    pendingSinceUtc?: string;
+    errorMessage?: string;
+    fencing?: TelegramPollerFencing;
+  }): Promise<boolean> {
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const cur = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: { PK: `TELEGRAM_UPDATE#${params.updateId}`, SK: 'DEDUPE' },
+        ConsistentRead: true,
+      })
+    );
+    const item = cur.Item as Record<string, unknown> | undefined;
+    if (!item || item.status !== 'PROCESSING' || item.claimToken !== params.claimToken) {
+      if (params.fencing) {
+        const lease = await this.getPollerLease();
+        const fenceNow = toUtcIso(params.fencing.nowUtcIso);
+        if (
+          !lease ||
+          lease.ownerId !== params.fencing.ownerId ||
+          lease.claimToken !== params.fencing.claimToken ||
+          lease.leaseExpiresAt <= fenceNow
+        ) {
+          throw new PollerLeaseLostError(
+            `Telegram poller lease lost before completing update ${params.updateId}`
+          );
+        }
+      }
+      return false;
+    }
+
+    const curAttempts = typeof item.attempts === 'number' ? item.attempts : 1;
+    const maxAttempts = typeof item.maxAttempts === 'number' ? item.maxAttempts : 3;
+    const incrementedOnClaim = item.attemptsIncrementedOnClaim !== false;
+
+    let effectiveOutcome: string = params.outcome;
+    let nextAttempts = curAttempts;
+    if (params.outcome === 'PENDING_CONFIRMATION') {
+      if (incrementedOnClaim) {
+        nextAttempts = Math.max(0, curAttempts - 1);
+      }
+    } else {
+      if (params.outcome === 'FAILED_RETRYABLE' && !incrementedOnClaim) {
+        nextAttempts = curAttempts + 1;
+      }
+      if (params.outcome === 'FAILED_RETRYABLE' && nextAttempts >= maxAttempts) {
+        effectiveOutcome = 'FAILED_TERMINAL';
+      }
+    }
+
+    const setParts = [
+      '#status = :outcome',
+      'updatedAt = :nowUtc',
+      'attempts = :nextAttempts',
+      'attemptsIncrementedOnClaim = :falseVal',
+    ];
+    const removeParts = ['claimToken', 'claimExpiresAt'];
+    const names: Record<string, string> = { '#status': 'status' };
+    const values: Record<string, unknown> = {
+      ':outcome': effectiveOutcome,
+      ':nowUtc': nowUtc,
+      ':nextAttempts': nextAttempts,
+      ':falseVal': false,
+      ':proc': 'PROCESSING',
+      ':token': params.claimToken,
+    };
+
+    if (params.outcome === 'PENDING_CONFIRMATION') {
+      const existingPendingSince =
+        typeof item.pendingSinceUtc === 'string' ? item.pendingSinceUtc : undefined;
+      const pendingSince =
+        existingPendingSince ?? (params.pendingSinceUtc ? toUtcIso(params.pendingSinceUtc) : nowUtc);
+      const nextAttemptAt = params.nextAttemptAtUtc ? toUtcIso(params.nextAttemptAtUtc) : nowUtc;
+      setParts.push('pendingSinceUtc = :pendingSince', 'nextAttemptAt = :nextAttemptAt');
+      values[':pendingSince'] = pendingSince;
+      values[':nextAttemptAt'] = nextAttemptAt;
+    } else {
+      removeParts.push('nextAttemptAt');
+    }
+
+    if (params.ttlEpochSeconds !== undefined) {
+      setParts.push('#ttl = :ttl');
+      names['#ttl'] = 'ttl';
+      values[':ttl'] = params.ttlEpochSeconds;
+    }
+    if (params.errorMessage !== undefined) {
+      setParts.push('lastError = :err');
+      values[':err'] = params.errorMessage;
+    }
+
+    const updateSpec = {
+      TableName: this.tableName,
+      Key: { PK: `TELEGRAM_UPDATE#${params.updateId}`, SK: 'DEDUPE' },
+      UpdateExpression: `SET ${setParts.join(', ')} REMOVE ${removeParts.join(', ')}`,
+      ConditionExpression: 'attribute_exists(PK) AND #status = :proc AND claimToken = :token',
+      ExpressionAttributeNames: names,
+      ExpressionAttributeValues: values,
+    };
+
+    if (params.fencing) {
+      const fenceNow = toUtcIso(params.fencing.nowUtcIso);
+      try {
+        await this.doc.send(
+          new TransactWriteCommand({
+            TransactItems: [
+              {
+                ConditionCheck: {
+                  TableName: this.tableName,
+                  Key: { PK: 'TELEGRAM_POLLER', SK: 'LEASE' },
+                  ConditionExpression:
+                    'attribute_exists(PK) AND ownerId = :ownerId AND claimToken = :leaseToken AND leaseExpiresAt > :fenceNow',
+                  ExpressionAttributeValues: {
+                    ':ownerId': params.fencing.ownerId,
+                    ':leaseToken': params.fencing.claimToken,
+                    ':fenceNow': fenceNow,
+                  },
+                },
+              },
+              { Update: updateSpec },
+            ],
+          })
+        );
+        return true;
+      } catch (err) {
+        const reasons = getTransactionCancellationReasons(err);
+        if (reasons) {
+          if (reasons[0] === 'ConditionalCheckFailed') {
+            throw new PollerLeaseLostError(
+              `Telegram poller lease lost while completing update ${params.updateId}`
+            );
+          }
+          if (reasons[1] === 'ConditionalCheckFailed') {
+            return false;
+          }
+        }
+        throw err;
+      }
+    }
+
+    try {
+      await this.doc.send(new UpdateCommand(updateSpec));
+      return true;
+    } catch (err) {
+      if (isConditionalFailure(err)) return false;
+      throw err;
+    }
+  }
+
+  async getPollerLease(): Promise<TelegramPollerLease | null> {
+    const res = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: { PK: 'TELEGRAM_POLLER', SK: 'LEASE' },
+        ConsistentRead: true,
+      })
+    );
+    if (!res.Item) return null;
+    const item = res.Item as Record<string, unknown>;
+    if (
+      typeof item.ownerId !== 'string' ||
+      typeof item.claimToken !== 'string' ||
+      typeof item.leaseExpiresAt !== 'string'
+    ) {
+      return null;
+    }
+    return {
+      ownerId: item.ownerId,
+      claimToken: item.claimToken,
+      acquiredAt: String(item.acquiredAt ?? item.updatedAt ?? ''),
+      leaseExpiresAt: item.leaseExpiresAt,
+      updatedAt: String(item.updatedAt ?? ''),
+    };
+  }
+
+  async claimPollerLease(params: {
+    ownerId: string;
+    claimToken: string;
+    nowUtcIso: string;
+    leaseExpiresAtUtc: string;
+  }): Promise<boolean> {
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const expUtc = toUtcIso(params.leaseExpiresAtUtc);
+    try {
+      await this.doc.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { PK: 'TELEGRAM_POLLER', SK: 'LEASE' },
+          UpdateExpression:
+            'SET entityType = :et, ownerId = :ownerId, claimToken = :token, leaseExpiresAt = :exp, updatedAt = :nowUtc, acquiredAt = :nowUtc',
+          ConditionExpression:
+            'attribute_not_exists(PK) OR leaseExpiresAt <= :nowUtc OR (ownerId = :ownerId AND claimToken = :token)',
+          ExpressionAttributeValues: {
+            ':et': 'TELEGRAM_POLLER_LEASE',
+            ':ownerId': params.ownerId,
+            ':token': params.claimToken,
+            ':exp': expUtc,
+            ':nowUtc': nowUtc,
+          },
+        })
+      );
+      return true;
+    } catch (err) {
+      if (isConditionalFailure(err)) return false;
+      throw err;
+    }
+  }
+
+  async renewPollerLease(params: {
+    ownerId: string;
+    claimToken: string;
+    nowUtcIso: string;
+    leaseExpiresAtUtc: string;
+  }): Promise<boolean> {
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const expUtc = toUtcIso(params.leaseExpiresAtUtc);
+    try {
+      await this.doc.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { PK: 'TELEGRAM_POLLER', SK: 'LEASE' },
+          UpdateExpression: 'SET leaseExpiresAt = :exp, updatedAt = :nowUtc',
+          ConditionExpression:
+            'attribute_exists(PK) AND ownerId = :ownerId AND claimToken = :token AND leaseExpiresAt > :nowUtc',
+          ExpressionAttributeValues: {
+            ':ownerId': params.ownerId,
+            ':token': params.claimToken,
+            ':exp': expUtc,
+            ':nowUtc': nowUtc,
+          },
+        })
+      );
+      return true;
+    } catch (err) {
+      if (isConditionalFailure(err)) return false;
+      throw err;
+    }
+  }
+
+  async releasePollerLease(params: {
+    ownerId: string;
+    claimToken: string;
+  }): Promise<boolean> {
+    try {
+      await this.doc.send(
+        new DeleteCommand({
+          TableName: this.tableName,
+          Key: { PK: 'TELEGRAM_POLLER', SK: 'LEASE' },
+          ConditionExpression:
+            'attribute_exists(PK) AND ownerId = :ownerId AND claimToken = :token',
+          ExpressionAttributeValues: {
+            ':ownerId': params.ownerId,
+            ':token': params.claimToken,
+          },
+        })
+      );
+      return true;
+    } catch (err) {
+      if (isConditionalFailure(err)) return false;
+      throw err;
+    }
+  }
+}
+
 export function createDynamoRepos(
   doc: DynamoDBDocumentClient,
   tableName = 'FogMode'
@@ -1364,8 +2701,10 @@ export function createDynamoRepos(
     snapshots: new DynamoSnapshotRepo(doc, tableName),
     risks: new DynamoRiskRepo(doc, tableName),
     notifications: new DynamoNotificationRepo(doc, tableName),
+    ack: new DynamoAckRepo(doc, tableName),
     budget: new DynamoBudgetRepo(doc, tableName),
     watchdog: new DynamoWatchdogRepo(doc, tableName),
     ticks: new DynamoTickDedupeRepo(doc, tableName),
+    telegram: new DynamoTelegramRepo(doc, tableName),
   };
 }

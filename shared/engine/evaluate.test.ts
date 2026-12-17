@@ -676,7 +676,8 @@ describe('shared/engine evaluate()', () => {
       now: '2026-12-10T17:45:00+05:30',
     });
     expect(res.level).toBe('MISSED');
-    expect(res.reasons).toContain('MISSED_OBSERVED');
+    expect(res.missedCertainty).toBe('CONFIRMED');
+    expect(res.reasons).toContain('MISSED_CONFIRMED');
   });
 
   it('returns UNKNOWN when either train is cancelled or terminated', () => {
@@ -1174,5 +1175,77 @@ describe('shared/engine evaluate()', () => {
       expect(mixed.level).toBe('UNKNOWN');
       expect(mixed.reasons).toContain('MIXED_DATA_LABELS');
     }
+  });
+
+  it('distinguishes MISSED_CONFIRMED, MISSED_ESTIMATED, and equal timestamps (Phase 4A missed safety)', () => {
+    const evalNow = '2026-12-17T17:45:00+05:30';
+    const srcNow = '2026-12-17T17:44:00+05:30';
+
+    // 1. Observed B departure + fresh predicted A strictly after -> MISSED_ESTIMATED
+    const estimated = evaluate({
+      trainA: makeSnapshot({
+        trainNumber: '12367',
+        arrivalAt: '2026-12-17T17:55:00+05:30',
+        arrivalProvenance: 'predicted',
+        sourceUpdatedAt: srcNow,
+      }),
+      trainB: makeSnapshot({
+        trainNumber: '20801',
+        departureAt: '2026-12-17T17:40:00+05:30',
+        departureProvenance: 'observed',
+        sourceUpdatedAt: srcNow,
+      }),
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: evalNow,
+    });
+    expect(estimated.level).toBe('MISSED');
+    expect(estimated.missedCertainty).toBe('ESTIMATED');
+    expect(estimated.reasons).toContain('MISSED_ESTIMATED');
+    expect(estimated.sourceUpdatedAtA).toBe(srcNow);
+    expect(estimated.sourceUpdatedAtB).toBe(srcNow);
+
+    // 2. Equal observed arrivalA === departureB must NEVER yield MISSED_CONFIRMED
+    const equalObserved = evaluate({
+      trainA: makeSnapshot({
+        trainNumber: '12367',
+        arrivalAt: '2026-12-17T17:40:00+05:30',
+        arrivalProvenance: 'observed',
+        sourceUpdatedAt: srcNow,
+      }),
+      trainB: makeSnapshot({
+        trainNumber: '20801',
+        departureAt: '2026-12-17T17:40:00+05:30',
+        departureProvenance: 'observed',
+        sourceUpdatedAt: srcNow,
+      }),
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: evalNow,
+    });
+    expect(equalObserved.level).toBe('UNKNOWN');
+    expect(equalObserved.missedCertainty).toBeUndefined();
+    expect(equalObserved.reasons).toContain('B_DEPARTED_OUTCOME_UNKNOWN');
+
+    // 3. Stale predicted arrival A cannot produce MISSED_ESTIMATED
+    const stalePred = evaluate({
+      trainA: makeSnapshot({
+        trainNumber: '12367',
+        arrivalAt: '2026-12-17T17:55:00+05:30',
+        arrivalProvenance: 'predicted',
+        sourceUpdatedAt: '2026-12-17T16:30:00+05:30',
+      }),
+      trainB: makeSnapshot({
+        trainNumber: '20801',
+        departureAt: '2026-12-17T17:40:00+05:30',
+        departureProvenance: 'observed',
+        sourceUpdatedAt: srcNow,
+      }),
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: evalNow,
+    });
+    expect(stalePred.level).toBe('UNKNOWN');
+    expect(stalePred.reasons).toContain('STALE_DATA');
   });
 });

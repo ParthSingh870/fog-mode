@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
@@ -9,14 +9,22 @@ import {
 } from '../../shared/engine';
 import {
   PROFILE_MINUTES,
+  type AckRecord,
+  type AlertKind,
   type DataLabel,
+  type DashboardNotificationRecord,
   type Journey,
+  type MissedCertainty,
+  type NotificationOutboxStatus,
   type ProfilePreset,
   type RiskEvaluation,
+  type RiskLevel,
   type TrainSnapshot,
 } from '../../shared/types';
 import type { RepoBundle } from '../repositories/inMemoryRepo';
+import { hashJourneyToken } from './authService';
 import { normaliseRailRadarResponse, toIstIso } from './normaliser';
+import { loadTelegramConfig } from './telegramConfig';
 
 export const CreateJourneyInputSchema = z.object({
   trainANumber: z.string().trim().min(3).max(10),
@@ -60,6 +68,7 @@ export interface PublicJourneySummary {
   language: 'en' | 'hinglish';
   dataMode: DataLabel;
   status: Journey['status'];
+  telegramLinked: boolean;
   nextCheckAt: string;
   createdAt: string;
   updatedAt: string;
@@ -72,8 +81,30 @@ export class JourneyNotFoundError extends Error {
   }
 }
 
+export class InvalidJourneyActionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidJourneyActionError';
+  }
+}
+
+export const AcknowledgeInputSchema = z.object({
+  level: z.enum(['WATCH', 'AT_RISK', 'CRITICAL', 'MISSED']).optional(),
+  episodeId: z.string().trim().min(1).max(64).optional(),
+  notificationKey: z.string().trim().min(1).max(160).optional(),
+});
+
+const ACK_SEVERITY: Record<RiskLevel, number> = {
+  UNKNOWN: 0,
+  SAFE: 1,
+  WATCH: 2,
+  AT_RISK: 3,
+  CRITICAL: 4,
+  MISSED: 5,
+};
+
 function hashToken(token: string): string {
-  return createHash('sha256').update(token).digest('hex');
+  return hashJourneyToken(token);
 }
 
 export function toPublicJourney(journey: Journey): PublicJourneySummary {
@@ -90,9 +121,55 @@ export function toPublicJourney(journey: Journey): PublicJourneySummary {
     language: journey.language,
     dataMode: journey.dataMode ?? 'LIVE',
     status: journey.status,
+    telegramLinked: Boolean(journey.telegramChatId),
     nextCheckAt: journey.nextCheckAt,
     createdAt: journey.createdAt,
     updatedAt: journey.updatedAt,
+  };
+}
+
+const TELEGRAM_BINDING_TTL_SECONDS = 15 * 60;
+
+export async function createTelegramBindingLink(
+  journey: Journey,
+  repos: RepoBundle,
+  options: { nowIso?: string; botUsername?: string } = {}
+): Promise<{
+  journeyId: string;
+  telegramDeepLink: string;
+  expiresAt: string;
+  expiresInSeconds: number;
+}> {
+  if (!repos.telegram) {
+    throw new InvalidJourneyActionError('Telegram binding repository is unavailable.');
+  }
+  if (journey.status !== 'ACTIVE') {
+    throw new InvalidJourneyActionError(
+      `Cannot link Telegram to a journey with status ${journey.status}.`
+    );
+  }
+  const nowIso = toIstIso(options.nowIso ?? new Date().toISOString());
+  const nowMs = Date.parse(nowIso);
+  const expiresAtIso = new Date(nowMs + TELEGRAM_BINDING_TTL_SECONDS * 1000).toISOString();
+  const ttlEpochSeconds = Math.floor(nowMs / 1000) + TELEGRAM_BINDING_TTL_SECONDS + 300;
+  const rawCode = randomBytes(18).toString('base64url');
+  const codeHash = hashToken(rawCode);
+
+  await repos.telegram.createBindingCode({
+    codeHash,
+    journeyId: journey.journeyId,
+    createdAtIso: nowIso,
+    expiresAtIso,
+    ttlEpochSeconds,
+  });
+
+  const cfg = loadTelegramConfig();
+  const botUsername = (options.botUsername ?? cfg.botUsername).replace(/^@/, '');
+  return {
+    journeyId: journey.journeyId,
+    telegramDeepLink: `https://t.me/${botUsername}?start=${rawCode}`,
+    expiresAt: expiresAtIso,
+    expiresInSeconds: TELEGRAM_BINDING_TTL_SECONDS,
   };
 }
 
@@ -104,6 +181,7 @@ export async function createJourney(
   journeyId: string;
   token: string;
   telegramDeepLink: string;
+  telegramLinkExpiresAt?: string;
   journey: PublicJourneySummary;
 }> {
   const input = CreateJourneyInputSchema.parse(rawInput);
@@ -144,11 +222,22 @@ export async function createJourney(
 
   await repos.journeys.create(journey);
 
-  const botUsername = options.botUsername ?? process.env.TELEGRAM_BOT_USERNAME ?? 'FogModeBot';
+  if (repos.telegram) {
+    const link = await createTelegramBindingLink(journey, repos, options);
+    return {
+      journeyId,
+      token: rawToken,
+      telegramDeepLink: link.telegramDeepLink,
+      telegramLinkExpiresAt: link.expiresAt,
+      journey: toPublicJourney(journey),
+    };
+  }
+
+  const botUsername = (options.botUsername ?? loadTelegramConfig().botUsername).replace(/^@/, '');
   return {
     journeyId,
     token: rawToken,
-    telegramDeepLink: `https://t.me/${botUsername}?start=${journeyId}`,
+    telegramDeepLink: `https://t.me/${botUsername}`,
     journey: toPublicJourney(journey),
   };
 }
@@ -301,5 +390,195 @@ export async function getJourneyRisk(
     retrospectiveNote: isRecordedPair
       ? 'Retrospective evaluation reconstructed from recorded observed timestamps; not live predictions.'
       : undefined,
+  };
+}
+
+export async function acknowledgeJourney(
+  journey: Journey,
+  rawBody: unknown,
+  repos: RepoBundle,
+  options: { nowIso?: string } = {}
+): Promise<{
+  journeyId: string;
+  ack: AckRecord;
+  updated: boolean;
+  reason?: string;
+  note: string;
+}> {
+  const input = AcknowledgeInputSchema.parse(rawBody ?? {});
+  const nowIso = toIstIso(options.nowIso ?? new Date().toISOString());
+  const existingNotifications = await repos.notifications.listByJourney(journey.journeyId);
+
+  let matchedNotification = undefined;
+  if (input.notificationKey) {
+    matchedNotification = existingNotifications.find(
+      (n) => n.notificationKey === input.notificationKey
+    );
+    if (!matchedNotification) {
+      throw new InvalidJourneyActionError(
+        `Notification "${input.notificationKey}" was not found for journey ${journey.journeyId}`
+      );
+    }
+    if (input.episodeId && matchedNotification.episode !== input.episodeId) {
+      throw new InvalidJourneyActionError(
+        `Notification "${input.notificationKey}" belongs to episode "${matchedNotification.episode}", not "${input.episodeId}"`
+      );
+    }
+  }
+
+  const resolvedEpisodeId =
+    input.episodeId ??
+    matchedNotification?.episode ??
+    (journey.alertState.episodeActive ? journey.alertState.episodeId : undefined);
+
+  if (resolvedEpisodeId) {
+    const knownEpisode =
+      journey.alertState.episodeId === resolvedEpisodeId ||
+      existingNotifications.some((n) => n.episode === resolvedEpisodeId);
+    if (!knownEpisode) {
+      throw new InvalidJourneyActionError(
+        `Unknown or inactive episodeId "${resolvedEpisodeId}" for journey ${journey.journeyId}`
+      );
+    }
+  }
+
+  const maxAllowedRank = Math.max(
+    ACK_SEVERITY[journey.alertState.confirmedLevel],
+    journey.lastRisk ? ACK_SEVERITY[journey.lastRisk.level] : 0,
+    matchedNotification ? ACK_SEVERITY[matchedNotification.level] : 0,
+    ...existingNotifications
+      .filter((n) => !resolvedEpisodeId || n.episode === resolvedEpisodeId)
+      .map((n) => ACK_SEVERITY[n.level])
+  );
+
+  let resolvedLevel: RiskLevel | undefined = input.level ?? matchedNotification?.level;
+  if (!resolvedLevel) {
+    if (ACK_SEVERITY[journey.alertState.confirmedLevel] >= ACK_SEVERITY.WATCH) {
+      resolvedLevel = journey.alertState.confirmedLevel;
+    } else if (journey.lastRisk && ACK_SEVERITY[journey.lastRisk.level] >= ACK_SEVERITY.WATCH) {
+      resolvedLevel = journey.lastRisk.level;
+    } else {
+      throw new InvalidJourneyActionError(
+        'No active WATCH or higher alert level to acknowledge; specify level or notificationKey from an existing alert.'
+      );
+    }
+  }
+
+  if (ACK_SEVERITY[resolvedLevel] > maxAllowedRank && maxAllowedRank >= ACK_SEVERITY.WATCH) {
+    throw new InvalidJourneyActionError(
+      `Cannot acknowledge "${resolvedLevel}" before an alert or risk evaluation of that severity has occurred.`
+    );
+  }
+  if (maxAllowedRank < ACK_SEVERITY.WATCH) {
+    throw new InvalidJourneyActionError(
+      'Cannot acknowledge when no WATCH or higher risk evaluation or alert has occurred.'
+    );
+  }
+
+  const res = await repos.ack.putAck({
+    journeyId: journey.journeyId,
+    ackedLevel: resolvedLevel,
+    ackedEpisodeId: resolvedEpisodeId,
+    ackedNotificationKey: input.notificationKey,
+    ackedAtIso: nowIso,
+  });
+
+  return {
+    journeyId: journey.journeyId,
+    ack: res.ack,
+    updated: res.updated,
+    reason: res.reason,
+    note: 'Acknowledgement recorded in SK=ACK. Transfer completion is not assumed and monitoring continues.',
+  };
+}
+
+export async function stopJourney(
+  journey: Journey,
+  repos: RepoBundle,
+  options: { nowIso?: string } = {}
+): Promise<{
+  journeyId: string;
+  status: Journey['status'];
+  updatedAt: string;
+  stopped: boolean;
+}> {
+  const nowIso = toIstIso(options.nowIso ?? new Date().toISOString());
+  const updated = (await repos.journeys.stop(journey.journeyId, nowIso)) ?? journey;
+  return {
+    journeyId: updated.journeyId,
+    status: updated.status,
+    updatedAt: updated.updatedAt,
+    stopped: updated.status === 'STOPPED_BY_USER' || updated.status === 'STOPPED',
+  };
+}
+
+export interface RedactedOutboxNotification {
+  notificationKey?: string;
+  episode: string;
+  level: RiskLevel;
+  alertKind?: AlertKind;
+  missedCertainty?: MissedCertainty;
+  reminderNumber?: number;
+  status: NotificationOutboxStatus | 'ACKED';
+  channel: 'TELEGRAM' | 'DASHBOARD';
+  messageText: string;
+  createdAt: string;
+  nextAttemptAt?: string;
+  sentAt?: string;
+  deliveredAt?: string;
+  suppressedAt?: string;
+  suppressedReason?: string;
+  retryCount: number;
+}
+
+export async function listJourneyNotifications(
+  journey: Journey,
+  repos: RepoBundle,
+  options: { limit?: number; cursor?: string } = {}
+): Promise<{
+  journeyId: string;
+  status: Journey['status'];
+  ack: AckRecord | null;
+  notifications: RedactedOutboxNotification[];
+  dashboardNotifications: DashboardNotificationRecord[];
+  nextCursor?: string;
+}> {
+  const rawLimit = options.limit ?? 20;
+  if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 50) {
+    throw new InvalidJourneyActionError('limit must be an integer between 1 and 50');
+  }
+
+  const [ack, page, dash] = await Promise.all([
+    repos.ack.get(journey.journeyId),
+    repos.notifications.listPageByJourney(journey.journeyId, rawLimit, options.cursor),
+    repos.notifications.listDashboardNotifications(journey.journeyId, rawLimit),
+  ]);
+
+  const notifications: RedactedOutboxNotification[] = page.items.map((n) => ({
+    notificationKey: n.notificationKey,
+    episode: n.episode,
+    level: n.level,
+    alertKind: n.alertKind,
+    missedCertainty: n.missedCertainty,
+    reminderNumber: n.reminderNumber,
+    status: n.status,
+    channel: n.channel,
+    messageText: n.messageText,
+    createdAt: n.createdAt,
+    nextAttemptAt: n.nextAttemptAt,
+    sentAt: n.sentAt,
+    deliveredAt: n.deliveredAt,
+    suppressedAt: n.suppressedAt,
+    suppressedReason: n.suppressedReason,
+    retryCount: n.retryCount,
+  }));
+
+  return {
+    journeyId: journey.journeyId,
+    status: journey.status,
+    ack,
+    notifications,
+    dashboardNotifications: dash.items,
+    nextCursor: page.nextCursor,
   };
 }

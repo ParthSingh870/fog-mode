@@ -83,11 +83,13 @@ describe('monitorService, budget sync, watchdog & partial batch isolation', () =
     const s1 = await runMonitorTick({ scheduledAt: '2026-12-17T16:05:00+05:30' }, deps);
     expect(s1.dueCount).toBe(1);
     expect(s1.processedCount).toBe(1);
-    expect(s1.intentsClaimedCount).toBe(1);
-    expect(sink.intents).toHaveLength(1);
+    // Phase 4A requires 2 consecutive fresh evaluations before confirming WATCH
+    expect(s1.intentsClaimedCount).toBe(0);
+    expect(sink.intents).toHaveLength(0);
 
     const updated = await repos.journeys.getById('j_due');
     expect(updated?.lastRisk?.level).toBe('WATCH');
+    expect(updated?.alertState.pendingWatchCount).toBe(1);
     expect(updated?.lastCheckedAt).toBe(nowIso);
     expect((await repos.risks.listByJourney('j_due')).length).toBe(1);
 
@@ -135,7 +137,7 @@ describe('monitorService, budget sync, watchdog & partial batch isolation', () =
     });
 
     let failFlaky = true;
-    const sim = setupSimProvider(40);
+    const sim = setupSimProvider(20); // CRITICAL -> immediate notification intent on 1st tick under Phase 4A
     const flakyProvider = {
       label: 'SIMULATED' as const,
       name: 'flaky-sim',
@@ -363,7 +365,7 @@ describe('monitorService, budget sync, watchdog & partial batch isolation', () =
   it('maintains atomic crash consistency across commitTickEvaluation without losing notification intents or duplicating writes', async () => {
     const repos = createInMemoryRepos();
     await repos.journeys.create(makeJourney('j_crash', '2026-12-17T16:00:00+05:30'));
-    const sim = setupSimProvider(40); // WATCH
+    const sim = setupSimProvider(20); // CRITICAL -> immediate notification intent on 1st tick
 
     let crashOnCommit = true;
     const origCommit = repos.journeys.commitTickEvaluation.bind(repos.journeys);
@@ -420,7 +422,7 @@ describe('monitorService, budget sync, watchdog & partial batch isolation', () =
     expect(retryAttempt.batchItemFailures).toEqual([]);
     expect((await repos.risks.listByJourney('j_crash')).length).toBe(1);
     expect((await repos.notifications.listByJourney('j_crash')).length).toBe(1);
-    expect((await repos.journeys.getById('j_crash'))?.lastRisk?.level).toBe('WATCH');
+    expect((await repos.journeys.getById('j_crash'))?.lastRisk?.level).toBe('CRITICAL');
     expect((await repos.journeys.getById('j_crash'))?.lastProcessedTickId).toBe(
       'tick_2026-12-17T10:35'
     );
@@ -633,19 +635,23 @@ describe('monitorService, budget sync, watchdog & partial batch isolation', () =
       dataMode: 'LIVE',
     });
 
-    // Seed pre-existing notification intent for same episode
+    // Seed pre-existing Phase 4A outbox intent for the exact same CRITICAL key
     await repos.notifications.claim({
       journeyId: 'j_existing_notif',
-      level: 'WATCH',
-      episode: '2026-12-17_WATCH',
-      status: 'CLAIMED',
+      level: 'CRITICAL',
+      episode: 'ep_1',
+      notificationKey: 'ESCALATION:ep_1:CRITICAL:1',
+      schemaVersion: 2,
+      alertKind: 'ESCALATION',
+      status: 'PENDING',
       channel: 'DASHBOARD',
       messageText: 'already claimed earlier',
       createdAt: '2026-12-17T16:00:00+05:30',
+      nextAttemptAt: '2026-12-17T10:30:00.000Z',
       retryCount: 0,
     });
 
-    const sim = setupSimProvider(40); // WATCH
+    const sim = setupSimProvider(20); // CRITICAL -> attempts ESCALATION:ep_1:CRITICAL:1
     const res = await runMonitorTick(
       { scheduledAt: '2026-12-17T16:05:00+05:30' },
       {
@@ -656,7 +662,7 @@ describe('monitorService, budget sync, watchdog & partial batch isolation', () =
     );
     expect(res.processedCount).toBe(2);
     const updatedSim = await repos.journeys.getById('j_existing_notif');
-    expect(updatedSim?.lastRisk?.level).toBe('WATCH');
+    expect(updatedSim?.lastRisk?.level).toBe('CRITICAL');
     expect(await repos.notifications.listByJourney('j_existing_notif')).toHaveLength(1);
 
     // LIVE journey evaluated by SIMULATED worker gets UNKNOWN DATA_MODE_MISMATCH without reading simulated data

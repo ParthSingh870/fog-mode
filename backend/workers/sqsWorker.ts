@@ -6,6 +6,8 @@ import type { MonitorTickDeps } from '../services/monitorService';
 import { ClaimedIntentSink } from '../services/notificationSink';
 import { resolveSnapshotProvider } from '../services/providerFactory';
 import { SnapshotCoordinator } from '../services/snapshotProviders';
+import { HttpTelegramClient } from '../services/telegramClient';
+import { loadTelegramConfig } from '../services/telegramConfig';
 import { pollSqsOnce } from './sqsPoller';
 
 async function main(): Promise<void> {
@@ -28,10 +30,12 @@ async function main(): Promise<void> {
     defaultMode: profile === 'aws-local' ? 'recorded' : 'simulated',
   });
 
+  const tgConfig = loadTelegramConfig();
   const deps: MonitorTickDeps = {
     repos,
     coordinator: new SnapshotCoordinator(repos.snapshots, provider),
     notificationSink: new ClaimedIntentSink(repos.notifications),
+    telegramClient: tgConfig.enabled ? new HttpTelegramClient(tgConfig) : undefined,
     workerId: process.env.WORKER_ID ?? `sqs-worker-${process.pid}`,
     evaluationMode: provider.label === 'RECORDED' ? 'retrospective' : 'live',
   };

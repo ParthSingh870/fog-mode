@@ -234,4 +234,229 @@ describe('backend/handlers/api (InMemoryRepo)', () => {
       else process.env.FOGMODE_PROFILE = prevProfile;
     }
   });
+
+  it('enforces header-only journey token auth and handles acknowledge, stop, and paginated redacted notifications', async () => {
+    const repos = createInMemoryRepos();
+    const nowIso = '2026-12-17T17:15:00+05:30';
+    const handler = createApiHandler({ repos, nowIso: () => nowIso });
+
+    const createRes = await handler({
+      httpMethod: 'POST',
+      path: '/journeys',
+      body: JSON.stringify({
+        trainANumber: '12367',
+        trainADate: '2026-12-17',
+        trainBNumber: '20801',
+        trainBDate: '2026-12-17',
+        interchangeStation: 'PNBE',
+        dataMode: 'SIMULATED',
+      }),
+    });
+    const { journeyId, token } = JSON.parse(createRes.body) as {
+      journeyId: string;
+      token: string;
+    };
+
+    // Missing / wrong / query-string token MUST return 401
+    expect(
+      (await handler({ httpMethod: 'GET', path: `/journeys/${journeyId}/notifications` })).statusCode
+    ).toBe(401);
+    expect(
+      (
+        await handler({
+          httpMethod: 'GET',
+          path: `/journeys/${journeyId}/notifications`,
+          queryStringParameters: { token },
+        })
+      ).statusCode
+    ).toBe(401);
+    expect(
+      (
+        await handler({
+          httpMethod: 'POST',
+          path: `/journeys/${journeyId}/stop`,
+          headers: { authorization: 'Bearer wrong-token' },
+        })
+      ).statusCode
+    ).toBe(401);
+    expect(
+      (
+        await handler({
+          httpMethod: 'POST',
+          path: `/journeys/${journeyId}/acknowledge`,
+          headers: { 'X-Journey-Token': 'wrong-token' },
+          body: JSON.stringify({ level: 'WATCH' }),
+        })
+      ).statusCode
+    ).toBe(401);
+
+    // Seed two outbox notifications + one dashboard notification for pagination & redaction tests
+    await repos.notifications.claim({
+      journeyId,
+      level: 'WATCH',
+      episode: 'ep_1',
+      notificationKey: 'ESCALATION:ep_1:WATCH:1',
+      schemaVersion: 2,
+      alertKind: 'ESCALATION',
+      status: 'SENT',
+      channel: 'DASHBOARD',
+      messageText: 'Watch notice',
+      createdAt: '2026-12-17T17:10:00+05:30',
+      sentAt: '2026-12-17T17:10:02+05:30',
+      claimToken: 'secret-claim-token-must-be-redacted',
+      retryCount: 0,
+    });
+    await repos.notifications.claim({
+      journeyId,
+      level: 'CRITICAL',
+      episode: 'ep_1',
+      notificationKey: 'ESCALATION:ep_1:CRITICAL:2',
+      schemaVersion: 2,
+      alertKind: 'ESCALATION',
+      status: 'SENT',
+      channel: 'DASHBOARD',
+      messageText: 'Critical notice',
+      createdAt: '2026-12-17T17:12:00+05:30',
+      sentAt: '2026-12-17T17:12:02+05:30',
+      claimToken: 'secret-claim-token-2',
+      retryCount: 0,
+    });
+    await repos.notifications.saveDashboardNotification({
+      journeyId,
+      notificationKey: 'ESCALATION:ep_1:CRITICAL:2',
+      episode: 'ep_1',
+      level: 'CRITICAL',
+      alertKind: 'ESCALATION',
+      messageText: 'Critical notice',
+      availableAt: '2026-12-17T11:42:02.000Z',
+      channel: 'DASHBOARD',
+      externalDeliveryStatus: 'NOT_APPLICABLE_PHASE_4A',
+    });
+
+    // Reject arbitrary unknown notificationKey or higher level before it occurred
+    const badKey = await handler({
+      httpMethod: 'POST',
+      path: `/journeys/${journeyId}/acknowledge`,
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ notificationKey: 'NONEXISTENT_KEY' }),
+    });
+    expect(badKey.statusCode).toBe(400);
+
+    // Valid acknowledge via X-Journey-Token stores SK=ACK separately without stopping journey
+    const ackRes1 = await handler({
+      httpMethod: 'POST',
+      path: `/journeys/${journeyId}/acknowledge`,
+      headers: { 'x-journey-token': token },
+      body: JSON.stringify({ notificationKey: 'ESCALATION:ep_1:CRITICAL:2' }),
+    });
+    expect(ackRes1.statusCode).toBe(200);
+    const ackBody1 = JSON.parse(ackRes1.body) as {
+      ack: { ackedLevel: string; ackVersion: number; ackedEpisodeId: string };
+      updated: boolean;
+    };
+    expect(ackBody1.ack.ackedLevel).toBe('CRITICAL');
+    expect(ackBody1.ack.ackVersion).toBe(1);
+    expect(ackBody1.updated).toBe(true);
+
+    // Idempotent downgrade/equal ACK does not regress ackedLevel
+    const ackRes2 = await handler({
+      httpMethod: 'POST',
+      path: `/journeys/${journeyId}/acknowledge`,
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ level: 'WATCH', episodeId: 'ep_1' }),
+    });
+    expect(ackRes2.statusCode).toBe(200);
+    expect(JSON.parse(ackRes2.body).updated).toBe(false);
+    expect((await repos.journeys.getById(journeyId))?.status).toBe('ACTIVE');
+
+    // Paginated GET /notifications redacts internal tokens and exposes dashboardNotifications
+    const p1 = await handler({
+      httpMethod: 'GET',
+      path: `/journeys/${journeyId}/notifications`,
+      headers: { authorization: `Bearer ${token}` },
+      queryStringParameters: { limit: '1' },
+    });
+    expect(p1.statusCode).toBe(200);
+    expect(p1.body).not.toContain('secret-claim-token');
+    expect(p1.body).not.toContain('tokenHash');
+    const p1Body = JSON.parse(p1.body) as {
+      notifications: Array<{ notificationKey: string }>;
+      nextCursor?: string;
+    };
+    expect(p1Body.notifications).toHaveLength(1);
+    expect(p1Body.nextCursor).toBeDefined();
+
+    // Stop journey idempotently transitions to STOPPED_BY_USER
+    const stop1 = await handler({
+      httpMethod: 'POST',
+      path: `/journeys/${journeyId}/stop`,
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(stop1.statusCode).toBe(200);
+    expect(JSON.parse(stop1.body).status).toBe('STOPPED_BY_USER');
+
+    const stop2 = await handler({
+      httpMethod: 'POST',
+      path: `/journeys/${journeyId}/stop`,
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(stop2.statusCode).toBe(200);
+    expect(JSON.parse(stop2.body).status).toBe('STOPPED_BY_USER');
+
+    // Re-issuing a Telegram link requires auth and rejects non-ACTIVE stopped journey
+    const unauthTgLink = await handler({
+      httpMethod: 'POST',
+      path: `/journeys/${journeyId}/telegram/link`,
+      queryStringParameters: { token },
+    });
+    expect(unauthTgLink.statusCode).toBe(401);
+
+    const stoppedTgLink = await handler({
+      httpMethod: 'POST',
+      path: `/journeys/${journeyId}/telegram/link`,
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(stoppedTgLink.statusCode).toBe(400);
+  });
+
+  it('mints fresh 15m Telegram deep link for ACTIVE journey without exposing secret token or chatId', async () => {
+    const repos = createInMemoryRepos();
+    const nowIso = '2026-12-17T17:15:00+05:30';
+    const handler = createApiHandler({ repos, nowIso: () => nowIso });
+
+    const createdRes = await handler({
+      httpMethod: 'POST',
+      path: '/journeys',
+      body: JSON.stringify({
+        trainANumber: '12367',
+        trainADate: '2026-12-17',
+        trainBNumber: '20801',
+        trainBDate: '2026-12-17',
+        interchangeStation: 'PNBE',
+        dataMode: 'SIMULATED',
+      }),
+    });
+    const created = JSON.parse(createdRes.body) as {
+      journeyId: string;
+      token: string;
+      telegramDeepLink: string;
+      journey: { telegramLinked: boolean };
+    };
+    expect(created.journey.telegramLinked).toBe(false);
+    expect(created.telegramDeepLink).toMatch(/^https:\/\/t\.me\/FogModeAlertsBot\?start=[A-Za-z0-9_-]{20,}$/);
+    expect(created.telegramDeepLink).not.toContain(created.token);
+
+    const linkRes = await handler({
+      httpMethod: 'POST',
+      path: `/journeys/${created.journeyId}/telegram/link`,
+      headers: { 'X-Journey-Token': created.token },
+    });
+    expect(linkRes.statusCode).toBe(200);
+    const linkBody = JSON.parse(linkRes.body) as {
+      telegramDeepLink: string;
+      expiresInSeconds: number;
+    };
+    expect(linkBody.expiresInSeconds).toBe(900);
+    expect(linkBody.telegramDeepLink).not.toBe(created.telegramDeepLink);
+  });
 });

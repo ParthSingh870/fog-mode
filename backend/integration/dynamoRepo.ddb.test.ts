@@ -98,7 +98,7 @@ describe(`DynamoRepo integration (isolated table ${tempTableName})`, () => {
 
     // Stop removes journey from DUE index
     const stopped = await reader.journeys.stop('jrn_due_ist', '2026-12-10T16:03:00+05:30');
-    expect(stopped?.status).toBe('STOPPED');
+    expect(stopped?.status).toBe('STOPPED_BY_USER');
     const dueAfterStop = await reader.journeys.listDue('2026-12-10T10:35:00Z');
     expect(dueAfterStop.map((j) => j.journeyId)).not.toContain('jrn_due_ist');
   });

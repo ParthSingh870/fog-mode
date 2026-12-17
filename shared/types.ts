@@ -4,6 +4,7 @@
 export type Provenance = 'observed' | 'predicted' | 'derived' | 'scheduled';
 export type DataLabel = 'LIVE' | 'RECORDED' | 'SIMULATED';
 export type RiskLevel = 'SAFE' | 'WATCH' | 'AT_RISK' | 'CRITICAL' | 'MISSED' | 'UNKNOWN';
+export type MissedCertainty = 'CONFIRMED' | 'ESTIMATED';
 export type LanguageCode = 'en' | 'hinglish';
 
 export type ProfilePreset =
@@ -60,19 +61,45 @@ export interface TrainSnapshot {
 export type JourneyStatus =
   | 'ACTIVE'
   | 'STOPPED'
+  | 'STOPPED_BY_USER'
   | 'RESOLVED_MISSED'
+  | 'RESOLVED_MISSED_CONFIRMED'
+  | 'COMPLETED_OUTCOME_UNKNOWN'
   | 'RESOLVED_MADE';
 
 export interface AlertState {
   confirmedLevel: RiskLevel;
   pendingLevel?: RiskLevel;
   pendingCount: number;
+  /** Separate escalation counters so WATCH never counts toward AT_RISK */
+  pendingWatchCount?: number;
+  pendingAtRiskCount?: number;
+  /** Downward confirmation tracking (requires 2 consecutive fresh evaluations) */
+  pendingRecoveryLevel?: RiskLevel;
+  pendingRecoveryCount?: number;
   lastFreshKey: string; // `${A.sourceUpdatedAt}|${B.sourceUpdatedAt}`
+  lastSourceUpdatedAtA?: string;
+  lastSourceUpdatedAtB?: string;
+  /** Durable episode state surviving worker restarts */
+  episodeId?: string;
+  episodeSeq?: number;
+  episodeActive?: boolean;
+  /** Sequential counter per escalation transition inside an episode so re-escalation gets a new key */
+  escalationSeq?: number;
   lastNotifiedLevel?: RiskLevel;
   lastNotifiedAt?: string;
+  lastCooldownByLevel?: Partial<Record<RiskLevel, string>>;
+  /** True once a non-UNKNOWN alert in the active episode was delivered on channel */
+  channelNotifiedInEpisode?: boolean;
+  missedEstimatedNotifiedInEpisode?: boolean;
+  missedConfirmedNotifiedInEpisode?: boolean;
+  unknownNoticeSeq?: number;
+  unknownNoticeActive?: boolean;
+  /** Legacy mirror; authoritative ACK lives at PK=JOURNEY#<id>, SK=ACK */
   ackedLevel?: RiskLevel;
   ackedAt?: string;
   reminders: number;
+  lastReminderAt?: string;
   staleNotified?: boolean;
 }
 
@@ -111,6 +138,9 @@ export type ReasonCode =
   | 'AT_RISK_MARGIN_TIGHT'
   | 'CRITICAL_MARGIN_NEGATIVE'
   | 'MISSED_OBSERVED'
+  | 'MISSED_CONFIRMED'
+  | 'MISSED_ESTIMATED'
+  | 'MISSED_ESTIMATED_CLEARED'
   | 'NOT_TRACKED_YET'
   | 'STALE_DATA'
   | 'MISSING_ARRIVAL_A'
@@ -142,11 +172,14 @@ export type TransferState =
 
 export interface RiskEvaluation {
   level: RiskLevel;
+  missedCertainty?: MissedCertainty;
   transferState?: TransferState;
   etaA?: TimePoint;
   etdB?: TimePoint;
   scheduledArrivalA?: string;
   scheduledDepartureB?: string;
+  sourceUpdatedAtA?: string;
+  sourceUpdatedAtB?: string;
   /** Total connection gap (etdB - etaA) in minutes; kept equal to availableMinutes for compatibility */
   connectionGapMinutes?: number;
   availableMinutes?: number;
@@ -177,12 +210,25 @@ export type PolicyAction =
   | 'NOTIFY_RECOVERY'
   | 'CLOSE_BY_DATA';
 
+export type AlertKind =
+  | 'ESCALATION'
+  | 'REMINDER'
+  | 'RECOVERY'
+  | 'UNKNOWN_NOTICE'
+  | 'MISSED_ESTIMATED'
+  | 'MISSED_CONFIRMED'
+  | 'ESTIMATED_MISSED_CLEARED';
+
 export interface PolicyDecision {
   action: PolicyAction;
   shouldNotify: boolean;
+  alertKind?: AlertKind;
   notifyLevel?: RiskLevel;
   episodeKey?: string;
+  notificationKey?: string;
+  reminderNumber?: number;
   reason: string;
+  isFreshUpdate: boolean;
   nextState: AlertState;
   closeStatus?: JourneyStatus;
 }
@@ -209,17 +255,65 @@ export interface RiskHistoryEntry {
   notified: boolean;
 }
 
+export type NotificationOutboxStatus =
+  | 'PENDING'
+  | 'CLAIMED'
+  | 'SENT'
+  | 'FAILED'
+  | 'SUPPRESSED'
+  | 'PERMANENT_FAILED';
+
 export interface NotificationRecord {
   journeyId: string;
   level: RiskLevel;
   episode: string;
-  status: 'CLAIMED' | 'SENT' | 'FAILED' | 'ACKED';
+  /** Deterministic outbox key distinguishing episode, kind, severity, reminder# and certainty */
+  notificationKey?: string;
+  /** Schema marker: 2 for Phase 4A outbox records; absent/1 for legacy Phase 3 records */
+  schemaVersion?: 1 | 2;
+  alertKind?: AlertKind;
+  reminderNumber?: number;
+  missedCertainty?: MissedCertainty;
+  status: NotificationOutboxStatus | 'ACKED';
   channel: 'TELEGRAM' | 'DASHBOARD';
   messageText: string;
   createdAt: string;
+  nextAttemptAt?: string;
+  claimToken?: string;
+  claimExpiresAt?: string;
   sentAt?: string;
+  deliveredAt?: string;
+  telegramMessageId?: number;
+  callbackData?: string;
+  suppressedAt?: string;
+  suppressedReason?: string;
   ackedAt?: string;
   retryCount: number;
+  maxAttempts?: number;
+  lastError?: string;
+}
+
+export interface AckRecord {
+  journeyId: string;
+  ackedLevel: RiskLevel;
+  ackedEpisodeId?: string;
+  ackedNotificationKey?: string;
+  ackedAt: string;
+  ackVersion: number;
+  updatedAt: string;
+}
+
+export interface DashboardNotificationRecord {
+  journeyId: string;
+  notificationKey: string;
+  episode: string;
+  level: RiskLevel;
+  alertKind?: AlertKind;
+  missedCertainty?: MissedCertainty;
+  messageText: string;
+  availableAt: string;
+  channel: 'DASHBOARD';
+  externalDeliveryStatus: 'NOT_APPLICABLE_PHASE_4A';
 }
 
 export interface WeatherContext {
@@ -334,6 +428,8 @@ export interface CommitTickEvaluationParams {
   commitNowIso: string;
   /** Optional injectable wall-clock callback invoked immediately before each transaction attempt & retry */
   resolveCommitNowIso?: () => string;
+  /** Optional optimistic guard against concurrent ACK changes (`0` means SK=ACK must not exist) */
+  expectedAckVersion?: number;
   updates: {
     alertState: AlertState;
     lastRisk: RiskEvaluation;
@@ -351,13 +447,15 @@ export interface CommitTickEvaluationParams {
   tickScheduledAtIso: string;
   tickTtlEpochSeconds: number;
   notificationIntent?: NotificationRecord;
+  notificationIntents?: NotificationRecord[];
 }
 
 export interface CommitTickEvaluationResult {
   committed: boolean;
-  reason?: 'LEASE_LOST_OR_EXPIRED' | 'DUPLICATE_TICK';
+  reason?: 'LEASE_LOST_OR_EXPIRED' | 'DUPLICATE_TICK' | 'ACK_VERSION_CONFLICT';
   notificationClaimed: boolean;
   notificationAlreadyExists: boolean;
+  claimedCount?: number;
 }
 
 // --- Repository Ports (implemented by InMemoryRepo and DynamoRepo) ---
@@ -424,12 +522,65 @@ export interface RiskRepo {
   ): Promise<RiskHistoryEntry[]>;
 }
 
+export interface AckRepo {
+  get(journeyId: string): Promise<AckRecord | null>;
+  putAck(params: {
+    journeyId: string;
+    ackedLevel: RiskLevel;
+    ackedEpisodeId?: string;
+    ackedNotificationKey?: string;
+    ackedAtIso: string;
+  }): Promise<{ ack: AckRecord; updated: boolean; reason?: string }>;
+}
+
 export interface NotificationRepo {
   claim(record: NotificationRecord): Promise<boolean>;
   markSent(journeyId: string, level: RiskLevel, episode: string, sentAtIso: string): Promise<void>;
   markFailed(journeyId: string, level: RiskLevel, episode: string, retryCount: number): Promise<void>;
   markAcked(journeyId: string, level: RiskLevel, episode: string, ackedAtIso: string): Promise<void>;
   listByJourney(journeyId: string): Promise<NotificationRecord[]>;
+  listPageByJourney(
+    journeyId: string,
+    limit?: number,
+    cursor?: string
+  ): Promise<{ items: NotificationRecord[]; nextCursor?: string }>;
+  listPendingOutboxPage(
+    nowUtcIso: string,
+    limit?: number,
+    cursor?: string
+  ): Promise<{ items: NotificationRecord[]; nextCursor?: string }>;
+  claimOutboxForDelivery(params: {
+    journeyId: string;
+    outboxKey: string;
+    claimToken: string;
+    nowUtcIso: string;
+    claimExpiresAtUtc: string;
+  }): Promise<boolean>;
+  completeOutboxDelivery(params: {
+    journeyId: string;
+    outboxKey: string;
+    claimToken: string;
+    nowUtcIso: string;
+    outcome: 'SENT' | 'SUPPRESSED';
+    suppressedReason?: string;
+    telegramMessageId?: number;
+  }): Promise<boolean>;
+  failOutboxDelivery(params: {
+    journeyId: string;
+    outboxKey: string;
+    claimToken: string;
+    nowUtcIso: string;
+    nextAttemptAtUtc: string;
+    retryCount: number;
+    maxAttempts: number;
+    errorMessage: string;
+  }): Promise<'FAILED' | 'PERMANENT_FAILED' | 'CLAIM_LOST'>;
+  saveDashboardNotification(record: DashboardNotificationRecord): Promise<boolean>;
+  listDashboardNotifications(
+    journeyId: string,
+    limit?: number,
+    cursor?: string
+  ): Promise<{ items: DashboardNotificationRecord[]; nextCursor?: string }>;
 }
 
 export interface BudgetRepo {
@@ -472,4 +623,130 @@ export interface TickDedupeRepo {
     scheduledAtIso: string,
     ttlEpochSeconds: number
   ): Promise<boolean>;
+}
+
+export interface TelegramBindingRecord {
+  codeHash: string;
+  journeyId: string;
+  status: 'ACTIVE' | 'CONSUMED' | 'REVOKED';
+  createdAt: string;
+  expiresAt: string;
+  consumedAt?: string;
+  revokedAt?: string;
+}
+
+export type TelegramBindingConsumeResult =
+  | {
+      status: 'BOUND';
+      journeyId: string;
+      journey?: Journey;
+      alreadyBoundToSameChat?: boolean;
+    }
+  | {
+      status:
+        | 'INVALID'
+        | 'EXPIRED'
+        | 'ALREADY_USED'
+        | 'REVOKED'
+        | 'CONCURRENT_CONFLICT'
+        | 'JOURNEY_NOT_FOUND'
+        | 'JOURNEY_ALREADY_BOUND'
+        | 'JOURNEY_NOT_ACTIVE';
+    };
+
+export type TelegramUpdateStatus =
+  | 'PROCESSING'
+  | 'PENDING_CONFIRMATION'
+  | 'DONE'
+  | 'FAILED_RETRYABLE'
+  | 'FAILED_TERMINAL';
+
+export type TelegramUpdateClaimResult =
+  | {
+      status: 'CLAIMED';
+      attempts: number;
+      maxAttempts: number;
+      pendingConfirmationCount?: number;
+      pendingSinceUtc?: string;
+      resumedFromPendingConfirmation?: boolean;
+    }
+  | { status: 'ALREADY_DONE' | 'ALREADY_TERMINAL' | 'CONTENDED' };
+
+export interface TelegramPollerLease {
+  ownerId: string;
+  claimToken: string;
+  acquiredAt: string;
+  leaseExpiresAt: string;
+  updatedAt: string;
+}
+
+export interface TelegramPollerFencing {
+  ownerId: string;
+  claimToken: string;
+  nowUtcIso: string;
+}
+
+export interface TelegramRepo {
+  createBindingCode(params: {
+    codeHash: string;
+    journeyId: string;
+    createdAtIso: string;
+    expiresAtIso: string;
+    ttlEpochSeconds: number;
+  }): Promise<void>;
+  bindChatWithCode(params: {
+    codeHash: string;
+    chatId: string;
+    nowUtcIso: string;
+  }): Promise<TelegramBindingConsumeResult>;
+  consumeBindingCode(params: {
+    codeHash: string;
+    nowUtcIso: string;
+  }): Promise<TelegramBindingConsumeResult>;
+  invalidateBindingCode(codeHash: string, revokedAtIso: string): Promise<boolean>;
+  linkChatJourney(chatId: string, journeyId: string, linkedAtIso: string): Promise<void>;
+  listJourneyIdsForChat(chatId: string): Promise<string[]>;
+  getPollOffset(): Promise<number>;
+  setPollOffset(
+    nextOffset: number,
+    updatedAtIso: string,
+    fencing?: TelegramPollerFencing
+  ): Promise<void>;
+  claimUpdateDedupe(updateId: number, ttlEpochSeconds: number): Promise<boolean>;
+  claimUpdateForProcessing(params: {
+    updateId: number;
+    claimToken: string;
+    nowUtcIso: string;
+    claimExpiresAtUtc: string;
+    ttlEpochSeconds: number;
+    maxAttempts?: number;
+  }): Promise<TelegramUpdateClaimResult>;
+  completeUpdateProcessing(params: {
+    updateId: number;
+    claimToken: string;
+    nowUtcIso: string;
+    outcome: 'DONE' | 'FAILED_RETRYABLE' | 'FAILED_TERMINAL' | 'PENDING_CONFIRMATION';
+    ttlEpochSeconds?: number;
+    nextAttemptAtUtc?: string;
+    pendingSinceUtc?: string;
+    errorMessage?: string;
+    fencing?: TelegramPollerFencing;
+  }): Promise<boolean>;
+  getPollerLease(): Promise<TelegramPollerLease | null>;
+  claimPollerLease(params: {
+    ownerId: string;
+    claimToken: string;
+    nowUtcIso: string;
+    leaseExpiresAtUtc: string;
+  }): Promise<boolean>;
+  renewPollerLease(params: {
+    ownerId: string;
+    claimToken: string;
+    nowUtcIso: string;
+    leaseExpiresAtUtc: string;
+  }): Promise<boolean>;
+  releasePollerLease(params: {
+    ownerId: string;
+    claimToken: string;
+  }): Promise<boolean>;
 }

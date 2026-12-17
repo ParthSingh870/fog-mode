@@ -6,6 +6,7 @@ import {
 } from '@aws-sdk/client-scheduler';
 import {
   CreateQueueCommand,
+  DeleteMessageCommand,
   DeleteQueueCommand,
   GetQueueAttributesCommand,
   ReceiveMessageCommand,
@@ -15,12 +16,14 @@ import {
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { TrainSnapshot } from '../../shared/types';
+import { createApiHandler } from '../handlers/api';
 import { createMonitorTickHandler } from '../handlers/monitorTick';
 import { ensureFogModeTable } from '../repositories/bootstrap';
 import { createDynamoClients } from '../repositories/dynamoClient';
 import { createDynamoRepos } from '../repositories/dynamoRepo';
 import { createJourney } from '../services/journeyService';
 import { ClaimedIntentSink } from '../services/notificationSink';
+import { runOutboxOnce } from '../services/outboxService';
 import { ScenarioProvider, SnapshotCoordinator } from '../services/snapshotProviders';
 import { evaluateWatchdogHealth } from '../services/watchdogHealth';
 import { pollSqsOnce } from '../workers/sqsPoller';
@@ -359,11 +362,145 @@ describe(`LocalStack + DynamoDB integration (${suffix})`, () => {
       );
       if (msg.Messages && msg.Messages.length > 0) {
         receivedBody = msg.Messages[0]!.Body;
+        if (msg.Messages[0]!.ReceiptHandle) {
+          await sqs.send(
+            new DeleteMessageCommand({
+              QueueUrl: mainQueueUrl,
+              ReceiptHandle: msg.Messages[0]!.ReceiptHandle,
+            })
+          );
+        }
         break;
       }
     }
     expect(receivedBody).toBeDefined();
     const parsed = JSON.parse(receivedBody!) as { type: string };
     expect(parsed.type).toBe('MONITOR_TICK');
+
+    // Clean up Test 3 schedule before Test 4 so no stray scheduled ticks hit mainQueueUrl
+    await scheduler.send(new DeleteScheduleCommand({ Name: scheduleName }));
+  });
+
+  it('completes LocalStack SQS -> Policy -> Outbox -> DashboardSink -> Protected API flow cleanly', async () => {
+    const repos = createDynamoRepos(docClient, tempTable);
+    const simNow = '2026-12-17T16:50:00+05:30';
+    const trainA = '99401';
+    const trainB = '99402';
+    const scenario = new ScenarioProvider([
+      {
+        simulatedNowIso: simNow,
+        snapshots: {
+          [`${trainA}#2026-12-17`]: {
+            trainNumber: trainA,
+            startDate: '2026-12-17',
+            calls: [
+              {
+                stationCode: 'PNBE',
+                scheduledArrival: '2026-12-17T16:48:00+05:30',
+                arrival: { at: simNow, provenance: 'observed' },
+              },
+            ],
+            sourceUpdatedAt: simNow,
+            fetchedAt: simNow,
+            label: 'SIMULATED',
+            source: 'simulated',
+          },
+          [`${trainB}#2026-12-17`]: {
+            trainNumber: trainB,
+            startDate: '2026-12-17',
+            calls: [
+              {
+                stationCode: 'PNBE',
+                scheduledDeparture: '2026-12-17T17:30:00+05:30',
+                departure: { at: '2026-12-17T17:10:00+05:30', provenance: 'predicted' },
+              },
+            ],
+            sourceUpdatedAt: simNow,
+            fetchedAt: simNow,
+            label: 'SIMULATED',
+            source: 'simulated',
+          },
+        },
+      },
+    ]);
+
+    const created = await createJourney(
+      {
+        trainANumber: trainA,
+        trainADate: '2026-12-17',
+        trainBNumber: trainB,
+        trainBDate: '2026-12-17',
+        interchangeStation: 'PNBE',
+        profilePreset: 'luggage',
+        dataMode: 'SIMULATED',
+      },
+      repos,
+      { nowIso: simNow }
+    );
+
+    await sqs.send(
+      new SendMessageCommand({
+        QueueUrl: mainQueueUrl,
+        MessageBody: JSON.stringify({
+          type: 'MONITOR_TICK',
+          scheduledAt: simNow,
+        }),
+      })
+    );
+
+    const pollRes = await pollSqsOnce({
+      sqs,
+      queueUrl: mainQueueUrl,
+      waitTimeSeconds: 2,
+      handler: createMonitorTickHandler({
+        repos,
+        coordinator: new SnapshotCoordinator(repos.snapshots, scenario),
+        nowIso: () => simNow,
+        flushOutboxAfterCommit: false,
+      }),
+    });
+    expect(pollRes.processedCount).toBe(1);
+
+    const outboxRes = await runOutboxOnce({
+      repos,
+      nowIso: () => '2026-12-17T11:20:05.000Z',
+    });
+    expect(outboxRes.sentCount).toBe(1);
+
+    const api = createApiHandler({ repos, nowIso: () => '2026-12-17T16:52:00+05:30' });
+    const unauth = await api({
+      httpMethod: 'GET',
+      path: `/journeys/${created.journeyId}/notifications`,
+    });
+    expect(unauth.statusCode).toBe(401);
+
+    const notifRes = await api({
+      httpMethod: 'GET',
+      path: `/journeys/${created.journeyId}/notifications`,
+      headers: { authorization: `Bearer ${created.token}` },
+    });
+    expect(notifRes.statusCode).toBe(200);
+    const notifBody = JSON.parse(notifRes.body) as {
+      notifications: Array<{ status: string; notificationKey: string }>;
+      dashboardNotifications: Array<{ notificationKey: string; externalDeliveryStatus: string }>;
+    };
+    expect(notifBody.notifications[0]?.status).toBe('SENT');
+    expect(notifBody.dashboardNotifications[0]?.externalDeliveryStatus).toBe('NOT_APPLICABLE_PHASE_4A');
+
+    const ackRes = await api({
+      httpMethod: 'POST',
+      path: `/journeys/${created.journeyId}/acknowledge`,
+      headers: { 'x-journey-token': created.token },
+      body: JSON.stringify({ notificationKey: notifBody.notifications[0]?.notificationKey }),
+    });
+    expect(ackRes.statusCode).toBe(200);
+
+    const stopRes = await api({
+      httpMethod: 'POST',
+      path: `/journeys/${created.journeyId}/stop`,
+      headers: { authorization: `Bearer ${created.token}` },
+    });
+    expect(stopRes.statusCode).toBe(200);
+    expect(JSON.parse(stopRes.body).status).toBe('STOPPED_BY_USER');
   });
 });

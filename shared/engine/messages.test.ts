@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { RiskEvaluation } from '../types';
-import { buildExplanation, formatMinutesAndSeconds } from './messages';
+import {
+  buildExplanation,
+  buildPolicyNotificationText,
+  formatMinutesAndSeconds,
+  formatTelegramAlertText,
+} from './messages';
 
 describe('shared/engine messages', () => {
   it('formats minutes and seconds cleanly without altering engine precision', () => {
@@ -152,5 +157,201 @@ describe('shared/engine messages', () => {
       expect(res.en).toMatch(c.enMatch);
       expect(res.hinglish).toMatch(c.hiMatch);
     }
+  });
+
+  it('renders cautious MISSED_ESTIMATED wording and Phase 4A RECOVERY/ESTIMATED_MISSED_CLEARED/REMINDER copy', () => {
+    const estEval: RiskEvaluation = {
+      level: 'MISSED',
+      missedCertainty: 'ESTIMATED',
+      transferState: 'CONNECTING_DEPARTED',
+      etaA: { at: '2026-12-17T17:55:00+05:30', provenance: 'predicted' },
+      etdB: { at: '2026-12-17T17:40:00+05:30', provenance: 'observed' },
+      availableMinutes: -15,
+      reasons: ['MISSED_ESTIMATED'],
+      dataLabel: 'LIVE',
+      evaluatedAt: '2026-12-17T17:42:00+05:30',
+      stale: false,
+    };
+
+    const missedEstMsg = buildPolicyNotificationText({
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      evaluation: estEval,
+      alertKind: 'MISSED_ESTIMATED',
+    });
+    expect(missedEstMsg.en).toContain('Your connection may have been missed.');
+    expect(missedEstMsg.hinglish).toContain('Aapki connecting train shayad chhoot gayi hai.');
+
+    const recMsg = buildPolicyNotificationText({
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      evaluation: { ...estEval, level: 'SAFE', missedCertainty: undefined, reasons: ['SAFE_MARGIN'] },
+      alertKind: 'RECOVERY',
+    });
+    expect(recMsg.en).toContain('recovered to SAFE');
+    expect(recMsg.en.toLowerCase()).not.toContain('boarded');
+
+    const clearedMsg = buildPolicyNotificationText({
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      evaluation: { ...estEval, level: 'AT_RISK', missedCertainty: undefined, reasons: ['MISSED_ESTIMATED_CLEARED'] },
+      alertKind: 'ESTIMATED_MISSED_CLEARED',
+    });
+    expect(clearedMsg.en).toContain('estimated missed status');
+    expect(clearedMsg.en.toLowerCase()).not.toContain('boarded');
+  });
+
+  it('formats full English and Hinglish Telegram alert text cleanly', () => {
+    const ev: RiskEvaluation = {
+      level: 'CRITICAL',
+      etaA: { at: '2026-12-17T17:10:00+05:30', provenance: 'observed' },
+      etdB: { at: '2026-12-17T17:25:00+05:30', provenance: 'predicted' },
+      sourceUpdatedAtA: '2026-12-17T17:09:00+05:30',
+      sourceUpdatedAtB: '2026-12-17T17:09:30+05:30',
+      availableMinutes: 15,
+      reasons: ['CRITICAL_MARGIN_NEGATIVE'],
+      dataLabel: 'SIMULATED',
+      evaluatedAt: '2026-12-17T17:10:00+05:30',
+      ageMinutesA: 1,
+      ageMinutesB: 1,
+      stale: false,
+    };
+
+    const en = formatTelegramAlertText({
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      evaluation: ev,
+      alertKind: 'ESCALATION',
+      language: 'en',
+    });
+    expect(en).toContain('12367 -> 20801 @ PNBE');
+    expect(en).toContain('CRITICAL [SIMULATED]');
+    expect(en).toContain('15 min');
+    expect(en).toContain('25 min');
+    expect(en).toContain('Freshness:');
+
+    const hi = formatTelegramAlertText({
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      evaluation: ev,
+      alertKind: 'ESCALATION',
+      language: 'hinglish',
+    });
+    expect(hi).toContain('pehle');
+    expect(hi).toContain('CRITICAL');
+    expect(hi).toContain('Actual Arrival (12367)');
+    expect(hi).toContain('Expected Departure (20801)');
+  });
+
+  it('renders chronological MISSED_CONFIRMED explanations (En & Hinglish), seconds, midnight rollover, and provenance labels', () => {
+    const missedEval: RiskEvaluation = {
+      level: 'MISSED',
+      missedCertainty: 'CONFIRMED',
+      transferState: 'CONNECTING_DEPARTED',
+      etaA: { at: '2026-12-18T00:11:00+05:30', provenance: 'observed' },
+      etdB: { at: '2026-12-18T00:07:00+05:30', provenance: 'observed' },
+      availableMinutes: -4,
+      reasons: ['MISSED_CONFIRMED'],
+      dataLabel: 'SIMULATED',
+      evaluatedAt: '2026-12-18T00:12:00+05:30',
+      stale: false,
+    };
+
+    const expl = buildExplanation({
+      trainANumber: '99701',
+      trainBNumber: '99702',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      evaluation: missedEval,
+    });
+    expect(expl.en).toBe(
+      '[SIMULATED] Your connecting train 99702 departed PNBE at 00:07, 4 min before your incoming train 99701 arrived at 00:11. Check alternative trains.'
+    );
+    expect(expl.hinglish).toBe(
+      '[SIMULATED] Aapki connecting train 99702 PNBE se 00:07 par nikal chuki thi. Aapki incoming train 99701 uske 4 min baad 00:11 par pahunchi. Ab alternative trains check karein.'
+    );
+    expect(expl.en).not.toContain('-4');
+
+    const tgMissed = formatTelegramAlertText({
+      trainANumber: '99701',
+      trainBNumber: '99702',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      evaluation: missedEval,
+      alertKind: 'MISSED_CONFIRMED',
+      language: 'en',
+    });
+    expect(tgMissed).toContain('Actual Arrival (99701): 00:11 IST (observed)');
+    expect(tgMissed).toContain('Actual Departure (99702): 00:07 IST (observed)');
+    expect(tgMissed).toContain('Missed by: 4 min | Required: 25 min');
+    expect(tgMissed).not.toContain('Expected Arrival');
+    expect(tgMissed).not.toContain('Available Transfer: -');
+
+    // Cross-date midnight rollover with seconds precision (23:58:00 -> 00:11:30 = 13 min 30 s)
+    const crossDateExpl = buildExplanation({
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      evaluation: {
+        ...missedEval,
+        etaA: { at: '2026-12-18T00:11:30+05:30', provenance: 'observed' },
+        etdB: { at: '2026-12-17T23:58:00+05:30', provenance: 'observed' },
+        availableMinutes: -13.5,
+      },
+    });
+    expect(crossDateExpl.en).toContain('departed PNBE at 23:58, 13 min 30 s before');
+    expect(crossDateExpl.en).toContain('arrived at 00:11');
+
+    // MISSED_ESTIMATED never says "You have -X min" and preserves cautious wording
+    const estExpl = buildExplanation({
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      evaluation: {
+        ...missedEval,
+        missedCertainty: 'ESTIMATED',
+        etaA: { at: '2026-12-18T00:11:15+05:30', provenance: 'predicted' },
+        etdB: { at: '2026-12-18T00:07:00+05:30', provenance: 'observed' },
+        availableMinutes: -4.25,
+        reasons: ['MISSED_ESTIMATED'],
+      },
+    });
+    expect(estExpl.en).toContain('4 min 15 s later');
+    expect(estExpl.en).toContain('Your connection may have been missed.');
+    expect(estExpl.en).not.toContain('You have -');
+    expect(estExpl.hinglish).toContain('Aapki connecting train shayad chhoot gayi hai.');
+
+    // Derived & scheduled-only provenance labels
+    const derivedText = formatTelegramAlertText({
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      evaluation: {
+        ...missedEval,
+        level: 'WATCH',
+        missedCertainty: undefined,
+        etaA: { at: '2026-12-18T00:00:00+05:30', provenance: 'derived' },
+        etdB: { at: '2026-12-18T00:45:00+05:30', provenance: 'scheduled' },
+        availableMinutes: 45,
+        reasons: ['NOT_TRACKED_YET'],
+      },
+      alertKind: 'UNKNOWN_NOTICE',
+      language: 'en',
+    });
+    expect(derivedText).toContain('Estimated Arrival (12367): 00:00 IST (derived)');
+    expect(derivedText).toContain('Scheduled Departure (20801): 00:45 IST (no live tracking)');
   });
 });

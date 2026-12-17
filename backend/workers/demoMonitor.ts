@@ -56,15 +56,31 @@ async function main(): Promise<void> {
         logStep: (s) => console.log(JSON.stringify(s)),
       });
 
-      const observedLevels = result.steps.map((s) => s.level);
+      const observedLevels = result.steps.map((s) => s.evaluatedLevel);
       const allSimulated = result.steps.every((s) => s.label === 'SIMULATED');
+      const sentKeys = result.notifications
+        .filter((n) => n.status === 'SENT')
+        .map((n) => n.notificationKey);
+      const expectedKeys = [
+        'ESCALATION:ep_1:WATCH:1',
+        'ESCALATION:ep_1:AT_RISK:2',
+        'ESCALATION:ep_1:CRITICAL:3',
+        'RECOVERY:ep_1:SAFE',
+        'ESCALATION:ep_2:WATCH:1',
+      ];
+      const dupSkipped = result.steps.find(
+        (s) => s.labelName === 'CRITICAL_IMMEDIATE_EP1'
+      )?.skippedDuplicateCount;
+
       if (
         !allSimulated ||
         JSON.stringify(observedLevels) !== JSON.stringify(EXPECTED_DEMO_SCENARIO_LEVELS) ||
-        JSON.stringify(result.persistedLevels) !== JSON.stringify(EXPECTED_DEMO_SCENARIO_LEVELS)
+        JSON.stringify(result.persistedLevels) !== JSON.stringify(EXPECTED_DEMO_SCENARIO_LEVELS) ||
+        !expectedKeys.every((k) => sentKeys.includes(k)) ||
+        dupSkipped !== 1
       ) {
         throw new Error(
-          `Demo progression verification failed: observed=${JSON.stringify(observedLevels)}, persisted=${JSON.stringify(result.persistedLevels)}, allSimulated=${allSimulated}`
+          `Demo progression verification failed: observed=${JSON.stringify(observedLevels)}, persisted=${JSON.stringify(result.persistedLevels)}, sentKeys=${JSON.stringify(sentKeys)}, dupSkipped=${dupSkipped}, allSimulated=${allSimulated}`
         );
       }
 
@@ -74,6 +90,9 @@ async function main(): Promise<void> {
           journeyId: result.journeyId,
           persistedHistoryCount: result.persistedHistoryCount,
           persistedLevels: result.persistedLevels,
+          outboxSentKeys: sentKeys,
+          dashboardCount: result.dashboardNotifications.length,
+          ackLevel: result.ack?.ackedLevel,
         })
       );
     } finally {

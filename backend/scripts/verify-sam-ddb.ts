@@ -129,7 +129,7 @@ async function main(): Promise<void> {
     if (postRes.status !== 201) {
       throw new Error(`SAM POST /journeys failed (${postRes.status}): ${await postRes.text()}`);
     }
-    const created = (await postRes.json()) as { journeyId: string };
+    const created = (await postRes.json()) as { journeyId: string; token: string };
     const createdId = created.journeyId;
 
     const riskRes = await fetch(`http://127.0.0.1:3000/journeys/${createdId}/risk`);
@@ -152,6 +152,70 @@ async function main(): Promise<void> {
       );
     }
 
+    // Seed one Phase 4A notification + check unauth rejection, authenticated GET /notifications, ACK & STOP
+    await repos.notifications.claim({
+      journeyId: createdId,
+      level: 'WATCH',
+      episode: 'ep_1',
+      notificationKey: 'ESCALATION:ep_1:WATCH:1',
+      schemaVersion: 2,
+      alertKind: 'ESCALATION',
+      status: 'SENT',
+      channel: 'DASHBOARD',
+      messageText: 'SAM Phase 4A verification notice',
+      createdAt: nowIso,
+      sentAt: nowIso,
+      claimToken: 'internal-claim-token-must-be-redacted',
+      retryCount: 0,
+    });
+
+    const unauthRes = await fetch(
+      `http://127.0.0.1:3000/journeys/${createdId}/notifications?token=${created.token}`
+    );
+    if (unauthRes.status !== 401) {
+      throw new Error(`Expected 401 for query-string token, got ${unauthRes.status}`);
+    }
+
+    const notifRes = await fetch(`http://127.0.0.1:3000/journeys/${createdId}/notifications`, {
+      headers: { authorization: `Bearer ${created.token}` },
+    });
+    if (notifRes.status !== 200) {
+      throw new Error(`SAM GET /notifications failed (${notifRes.status}): ${await notifRes.text()}`);
+    }
+    const notifText = await notifRes.text();
+    if (notifText.includes('internal-claim-token-must-be-redacted')) {
+      throw new Error('Secret claimToken leaked in GET /notifications');
+    }
+
+    const ackRes = await fetch(`http://127.0.0.1:3000/journeys/${createdId}/acknowledge`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-journey-token': created.token,
+      },
+      body: JSON.stringify({ notificationKey: 'ESCALATION:ep_1:WATCH:1' }),
+    });
+    if (ackRes.status !== 200) {
+      throw new Error(`SAM POST /acknowledge failed (${ackRes.status}): ${await ackRes.text()}`);
+    }
+    const ackBody = (await ackRes.json()) as { ack: { ackedLevel: string; ackVersion: number } };
+    const storedAck = await repos.ack.get(createdId);
+    if (!storedAck || storedAck.ackedLevel !== 'WATCH') {
+      throw new Error('Expected SK=ACK to persist in DynamoDB');
+    }
+
+    const stopRes = await fetch(`http://127.0.0.1:3000/journeys/${createdId}/stop`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${created.token}` },
+    });
+    if (stopRes.status !== 200) {
+      throw new Error(`SAM POST /stop failed (${stopRes.status}): ${await stopRes.text()}`);
+    }
+    const stopBody = (await stopRes.json()) as { status: string };
+    if (stopBody.status !== 'STOPPED_BY_USER') {
+      throw new Error(`Expected STOPPED_BY_USER, got ${stopBody.status}`);
+    }
+
     console.log(
       JSON.stringify(
         {
@@ -166,6 +230,12 @@ async function main(): Promise<void> {
           dataLabel: riskBody.evaluation.dataLabel,
           availableMinutes: riskBody.evaluation.availableMinutes,
           explanationEn: riskBody.explanation.en,
+          unauthQueryTokenStatus: unauthRes.status,
+          notificationsStatus: notifRes.status,
+          ackStatus: ackRes.status,
+          ackedLevel: ackBody.ack.ackedLevel,
+          stopStatus: stopRes.status,
+          finalJourneyStatus: stopBody.status,
         },
         null,
         2

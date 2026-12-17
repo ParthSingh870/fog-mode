@@ -1,3 +1,10 @@
+export class PollerLeaseLostError extends Error {
+  constructor(message = 'Telegram poller lease lost or expired.') {
+    super(message);
+    this.name = 'PollerLeaseLostError';
+  }
+}
+
 /**
  * Normalizes any valid ISO-8601 timestamp into canonical UTC ISO (`YYYY-MM-DDTHH:mm:ss.sssZ`)
  * so DynamoDB string range queries and ConditionExpressions compare chronologically.
