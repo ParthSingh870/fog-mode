@@ -8,6 +8,9 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:private": "vitest run --config vitest.private.config.ts",
+    "verify:hero": "tsx backend/scripts/verify-hero-10dec.ts",
+    "api:dev": "tsx backend/dev/apiServer.ts",
+    "build:lambdas": "node scripts/build-lambdas.mjs",
     "test:watch": "vitest",
     "spike:normaliser": "tsx backend/scripts/spike-normaliser.ts",
     "spike:sqs": "tsx backend/scripts/spike-sqs.ts"

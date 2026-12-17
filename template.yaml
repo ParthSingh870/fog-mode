@@ -1,0 +1,44 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Fog Mode - Two-train connection monitor (AWS Winter Hacks 2026)
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Timeout: 10
+    MemorySize: 256
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        FOGMODE_PROFILE: demo
+        AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
+
+Resources:
+  FogModeApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: dist/lambdas/
+      Handler: api.apiHandler
+      Description: HTTP API handler for journey creation, risk evaluation, and health
+      Events:
+        CreateJourney:
+          Type: Api
+          Properties:
+            Path: /journeys
+            Method: post
+        GetJourneyRisk:
+          Type: Api
+          Properties:
+            Path: /journeys/{id}/risk
+            Method: get
+        GetHealth:
+          Type: Api
+          Properties:
+            Path: /health
+            Method: get
+
+Outputs:
+  ApiUrl:
+    Description: Local or API Gateway endpoint URL
+    Value: !Sub 'https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/'

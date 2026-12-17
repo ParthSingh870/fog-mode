@@ -1,0 +1,850 @@
+import { describe, expect, it } from 'vitest';
+import type { DataLabel, Provenance, StationCall, TrainSnapshot } from '../types';
+import { evaluate, evaluateNaiveAOnly } from './evaluate';
+
+function makeSnapshot(params: {
+  trainNumber: string;
+  startDate?: string;
+  stationCode?: string;
+  scheduledArrival?: string;
+  scheduledDeparture?: string;
+  arrivalAt?: string;
+  arrivalProvenance?: Provenance;
+  departureAt?: string;
+  departureProvenance?: Provenance;
+  platform?: string;
+  scheduledPlatform?: string;
+  reportedDelayMinutes?: number;
+  cancelled?: boolean;
+  terminated?: boolean;
+  sourceUpdatedAt?: string;
+  label?: DataLabel;
+}): TrainSnapshot {
+  const call: StationCall = {
+    stationCode: params.stationCode ?? 'PNBE',
+    scheduledArrival: params.scheduledArrival,
+    scheduledDeparture: params.scheduledDeparture,
+    arrival: params.arrivalAt
+      ? { at: params.arrivalAt, provenance: params.arrivalProvenance ?? 'observed' }
+      : undefined,
+    departure: params.departureAt
+      ? { at: params.departureAt, provenance: params.departureProvenance ?? 'observed' }
+      : undefined,
+    platform: params.platform,
+    scheduledPlatform: params.scheduledPlatform,
+    reportedDelayMinutes: params.reportedDelayMinutes,
+    cancelled: params.cancelled,
+    terminated: params.terminated,
+  };
+
+  return {
+    trainNumber: params.trainNumber,
+    startDate: params.startDate ?? '2026-12-10',
+    calls: [call],
+    sourceUpdatedAt: params.sourceUpdatedAt ?? '2026-12-10T17:20:00+05:30',
+    fetchedAt: '2026-12-10T17:20:05+05:30',
+    label: params.label ?? 'SIMULATED',
+    source: 'simulated',
+  };
+}
+
+describe('shared/engine evaluate()', () => {
+  const now = '2026-12-10T17:25:00+05:30';
+
+  it('classifies exact boundary pessimisticMargin === 30 as SAFE', () => {
+    // A arrives 17:00:00 (observed), B departs 17:55:00 (observed), req 25 -> margin 30, buffer 0
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:00:00+05:30',
+      arrivalProvenance: 'observed',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T17:55:00+05:30',
+      departureProvenance: 'observed',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:25:00+05:30',
+    });
+    expect(res.pessimisticMarginMinutes).toBe(30);
+    expect(res.level).toBe('SAFE');
+  });
+
+  it('does not round 29m59s up to 30m: classifies 1s below SAFE as WATCH', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:00:01+05:30',
+      arrivalProvenance: 'observed',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T17:55:00+05:30',
+      departureProvenance: 'observed',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now,
+    });
+    expect(res.pessimisticMarginMinutes).toBeCloseTo(29 + 59 / 60, 6);
+    expect(res.level).toBe('WATCH');
+  });
+
+  it('classifies exact boundary pessimisticMargin === 10 as WATCH', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:00:00+05:30',
+      arrivalProvenance: 'observed',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T17:35:00+05:30',
+      departureProvenance: 'observed',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now,
+    });
+    expect(res.pessimisticMarginMinutes).toBe(10);
+    expect(res.level).toBe('WATCH');
+  });
+
+  it('does not round 9m59s up to 10m: classifies 1s below WATCH as AT_RISK', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:00:01+05:30',
+      arrivalProvenance: 'observed',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T17:35:00+05:30',
+      departureProvenance: 'observed',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now,
+    });
+    expect(res.level).toBe('AT_RISK');
+  });
+
+  it('classifies exact zero margin (0 buffer) as AT_RISK', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:00:00+05:30',
+      arrivalProvenance: 'observed',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T17:25:00+05:30',
+      departureProvenance: 'observed',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:20:00+05:30',
+    });
+    expect(res.marginMinutes).toBe(0);
+    expect(res.pessimisticMarginMinutes).toBe(0);
+    expect(res.level).toBe('AT_RISK');
+  });
+
+  it('classifies zero raw margin with predicted buffer as CRITICAL (not MISSED)', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:25:00+05:30',
+      arrivalProvenance: 'predicted',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T17:50:00+05:30',
+      departureProvenance: 'predicted',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now,
+    });
+    expect(res.marginMinutes).toBe(0);
+    expect(res.tierBufferMinutes).toBe(6);
+    expect(res.pessimisticMarginMinutes).toBe(-6);
+    expect(res.level).toBe('CRITICAL');
+  });
+
+  it('classifies 1 second negative margin as CRITICAL and never MISSED', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:26:01+05:30',
+      arrivalProvenance: 'observed',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T17:51:00+05:30',
+      departureProvenance: 'predicted',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:27:00+05:30',
+    });
+    expect(res.marginMinutes).toBeCloseTo(-1 / 60, 6);
+    expect(res.level).toBe('CRITICAL');
+  });
+
+  it('handles Train A early arrival and flags TRAIN_A_EARLY', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      scheduledArrival: '2026-12-10T17:00:00+05:30',
+      arrivalAt: '2026-12-10T16:50:00+05:30',
+      arrivalProvenance: 'observed',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      scheduledDeparture: '2026-12-10T17:45:00+05:30',
+      departureAt: '2026-12-10T17:45:00+05:30',
+      departureProvenance: 'predicted',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 20,
+      now: '2026-12-10T17:00:00+05:30',
+    });
+    expect(res.reasons).toContain('TRAIN_A_EARLY');
+    expect(res.availableMinutes).toBe(55);
+    expect(res.level).toBe('SAFE');
+  });
+
+  it('flags BOTH_TRAINS_DELAYED when both A and B are delayed', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      scheduledArrival: '2026-12-10T16:48:00+05:30',
+      arrivalAt: '2026-12-10T17:27:48+05:30',
+      arrivalProvenance: 'observed',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      scheduledDeparture: '2026-12-10T17:30:00+05:30',
+      departureAt: '2026-12-10T18:08:43+05:30',
+      departureProvenance: 'predicted',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:28:00+05:30',
+    });
+    expect(res.reasons).toContain('BOTH_TRAINS_DELAYED');
+    expect(res.availableMinutes).toBeCloseTo(2455 / 60, 6);
+    expect(res.level).toBe('WATCH');
+  });
+
+  it('flags TRAIN_B_LATE when only Train B is delayed', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      scheduledArrival: '2026-12-10T16:48:00+05:30',
+      arrivalAt: '2026-12-10T16:48:00+05:30',
+      arrivalProvenance: 'observed',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      scheduledDeparture: '2026-12-10T17:30:00+05:30',
+      departureAt: '2026-12-10T17:50:00+05:30',
+      departureProvenance: 'predicted',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:00:00+05:30',
+    });
+    expect(res.reasons).toContain('TRAIN_B_LATE');
+    expect(res.reasons).not.toContain('BOTH_TRAINS_DELAYED');
+    expect(res.level).toBe('SAFE');
+  });
+
+  it('detects platform change without failing evaluation', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:00:00+05:30',
+      arrivalProvenance: 'observed',
+      scheduledPlatform: '4',
+      platform: '7',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T18:00:00+05:30',
+      departureProvenance: 'predicted',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now,
+    });
+    expect(res.reasons).toContain('PLATFORM_CHANGED');
+    expect(res.level).toBe('SAFE');
+  });
+
+  it('handles missing platform gracefully', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:00:00+05:30',
+      arrivalProvenance: 'observed',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T18:00:00+05:30',
+      departureProvenance: 'observed',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:10:00+05:30',
+    });
+    expect(res.reasons).not.toContain('PLATFORM_CHANGED');
+    expect(res.level).toBe('SAFE');
+  });
+
+  it('returns UNKNOWN when etaA is missing', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      stationCode: 'OTHER',
+      arrivalAt: '2026-12-10T17:00:00+05:30',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T18:00:00+05:30',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now,
+    });
+    expect(res.level).toBe('UNKNOWN');
+    expect(res.reasons).toContain('MISSING_ARRIVAL_A');
+  });
+
+  it('returns UNKNOWN when etdB is missing', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:00:00+05:30',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: undefined,
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now,
+    });
+    expect(res.level).toBe('UNKNOWN');
+    expect(res.reasons).toContain('MISSING_DEPARTURE_B');
+  });
+
+  it('returns UNKNOWN with stale=true when snapshot exceeds stale threshold', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:00:00+05:30',
+      sourceUpdatedAt: '2026-12-10T17:00:00+05:30',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T19:00:00+05:30',
+      sourceUpdatedAt: '2026-12-10T17:20:00+05:30',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:21:00+05:30', // A is 21 min old (> 15 min default)
+    });
+    expect(res.level).toBe('UNKNOWN');
+    expect(res.stale).toBe(true);
+    expect(res.reasons).toContain('STALE_DATA');
+  });
+
+  it('respects custom staleThresholdMinutes override (2x poll interval)', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T18:30:00+05:30',
+      arrivalProvenance: 'predicted',
+      sourceUpdatedAt: '2026-12-10T16:40:00+05:30',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T19:40:00+05:30',
+      departureProvenance: 'predicted',
+      sourceUpdatedAt: '2026-12-10T16:40:00+05:30',
+    });
+    const resFresh = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:25:00+05:30', // 45 min old
+      staleThresholdMinutes: 60,
+    });
+    expect(resFresh.level).not.toBe('UNKNOWN');
+    expect(resFresh.stale).toBe(false);
+  });
+
+  it('returns UNKNOWN NOT_TRACKED_YET when either train has only scheduled provenance', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T16:48:00+05:30',
+      arrivalProvenance: 'observed',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      scheduledDeparture: '2026-12-10T18:30:00+05:30',
+      departureAt: '2026-12-10T18:30:00+05:30',
+      departureProvenance: 'scheduled',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now,
+    });
+    expect(res.level).toBe('UNKNOWN');
+    expect(res.reasons).toContain('NOT_TRACKED_YET');
+    // Naive baseline still computes independently
+    expect(res.naiveLevel).toBe('SAFE');
+  });
+
+  it('computes derived + predicted tier buffers and clamps horizon buffer to [0, 10]', () => {
+    // 300 min until etaA -> 0.05 * 300 = 15, clamped to 10.
+    // derived (8) + predicted (3) = 11 tier buffer; total buffer = 21.
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T22:25:00+05:30',
+      arrivalProvenance: 'derived',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T23:20:00+05:30',
+      departureProvenance: 'predicted',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now,
+    });
+    expect(res.tierBufferMinutes).toBe(11);
+    expect(res.horizonBufferMinutes).toBe(10);
+    expect(res.totalBufferMinutes).toBe(21);
+    // available 55 - required 25 = 30; 30 - 21 = 9 -> AT_RISK
+    expect(res.pessimisticMarginMinutes).toBe(9);
+    expect(res.level).toBe('AT_RISK');
+  });
+
+  it('clamps horizon buffer to 0 when now is after etaA', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:10:00+05:30',
+      arrivalProvenance: 'observed',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T17:50:00+05:30',
+      departureProvenance: 'predicted',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:25:00+05:30', // 15 min AFTER etaA
+    });
+    expect(res.horizonBufferMinutes).toBe(0);
+    expect(res.tierBufferMinutes).toBe(3);
+  });
+
+  it('handles midnight crossings cleanly with full ISO timestamps', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T23:50:00+05:30',
+      arrivalProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-10T23:52:00+05:30',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      startDate: '2026-12-10',
+      departureAt: '2026-12-11T00:30:00+05:30',
+      departureProvenance: 'predicted',
+      sourceUpdatedAt: '2026-12-10T23:52:00+05:30',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T23:55:00+05:30',
+    });
+    expect(res.availableMinutes).toBe(40);
+    expect(res.pessimisticMarginMinutes).toBe(12); // 40 - 25 - 3
+    expect(res.level).toBe('WATCH');
+  });
+
+  it('handles multi-day journeys where Train A starts a day earlier', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      startDate: '2026-12-09',
+      arrivalAt: '2026-12-10T17:00:00+05:30',
+      arrivalProvenance: 'observed',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      startDate: '2026-12-10',
+      departureAt: '2026-12-10T18:00:00+05:30',
+      departureProvenance: 'predicted',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now,
+    });
+    expect(res.availableMinutes).toBe(60);
+    expect(res.level).toBe('SAFE');
+  });
+
+  it.each([-5, Number.NaN, Number.POSITIVE_INFINITY, 300])(
+    'returns UNKNOWN INVALID_TRANSFER_MINUTES for invalid requiredTransferMinutes=%s',
+    (invalidMinutes) => {
+      const trainA = makeSnapshot({
+        trainNumber: '12367',
+        arrivalAt: '2026-12-10T17:00:00+05:30',
+      });
+      const trainB = makeSnapshot({
+        trainNumber: '20801',
+        departureAt: '2026-12-10T19:00:00+05:30',
+      });
+      const res = evaluate({
+        trainA,
+        trainB,
+        interchangeStation: 'PNBE',
+        requiredTransferMinutes: invalidMinutes,
+        now,
+      });
+      expect(res.level).toBe('UNKNOWN');
+      expect(res.reasons).toContain('INVALID_TRANSFER_MINUTES');
+    }
+  );
+
+  it('is strictly deterministic on duplicate snapshots (same sourceUpdatedAt)', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:27:48+05:30',
+      arrivalProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-10T17:28:00+05:30',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T18:08:43+05:30',
+      departureProvenance: 'predicted',
+      sourceUpdatedAt: '2026-12-10T17:28:00+05:30',
+    });
+    const r1 = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:29:00+05:30',
+    });
+    const r2 = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:29:00+05:30',
+    });
+    expect(r1).toEqual(r2);
+  });
+
+  it('returns CRITICAL when A already arrived and B is still at station with negative margin', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:20:00+05:30',
+      arrivalProvenance: 'observed',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T17:35:00+05:30',
+      departureProvenance: 'predicted',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:25:00+05:30',
+    });
+    expect(res.marginMinutes).toBe(-10);
+    expect(res.level).toBe('CRITICAL');
+  });
+
+  it('returns UNKNOWN (not MISSED) in live mode when B departed observed after A arrived', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:20:00+05:30',
+      arrivalProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-10T17:40:00+05:30',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T17:35:00+05:30',
+      departureProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-10T17:40:00+05:30',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:45:00+05:30',
+      mode: 'live',
+    });
+    expect(res.level).toBe('UNKNOWN');
+    expect(res.reasons).toContain('B_DEPARTED_OUTCOME_UNKNOWN');
+  });
+
+  it('returns MISSED when B departure is observed and A arrival is strictly after B departure', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:40:00+05:30',
+      arrivalProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-10T17:41:00+05:30',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T17:35:00+05:30',
+      departureProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-10T17:41:00+05:30',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:45:00+05:30',
+    });
+    expect(res.level).toBe('MISSED');
+    expect(res.reasons).toContain('MISSED_OBSERVED');
+  });
+
+  it('returns UNKNOWN when either train is cancelled or terminated', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:00:00+05:30',
+      cancelled: true,
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T18:00:00+05:30',
+      terminated: true,
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now,
+    });
+    expect(res.level).toBe('UNKNOWN');
+    expect(res.reasons).toEqual(['TRAIN_A_CANCELLED', 'TRAIN_B_CANCELLED']);
+  });
+
+  it('handles mixed UTC Z and +05:30 timezone offsets accurately', () => {
+    // 11:30:00Z === 17:00:00+05:30
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T11:30:00Z',
+      arrivalProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-10T11:50:00Z',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T17:40:00+05:30',
+      departureProvenance: 'predicted',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 20,
+      now,
+    });
+    expect(res.availableMinutes).toBe(40);
+    expect(res.pessimisticMarginMinutes).toBe(17);
+    expect(res.level).toBe('WATCH');
+  });
+
+  it('lets timestamps beat reportedDelayMinutes and flags DELAY_FIELD_MISMATCH', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      scheduledArrival: '2026-12-10T16:48:00+05:30',
+      arrivalAt: '2026-12-10T17:28:00+05:30', // +40 min
+      arrivalProvenance: 'observed',
+      reportedDelayMinutes: 10, // disagrees by 30 min
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      scheduledDeparture: '2026-12-10T17:30:00+05:30',
+      departureAt: '2026-12-10T18:08:00+05:30',
+      departureProvenance: 'predicted',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:29:00+05:30',
+    });
+    expect(res.availableMinutes).toBe(40);
+    expect(res.reasons).toContain('DELAY_FIELD_MISMATCH');
+    expect(res.level).toBe('WATCH');
+  });
+
+  it('resolves dataLabel conservatively (SIMULATED > RECORDED > LIVE)', () => {
+    const liveA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:00:00+05:30',
+      label: 'LIVE',
+    });
+    const recordedB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T18:00:00+05:30',
+      departureProvenance: 'predicted',
+      label: 'RECORDED',
+    });
+    const res = evaluate({
+      trainA: liveA,
+      trainB: recordedB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now,
+    });
+    expect(res.dataLabel).toBe('RECORDED');
+  });
+
+  it('computes naive Train-A-only baseline against Train B scheduled departure', () => {
+    const naive = evaluateNaiveAOnly({
+      etaAMs: Date.parse('2026-12-10T17:27:48+05:30'),
+      scheduledDepartureBMinsOrIso: '2026-12-10T17:30:00+05:30',
+      requiredTransferMinutes: 25,
+    });
+    expect(naive.naiveAvailableMinutes).toBeCloseTo(2.2, 6);
+    expect(naive.naiveLevel).toBe('CRITICAL');
+  });
+
+  it('prevents expired predictions from producing MISSED or SAFE even when snapshot is recent', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:25:00+05:30',
+      arrivalProvenance: 'predicted',
+      sourceUpdatedAt: '2026-12-10T17:44:00+05:30',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T17:20:00+05:30',
+      departureProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-10T17:44:00+05:30',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:45:00+05:30', // etaA predicted 20 min ago (> 15 min staleThreshold)
+    });
+    expect(res.level).toBe('UNKNOWN');
+    expect(res.reasons).toContain('EXPIRED_PREDICTION');
+  });
+
+  it('prevents stale snapshots from producing MISSED', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:40:00+05:30',
+      arrivalProvenance: 'predicted',
+      sourceUpdatedAt: '2026-12-10T17:10:00+05:30', // 35 min old
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T17:35:00+05:30',
+      departureProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-10T17:44:00+05:30',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:45:00+05:30',
+    });
+    expect(res.level).toBe('UNKNOWN');
+    expect(res.reasons).toContain('STALE_DATA');
+  });
+
+  it('never reduces risk severity when requiredTransferMinutes increases', () => {
+    const severityRank = { SAFE: 0, WATCH: 1, AT_RISK: 2, CRITICAL: 3, MISSED: 4, UNKNOWN: -1 };
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-10T17:00:00+05:30',
+      arrivalProvenance: 'predicted',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-10T18:10:00+05:30',
+      departureProvenance: 'derived',
+    });
+
+    let prevRank = -1;
+    for (let req = 0; req <= 240; req += 5) {
+      const res = evaluate({
+        trainA,
+        trainB,
+        interchangeStation: 'PNBE',
+        requiredTransferMinutes: req,
+        now,
+      });
+      const rank = severityRank[res.level];
+      expect(rank).toBeGreaterThanOrEqual(prevRank);
+      prevRank = rank;
+    }
+  });
+});

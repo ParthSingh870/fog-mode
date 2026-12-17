@@ -115,6 +115,8 @@ export type ReasonCode =
   | 'TRAIN_A_LATE'
   | 'TRAIN_B_LATE'
   | 'TRAIN_A_EARLY'
+  | 'B_DEPARTED_OUTCOME_UNKNOWN'
+  | 'EXPIRED_PREDICTION'
   | 'API_BUDGET_PROTECTED';
 
 export interface RiskEvaluation {
