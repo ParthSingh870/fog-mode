@@ -1,0 +1,667 @@
+import { describe, expect, it } from 'vitest';
+import type { Journey, TrainSnapshot } from '../../shared/types';
+import { createInMemoryRepos } from '../repositories/inMemoryRepo';
+import { resolveBudgetCycleKey } from '../repositories/timeUtils';
+import { createMonitorTickHandler } from '../handlers/monitorTick';
+import { InvalidMonitorTickError, resolveLogicalTick, runMonitorTick } from './monitorService';
+import { FakeSink } from './notificationSink';
+import { SimulatedProvider, SnapshotCoordinator } from './snapshotProviders';
+import { evaluateWatchdogHealth } from './watchdogHealth';
+
+function makeJourney(id: string, nextCheckAt = '2026-12-17T16:00:00+05:30'): Journey {
+  return {
+    journeyId: id,
+    tokenHash: `hash_${id}`,
+    trainANumber: '12367',
+    trainADate: '2026-12-17',
+    trainBNumber: '20801',
+    trainBDate: '2026-12-17',
+    interchangeStation: 'PNBE',
+    requiredTransferMinutes: 25,
+    profilePreset: 'luggage',
+    language: 'en',
+    status: 'ACTIVE',
+    nextCheckAt,
+    alertState: {
+      confirmedLevel: 'UNKNOWN',
+      pendingCount: 0,
+      lastFreshKey: '',
+      reminders: 0,
+    },
+    createdAt: '2026-12-17T15:00:00+05:30',
+    updatedAt: '2026-12-17T15:00:00+05:30',
+  };
+}
+
+describe('monitorService, budget sync, watchdog & partial batch isolation', () => {
+  const nowIso = '2026-12-17T16:05:00+05:30';
+
+  function setupSimProvider(gapMinutes = 40): SimulatedProvider {
+    const sim = new SimulatedProvider();
+    const etaA = '2026-12-17T16:00:00+05:30';
+    // etdB uses predicted provenance (+3 min buffer), so offset by +3m to keep same pessimistic margin
+    const etdB = new Date(Date.parse(etaA) + (gapMinutes + 3) * 60_000).toISOString();
+    sim.register('12367', '2026-12-17', {
+      trainNumber: '12367',
+      startDate: '2026-12-17',
+      calls: [{ stationCode: 'PNBE', arrival: { at: etaA, provenance: 'observed' } }],
+      sourceUpdatedAt: nowIso,
+      fetchedAt: nowIso,
+      label: 'SIMULATED',
+      source: 'simulated',
+    });
+    sim.register('20801', '2026-12-17', {
+      trainNumber: '20801',
+      startDate: '2026-12-17',
+      calls: [{ stationCode: 'PNBE', departure: { at: etdB, provenance: 'predicted' } }],
+      sourceUpdatedAt: nowIso,
+      fetchedAt: nowIso,
+      label: 'SIMULATED',
+      source: 'simulated',
+    });
+    return sim;
+  }
+
+  it('evaluates only due active journeys, persists history & current/previousRisk, and deduplicates duplicate/out-of-order ticks', async () => {
+    const repos = createInMemoryRepos();
+    await repos.journeys.create(makeJourney('j_due', '2026-12-17T16:00:00+05:30'));
+    await repos.journeys.create(makeJourney('j_future', '2026-12-17T18:00:00+05:30'));
+    await repos.journeys.create({
+      ...makeJourney('j_stopped', '2026-12-17T16:00:00+05:30'),
+      status: 'STOPPED',
+    });
+
+    const sink = new FakeSink();
+    const sim = setupSimProvider(40); // margin 15 -> WATCH
+    const deps = {
+      repos,
+      coordinator: new SnapshotCoordinator(repos.snapshots, sim),
+      notificationSink: sink,
+      nowIso: () => nowIso,
+    };
+
+    const s1 = await runMonitorTick({ scheduledAt: '2026-12-17T16:05:00+05:30' }, deps);
+    expect(s1.dueCount).toBe(1);
+    expect(s1.processedCount).toBe(1);
+    expect(s1.intentsClaimedCount).toBe(1);
+    expect(sink.intents).toHaveLength(1);
+
+    const updated = await repos.journeys.getById('j_due');
+    expect(updated?.lastRisk?.level).toBe('WATCH');
+    expect(updated?.lastCheckedAt).toBe(nowIso);
+    expect((await repos.risks.listByJourney('j_due')).length).toBe(1);
+
+    // Duplicate logical tick (same scheduledAt, even if delivered later with different SQS MessageId)
+    await repos.journeys.updateAfterEvaluation('j_due', {
+      leaseToken: (await repos.journeys.claimLease(
+        'j_due',
+        'test',
+        '2026-12-17T16:30:00+05:30',
+        '2026-12-17T16:31:00+05:30'
+      )) ?? '',
+      nowIso: '2026-12-17T16:30:00+05:30',
+      alertState: updated!.alertState,
+      lastRisk: updated!.lastRisk!,
+      nextCheckAt: '2026-12-17T16:00:00+05:30', // force due again to test tick dedupe
+      updatedAt: '2026-12-17T16:30:00+05:30',
+    }).catch(() => {});
+
+    // Even if journey is made due again, duplicate tickId & out-of-order older tick are skipped
+    const j2 = makeJourney('j_dedupe', '2026-12-17T16:00:00+05:30');
+    await repos.journeys.create(j2);
+    await runMonitorTick({ scheduledAt: '2026-12-17T16:05:00+05:30' }, deps);
+    // Out-of-order older tick
+    const jAfter = await repos.journeys.getById('j_dedupe');
+    expect(jAfter?.lastProcessedTickId).toBe('tick_2026-12-17T10:35');
+    // Reset nextCheckAt directly in a fresh journey with older scheduledAt
+    await repos.journeys.create({
+      ...makeJourney('j_ooo', '2026-12-17T16:00:00+05:30'),
+      lastTickScheduledAt: '2026-12-17T10:40:00.000Z',
+    });
+    const oooSummary = await runMonitorTick(
+      { scheduledAt: '2026-12-17T16:05:00+05:30' },
+      deps
+    );
+    expect(oooSummary.skippedDuplicateOrStaleCount).toBeGreaterThanOrEqual(1);
+    expect(await repos.risks.listByJourney('j_ooo')).toEqual([]);
+  });
+
+  it('prevents successful sibling journeys from repeating side effects when another journey fails and SQS retries', async () => {
+    const repos = createInMemoryRepos();
+    await repos.journeys.create(makeJourney('j_ok', '2026-12-17T16:00:00+05:30'));
+    await repos.journeys.create({
+      ...makeJourney('j_flaky', '2026-12-17T16:00:00+05:30'),
+      trainANumber: '99999',
+    });
+
+    let failFlaky = true;
+    const sim = setupSimProvider(40);
+    const flakyProvider = {
+      label: 'SIMULATED' as const,
+      name: 'flaky-sim',
+      async getSnapshot(train: string, date: string, ts: string): Promise<TrainSnapshot | null> {
+        if (train === '99999' && failFlaky) {
+          throw new Error('Transient upstream glitch');
+        }
+        if (train === '99999') {
+          return {
+            trainNumber: '99999',
+            startDate: date,
+            calls: [{ stationCode: 'PNBE', arrival: { at: '2026-12-17T16:00:00+05:30', provenance: 'observed' } }],
+            sourceUpdatedAt: nowIso,
+            fetchedAt: nowIso,
+            label: 'SIMULATED',
+            source: 'simulated',
+          };
+        }
+        return sim.getSnapshot(train, date, ts);
+      },
+    };
+
+    const sink = new FakeSink();
+    const deps = {
+      repos,
+      coordinator: new SnapshotCoordinator(repos.snapshots, flakyProvider),
+      notificationSink: sink,
+      nowIso: () => nowIso,
+    };
+
+    // First delivery: j_ok succeeds, j_flaky fails -> batchItemFailures triggers SQS retry
+    const firstBatch = await createMonitorTickHandler(deps)({
+      Records: [
+        {
+          messageId: 'sqs-msg-1',
+          receiptHandle: 'rh-1',
+          body: JSON.stringify({
+            type: 'MONITOR_TICK',
+            scheduledAt: '2026-12-17T16:05:00+05:30',
+          }),
+        },
+      ],
+    });
+    expect(firstBatch.batchItemFailures).toEqual([{ itemIdentifier: 'sqs-msg-1' }]);
+    expect((await repos.risks.listByJourney('j_ok')).length).toBe(1);
+    expect(sink.intents.filter((i) => i.journeyId === 'j_ok')).toHaveLength(1);
+
+    // Retry delivery (different SQS messageId, same logical scheduledAt -> same tickId)
+    failFlaky = false;
+    const retryBatch = await createMonitorTickHandler(deps)({
+      Records: [
+        {
+          messageId: 'sqs-msg-2-redelivery',
+          receiptHandle: 'rh-2',
+          body: JSON.stringify({
+            type: 'MONITOR_TICK',
+            scheduledAt: '2026-12-17T16:05:00+05:30',
+          }),
+        },
+      ],
+    });
+    expect(retryBatch.batchItemFailures).toEqual([]);
+    // j_ok did NOT repeat history or intent; j_flaky succeeded on retry
+    expect((await repos.risks.listByJourney('j_ok')).length).toBe(1);
+    expect(sink.intents.filter((i) => i.journeyId === 'j_ok')).toHaveLength(1);
+    expect((await repos.risks.listByJourney('j_flaky')).length).toBe(1);
+  });
+
+  it('reconciles provider budget sync monotonically and protects reserve floor 150', async () => {
+    const repos = createInMemoryRepos();
+    const cycleKey = resolveBudgetCycleKey(nowIso, 14);
+
+    // Consume 5 internally
+    for (let i = 0; i < 5; i++) {
+      await repos.budget.tryConsume(cycleKey, 500, 150);
+    }
+
+    // Sync from dashboard: used=20, limit=500 -> updates used to 20, usableRemaining = 350 - 20 = 330
+    const s1 = await repos.budget.syncFromProvider({
+      cycleKey,
+      used: 20,
+      limit: 500,
+      syncedAtIso: '2026-12-17T16:05:00+05:30',
+    });
+    expect(s1.updated).toBe(true);
+    expect(s1.state.internalUsed).toBe(20);
+    expect(s1.state.reserveFloor).toBe(150);
+    expect(s1.state.usableRemaining).toBe(330);
+
+    // Accidental smaller sync value (used=12) cannot reduce already-recorded usage (20)
+    const s2 = await repos.budget.syncFromProvider({
+      cycleKey,
+      used: 12,
+      limit: 500,
+      syncedAtIso: '2026-12-17T16:06:00+05:30',
+    });
+    expect(s2.state.internalUsed).toBe(20);
+    expect(s2.reason).toBe('CLAMPED_TO_HIGHER_INTERNAL_USAGE');
+
+    // Stale sync timestamp is rejected
+    const s3 = await repos.budget.syncFromProvider({
+      cycleKey,
+      used: 50,
+      limit: 500,
+      syncedAtIso: '2026-12-17T16:00:00+05:30',
+    });
+    expect(s3.updated).toBe(false);
+    expect(s3.reason).toBe('STALE_SYNC_TIMESTAMP');
+  });
+
+  it('watchdog distinguishes healthy idle, stopped scheduler, stopped worker, and failing worker', () => {
+    const idleHealthy = evaluateWatchdogHealth(
+      {
+        lastWorkerHeartbeatAt: '2026-12-17T16:04:30+05:30',
+        lastTickReceivedAt: '2026-12-17T16:04:30+05:30',
+        consecutiveErrors: 0,
+        activeDueCount: 0,
+      },
+      { nowIso }
+    );
+    expect(idleHealthy.stalled).toBe(false);
+    expect(idleHealthy.status).toBe('healthy_idle');
+
+    const stoppedWorker = evaluateWatchdogHealth(
+      {
+        lastWorkerHeartbeatAt: '2026-12-17T15:50:00+05:30',
+        lastTickReceivedAt: '2026-12-17T16:04:30+05:30',
+        consecutiveErrors: 0,
+        activeDueCount: 1,
+      },
+      { nowIso }
+    );
+    expect(stoppedWorker.stalled).toBe(true);
+    expect(stoppedWorker.status).toBe('worker_unavailable');
+
+    const stoppedScheduler = evaluateWatchdogHealth(
+      {
+        lastWorkerHeartbeatAt: '2026-12-17T16:04:30+05:30',
+        lastTickReceivedAt: '2026-12-17T15:50:00+05:30',
+        consecutiveErrors: 0,
+        activeDueCount: 0,
+      },
+      { nowIso }
+    );
+    expect(stoppedScheduler.stalled).toBe(true);
+    expect(stoppedScheduler.status).toBe('scheduler_stopped');
+
+    const failingWorker = evaluateWatchdogHealth(
+      {
+        lastWorkerHeartbeatAt: '2026-12-17T16:04:30+05:30',
+        lastTickReceivedAt: '2026-12-17T16:04:30+05:30',
+        lastError: 'DynamoDB unavailable',
+        consecutiveErrors: 2,
+        activeDueCount: 1,
+      },
+      { nowIso }
+    );
+    expect(failingWorker.stalled).toBe(true);
+    expect(failingWorker.status).toBe('worker_failing');
+
+    const healthyActive = evaluateWatchdogHealth(
+      {
+        lastWorkerHeartbeatAt: '2026-12-17T16:04:50+05:30',
+        lastTickReceivedAt: '2026-12-17T16:04:50+05:30',
+        lastSuccessfulProcessAt: '2026-12-17T16:04:50+05:30',
+        consecutiveErrors: 0,
+        activeDueCount: 2,
+      },
+      { nowIso }
+    );
+    expect(healthyActive.stalled).toBe(false);
+    expect(healthyActive.status).toBe('healthy_active');
+  });
+
+  it('watchdog recovers from stalled/error state once monitoring resumes cleanly', async () => {
+    const repos = createInMemoryRepos();
+    await repos.watchdog.recordTickReceived('2026-12-17T16:00:00+05:30');
+    await repos.watchdog.recordTickError('2026-12-17T16:01:00+05:30', 'Transient error');
+    const stalled = evaluateWatchdogHealth(await repos.watchdog.getState(), {
+      nowIso: '2026-12-17T16:01:10+05:30',
+    });
+    expect(stalled.stalled).toBe(true);
+    expect(stalled.status).toBe('worker_failing');
+
+    // Monitoring resumes and succeeds
+    await repos.watchdog.recordTickReceived('2026-12-17T16:05:00+05:30');
+    await repos.watchdog.recordTickSuccess('2026-12-17T16:05:01+05:30', 0);
+    const recovered = evaluateWatchdogHealth(await repos.watchdog.getState(), {
+      nowIso: '2026-12-17T16:05:10+05:30',
+    });
+    expect(recovered.stalled).toBe(false);
+    expect(recovered.status).toBe('healthy_idle');
+  });
+
+  it('derives identical logical tick identity across different execution UUIDs and delayed redeliveries, and rejects invalid scheduledAt', () => {
+    const sched = '2026-12-17T11:42:00Z';
+    const t1 = resolveLogicalTick({
+      tickId: '3f8e50b8-0840-48df-88ac-9244c3627dd3',
+      scheduledAt: sched,
+    });
+    const t2 = resolveLogicalTick({
+      tickId: '99999999-aaaa-bbbb-cccc-111111111111',
+      scheduledAt: sched,
+    });
+    expect(t1.tickId).toBe('tick_2026-12-17T11:42');
+    expect(t2.tickId).toBe(t1.tickId);
+    expect(t1.scheduledAt).toBe('2026-12-17T11:42:00.000Z');
+
+    // Invalid or missing scheduledAt without SentTimestamp must throw (never use processing time)
+    expect(() =>
+      resolveLogicalTick({ scheduledAt: 'not-a-date' })
+    ).toThrow(InvalidMonitorTickError);
+    expect(() =>
+      resolveLogicalTick({ scheduledAt: '<aws.scheduler.scheduled-time>' })
+    ).toThrow(InvalidMonitorTickError);
+
+    // Missing scheduledAt with immutable SQS SentTimestamp falls back deterministically to SentTimestamp
+    const fromSent = resolveLogicalTick({
+      scheduledAt: '<aws.scheduler.scheduled-time>',
+      sqsSentTimestampMs: Date.parse('2026-12-17T11:42:05Z'),
+    });
+    expect(fromSent.tickId).toBe('tick_2026-12-17T11:42');
+  });
+
+  it('maintains atomic crash consistency across commitTickEvaluation without losing notification intents or duplicating writes', async () => {
+    const repos = createInMemoryRepos();
+    await repos.journeys.create(makeJourney('j_crash', '2026-12-17T16:00:00+05:30'));
+    const sim = setupSimProvider(40); // WATCH
+
+    let crashOnCommit = true;
+    const origCommit = repos.journeys.commitTickEvaluation.bind(repos.journeys);
+    repos.journeys.commitTickEvaluation = async (params) => {
+      if (crashOnCommit) {
+        throw new Error('Simulated crash during atomic transaction commit');
+      }
+      return origCommit(params);
+    };
+
+    const sink = new FakeSink();
+    let currentNow = '2026-12-17T16:05:00+05:30';
+    const deps = {
+      repos,
+      coordinator: new SnapshotCoordinator(repos.snapshots, sim),
+      notificationSink: sink,
+      nowIso: () => currentNow,
+    };
+
+    const firstAttempt = await createMonitorTickHandler(deps)({
+      Records: [
+        {
+          messageId: 'msg-crash-1',
+          receiptHandle: 'rh-1',
+          body: JSON.stringify({
+            type: 'MONITOR_TICK',
+            tickId: 'exec-uuid-1',
+            scheduledAt: '2026-12-17T16:05:00+05:30',
+          }),
+        },
+      ],
+    });
+    expect(firstAttempt.batchItemFailures).toEqual([{ itemIdentifier: 'msg-crash-1' }]);
+    // Zero partial writes left behind if transaction crashes before commit
+    expect((await repos.risks.listByJourney('j_crash')).length).toBe(0);
+    expect((await repos.notifications.listByJourney('j_crash')).length).toBe(0);
+
+    // Delayed redelivery 2 minutes later succeeds atomically (Journey + RiskHistory + Tick + Notification)
+    crashOnCommit = false;
+    currentNow = '2026-12-17T16:07:00+05:30';
+    const retryAttempt = await createMonitorTickHandler(deps)({
+      Records: [
+        {
+          messageId: 'msg-crash-2-delayed',
+          receiptHandle: 'rh-2',
+          body: JSON.stringify({
+            type: 'MONITOR_TICK',
+            tickId: 'exec-uuid-2',
+            scheduledAt: '2026-12-17T16:05:00+05:30',
+          }),
+        },
+      ],
+    });
+    expect(retryAttempt.batchItemFailures).toEqual([]);
+    expect((await repos.risks.listByJourney('j_crash')).length).toBe(1);
+    expect((await repos.notifications.listByJourney('j_crash')).length).toBe(1);
+    expect((await repos.journeys.getById('j_crash'))?.lastRisk?.level).toBe('WATCH');
+    expect((await repos.journeys.getById('j_crash'))?.lastProcessedTickId).toBe(
+      'tick_2026-12-17T10:35'
+    );
+
+    // Duplicate redelivery of same logical minute creates zero duplicates
+    const dupAttempt = await createMonitorTickHandler(deps)({
+      Records: [
+        {
+          messageId: 'msg-crash-3-dup',
+          receiptHandle: 'rh-3',
+          body: JSON.stringify({
+            type: 'MONITOR_TICK',
+            tickId: 'exec-uuid-3',
+            scheduledAt: '2026-12-17T16:05:00+05:30',
+          }),
+        },
+      ],
+    });
+    expect(dupAttempt.batchItemFailures).toEqual([]);
+    expect((await repos.risks.listByJourney('j_crash')).length).toBe(1);
+    expect((await repos.notifications.listByJourney('j_crash')).length).toBe(1);
+  });
+
+  it('handles pre-sync budget defaults, zero-floor clamping (no negative balance), and reset boundaries', async () => {
+    const repos = createInMemoryRepos();
+    const beforeSync = await repos.budget.get('2026-12-14');
+    expect(beforeSync.isSynced).toBe(false);
+    expect(beforeSync.providerLimit).toBe(500);
+    expect(beforeSync.reserveFloor).toBe(150);
+    expect(beforeSync.usableRemaining).toBe(350);
+
+    // Used > effectiveLimit must clamp usableRemaining to 0 (never negative)
+    const syncedHigh = await repos.budget.syncFromProvider({
+      cycleKey: '2026-12-14',
+      used: 410,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: '2026-12-17T17:00:00+05:30',
+    });
+    expect(syncedHigh.state.effectiveLimit).toBe(350);
+    expect(syncedHigh.state.usableRemaining).toBe(0);
+    expect(syncedHigh.state.remaining).toBe(0);
+
+    // Reset boundary checks (day 14)
+    expect(resolveBudgetCycleKey('2026-12-13T23:59:00+05:30', 14)).toBe('2026-11-14');
+    expect(resolveBudgetCycleKey('2026-12-14T00:00:00+05:30', 14)).toBe('2026-12-14');
+    expect(resolveBudgetCycleKey('2027-01-13T23:59:00+05:30', 14)).toBe('2026-12-14');
+    expect(resolveBudgetCycleKey('2027-01-14T00:00:00+05:30', 14)).toBe('2027-01-14');
+  });
+
+  it('acknowledging an alert never marks passenger transfer as complete', async () => {
+    const repos = createInMemoryRepos();
+    await repos.journeys.create(makeJourney('j_ack_transfer', '2026-12-17T16:00:00+05:30'));
+    const acked = await repos.journeys.acknowledge(
+      'j_ack_transfer',
+      'WATCH',
+      '2026-12-17T17:10:00+05:30'
+    );
+    expect(acked?.alertState.ackedLevel).toBe('WATCH');
+
+    // Evaluating after Train A arrival still treats transfer progress as unknown (not TRANSFER_CONFIRMED)
+    const sim = new SimulatedProvider();
+    sim.register('12367', '2026-12-17', {
+      trainNumber: '12367',
+      startDate: '2026-12-17',
+      calls: [{ stationCode: 'PNBE', arrival: { at: '2026-12-17T17:08:19+05:30', provenance: 'observed' } }],
+      sourceUpdatedAt: '2026-12-17T18:10:00+05:30',
+      fetchedAt: '2026-12-17T18:10:00+05:30',
+      label: 'SIMULATED',
+      source: 'simulated',
+    });
+    sim.register('20801', '2026-12-17', {
+      trainNumber: '20801',
+      startDate: '2026-12-17',
+      calls: [{ stationCode: 'PNBE', departure: { at: '2026-12-17T18:26:00+05:30', provenance: 'predicted' } }],
+      sourceUpdatedAt: '2026-12-17T18:10:00+05:30',
+      fetchedAt: '2026-12-17T18:10:00+05:30',
+      label: 'SIMULATED',
+      source: 'simulated',
+    });
+
+    await runMonitorTick(
+      { scheduledAt: '2026-12-17T18:12:27+05:30' },
+      {
+        repos,
+        coordinator: new SnapshotCoordinator(repos.snapshots, sim),
+        notificationSink: new FakeSink(),
+        nowIso: () => '2026-12-17T18:12:27+05:30',
+      }
+    );
+
+    const after = await repos.journeys.getById('j_ack_transfer');
+    expect(after?.lastRisk?.transferState).toBe('ARRIVED_PROGRESS_UNKNOWN');
+    expect(after?.lastRisk?.level).toBe('WATCH');
+  });
+
+  it('rejects expired leases during slow provider calls and prevents stale worker overwrites/intents (Fix B)', async () => {
+    const repos = createInMemoryRepos();
+    await repos.journeys.create({
+      ...makeJourney('j_lease_expire', '2026-12-17T16:00:00+05:30'),
+      dataMode: 'SIMULATED',
+    });
+
+    // Advance simulated clock past lease duration (45s) while provider call executes!
+    let tickClockMs = Date.parse('2026-12-17T16:05:00+05:30');
+    const sim = setupSimProvider(40);
+    const slowProvider = {
+      label: 'SIMULATED' as const,
+      name: 'slow-sim',
+      async getSnapshot(train: string, date: string, ts: string) {
+        if (train === '12367') {
+          tickClockMs += 60_000; // Exceeds 45s lease!
+        }
+        return sim.getSnapshot(train, date, ts);
+      },
+    };
+
+    const sink = new FakeSink();
+    const res = await runMonitorTick(
+      { scheduledAt: '2026-12-17T16:05:00+05:30' },
+      {
+        repos,
+        coordinator: new SnapshotCoordinator(repos.snapshots, slowProvider),
+        notificationSink: sink,
+        leaseDurationSeconds: 45,
+        nowIso: () => new Date(tickClockMs).toISOString(),
+      }
+    );
+
+    expect(res.failedCount).toBe(1);
+    expect(res.processedCount).toBe(0);
+    expect(await repos.risks.listByJourney('j_lease_expire')).toHaveLength(0);
+    expect(await repos.notifications.listByJourney('j_lease_expire')).toHaveLength(0);
+    expect(sink.intents).toHaveLength(0);
+
+    // Worker 2 acquires expired lease & succeeds; stale Worker 1 cannot release or overwrite Worker 2's lease
+    const acquire2 = '2026-12-17T16:06:10+05:30';
+    const lease2 = await repos.journeys.claimLease(
+      'j_lease_expire',
+      'worker-2',
+      acquire2,
+      '2026-12-17T16:06:55+05:30'
+    );
+    expect(lease2).toBeTruthy();
+    expect(await repos.journeys.releaseLease('j_lease_expire', 'stale-token-worker-1')).toBe(false);
+
+    const lateCommit = await repos.journeys.commitTickEvaluation({
+      journeyId: 'j_lease_expire',
+      leaseToken: 'stale-token-worker-1',
+      commitNowIso: acquire2,
+      updates: {
+        alertState: { confirmedLevel: 'CRITICAL', pendingCount: 0, lastFreshKey: '', reminders: 0 },
+        lastRisk: {
+          level: 'CRITICAL',
+          reasons: [],
+          dataLabel: 'SIMULATED',
+          evaluatedAt: acquire2,
+          stale: false,
+        },
+        lastCheckedAt: acquire2,
+        lastProcessedTickId: 'tick_old',
+        lastTickScheduledAt: acquire2,
+        nextCheckAt: '2026-12-17T16:11:10+05:30',
+        updatedAt: acquire2,
+      },
+      riskEntry: {
+        journeyId: 'j_lease_expire',
+        evaluatedAt: acquire2,
+        tickId: 'tick_old',
+        tickScheduledAt: acquire2,
+        evaluation: {
+          level: 'CRITICAL',
+          reasons: [],
+          dataLabel: 'SIMULATED',
+          evaluatedAt: acquire2,
+          stale: false,
+        },
+        decisionReason: 'STALE_OVERWRITE',
+        notified: true,
+      },
+      riskTtlEpochSeconds: Math.floor(Date.parse(acquire2) / 1000) + 3600,
+      tickId: 'tick_old',
+      tickScheduledAtIso: acquire2,
+      tickTtlEpochSeconds: Math.floor(Date.parse(acquire2) / 1000) + 3600,
+      notificationIntent: {
+        journeyId: 'j_lease_expire',
+        level: 'CRITICAL',
+        episode: 'ep1',
+        status: 'CLAIMED',
+        channel: 'DASHBOARD',
+        messageText: 'stale alert',
+        createdAt: acquire2,
+        retryCount: 0,
+      },
+    });
+    expect(lateCommit.committed).toBe(false);
+    expect(lateCommit.reason).toBe('LEASE_LOST_OR_EXPIRED');
+    expect(await repos.notifications.listByJourney('j_lease_expire')).toHaveLength(0);
+    expect((await repos.journeys.getById('j_lease_expire'))?.leaseToken).toBe(lease2);
+  });
+
+  it('commits journey update even when a pre-existing notification intent already exists & enforces journey dataMode (Atomic Intent & Fix E)', async () => {
+    const repos = createInMemoryRepos();
+    await repos.journeys.create({
+      ...makeJourney('j_existing_notif', '2026-12-17T16:00:00+05:30'),
+      dataMode: 'SIMULATED',
+    });
+    await repos.journeys.create({
+      ...makeJourney('j_mode_mismatch', '2026-12-17T16:00:00+05:30'),
+      dataMode: 'LIVE',
+    });
+
+    // Seed pre-existing notification intent for same episode
+    await repos.notifications.claim({
+      journeyId: 'j_existing_notif',
+      level: 'WATCH',
+      episode: '2026-12-17_WATCH',
+      status: 'CLAIMED',
+      channel: 'DASHBOARD',
+      messageText: 'already claimed earlier',
+      createdAt: '2026-12-17T16:00:00+05:30',
+      retryCount: 0,
+    });
+
+    const sim = setupSimProvider(40); // WATCH
+    const res = await runMonitorTick(
+      { scheduledAt: '2026-12-17T16:05:00+05:30' },
+      {
+        repos,
+        coordinator: new SnapshotCoordinator(repos.snapshots, sim),
+        nowIso: () => nowIso,
+      }
+    );
+    expect(res.processedCount).toBe(2);
+    const updatedSim = await repos.journeys.getById('j_existing_notif');
+    expect(updatedSim?.lastRisk?.level).toBe('WATCH');
+    expect(await repos.notifications.listByJourney('j_existing_notif')).toHaveLength(1);
+
+    // LIVE journey evaluated by SIMULATED worker gets UNKNOWN DATA_MODE_MISMATCH without reading simulated data
+    const updatedLive = await repos.journeys.getById('j_mode_mismatch');
+    expect(updatedLive?.lastRisk?.level).toBe('UNKNOWN');
+    expect(updatedLive?.lastRisk?.reasons).toContain('DATA_MODE_MISMATCH');
+  });
+});

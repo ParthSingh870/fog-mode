@@ -5,6 +5,8 @@ import type { Journey, RiskEvaluation, TrainSnapshot } from '../../shared/types'
 import { ensureFogModeTable } from '../repositories/bootstrap';
 import { createDynamoClients } from '../repositories/dynamoClient';
 import { createDynamoRepos } from '../repositories/dynamoRepo';
+import { monitorTickHandler, resetDefaultMonitorTickDepsForTests } from '../handlers/monitorTick';
+import { SimulatedProvider, SnapshotCoordinator } from '../services/snapshotProviders';
 
 const endpoint = process.env.DYNAMODB_ENDPOINT ?? 'http://127.0.0.1:8000';
 const tempTableName = `FogMode_test_${Date.now()}_${randomUUID().slice(0, 6)}`;
@@ -332,5 +334,445 @@ describe(`DynamoRepo integration (isolated table ${tempTableName})`, () => {
     ]);
     const expiredHistory = await repos.risks.listByJourney('jrn_hist', 10, nowEpoch + 700);
     expect(expiredHistory).toEqual([]);
+  });
+
+  it('supports GSI1 pagination, tick deduplication, watchdog persistence, and provider budget sync', async () => {
+    const repos = createDynamoRepos(docClient, tempTableName);
+
+    // Pagination across 5 due journeys with page size 2
+    for (let i = 1; i <= 5; i++) {
+      await repos.journeys.create(
+        makeJourney(`jrn_page_${i}`, `2026-12-10T16:0${i}:00+05:30`)
+      );
+    }
+    const collectedIds: string[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    do {
+      const page = await repos.journeys.listDuePage('2026-12-10T16:10:00+05:30', 2, cursor);
+      collectedIds.push(...page.items.map((j) => j.journeyId));
+      cursor = page.nextCursor;
+      pages += 1;
+    } while (cursor);
+    expect(pages).toBeGreaterThanOrEqual(3);
+    expect(collectedIds.filter((id) => id.startsWith('jrn_page_'))).toHaveLength(5);
+
+    // Tick dedupe survives fresh repo instance
+    const tickId = 'tick_2026-12-10T10:30';
+    expect(
+      await repos.ticks.markTickProcessed(
+        'jrn_page_1',
+        tickId,
+        '2026-12-10T10:30:00Z',
+        Math.floor(Date.now() / 1000) + 3600
+      )
+    ).toBe(true);
+    expect(
+      await repos.ticks.markTickProcessed(
+        'jrn_page_1',
+        tickId,
+        '2026-12-10T10:30:00Z',
+        Math.floor(Date.now() / 1000) + 3600
+      )
+    ).toBe(false);
+    const freshRepos = createDynamoRepos(docClient, tempTableName);
+    expect(await freshRepos.ticks.hasProcessedTick('jrn_page_1', tickId)).toBe(true);
+
+    // Watchdog persistence
+    await repos.watchdog.recordTickReceived('2026-12-17T17:00:00+05:30');
+    await repos.watchdog.recordTickSuccess('2026-12-17T17:00:02+05:30', 0);
+    const wd = await freshRepos.watchdog.getState();
+    expect(wd.lastTickReceivedAt).toBe('2026-12-17T17:00:00+05:30');
+    expect(wd.lastSuccessfulProcessAt).toBe('2026-12-17T17:00:02+05:30');
+
+    // Budget sync with reserveFloor >= 150 & monotonic protection
+    const sync1 = await repos.budget.syncFromProvider({
+      cycleKey: '2026-12-14-sync',
+      used: 15,
+      limit: 500,
+      syncedAtIso: '2026-12-17T17:00:00+05:30',
+    });
+    expect(sync1.updated).toBe(true);
+    expect(sync1.state.reserveFloor).toBe(150);
+    expect(sync1.state.usableRemaining).toBe(335);
+
+    const sync2 = await repos.budget.syncFromProvider({
+      cycleKey: '2026-12-14-sync',
+      used: 5,
+      limit: 500,
+      syncedAtIso: '2026-12-17T17:01:00+05:30',
+    });
+    expect(sync2.state.internalUsed).toBe(15);
+  });
+
+  it('enforces atomic transactional commitTickEvaluation with lease fencing & pre-existing notification handling in DynamoDB', async () => {
+    const repos = createDynamoRepos(docClient, tempTableName);
+    const jId = `jrn_tx_${randomUUID().slice(0, 6)}`;
+    await repos.journeys.create({
+      ...makeJourney(jId, '2026-12-17T16:00:00+05:30'),
+      dataMode: 'SIMULATED',
+    });
+
+    const token1 = await repos.journeys.claimLease(
+      jId,
+      'worker-a',
+      '2026-12-17T16:05:00+05:30',
+      '2026-12-17T16:05:45+05:30'
+    );
+    expect(token1).toBeTruthy();
+
+    // 1. Expired lease commit at 16:06:00 must be rejected by TransactWriteCommand ConditionExpression with zero writes!
+    const expiredCommit = await repos.journeys.commitTickEvaluation({
+      journeyId: jId,
+      leaseToken: token1!,
+      commitNowIso: '2026-12-17T16:06:00+05:30',
+      updates: {
+        alertState: { confirmedLevel: 'WATCH', pendingCount: 0, lastFreshKey: 'k1', reminders: 0 },
+        lastRisk: { ...sampleEval, evaluatedAt: '2026-12-17T16:06:00+05:30' },
+        lastCheckedAt: '2026-12-17T16:06:00+05:30',
+        lastProcessedTickId: 'tick_exp',
+        lastTickScheduledAt: '2026-12-17T10:35:00.000Z',
+        nextCheckAt: '2026-12-17T16:36:00+05:30',
+        updatedAt: '2026-12-17T16:06:00+05:30',
+      },
+      riskEntry: {
+        journeyId: jId,
+        evaluatedAt: '2026-12-17T16:06:00+05:30',
+        tickId: 'tick_exp',
+        tickScheduledAt: '2026-12-17T10:35:00.000Z',
+        evaluation: sampleEval,
+        decisionReason: 'EXPIRED_WORKER',
+        notified: true,
+      },
+      riskTtlEpochSeconds: Math.floor(Date.parse('2026-12-17T16:06:00+05:30') / 1000) + 3600,
+      tickId: 'tick_exp',
+      tickScheduledAtIso: '2026-12-17T10:35:00.000Z',
+      tickTtlEpochSeconds: Math.floor(Date.parse('2026-12-17T16:06:00+05:30') / 1000) + 3600,
+      notificationIntent: {
+        journeyId: jId,
+        level: 'WATCH',
+        episode: '2026-12-17_WATCH',
+        status: 'CLAIMED',
+        channel: 'DASHBOARD',
+        messageText: 'expired worker alert',
+        createdAt: '2026-12-17T16:06:00+05:30',
+        retryCount: 0,
+      },
+    });
+    const testReadEpoch = Math.floor(Date.parse('2026-12-17T16:08:00+05:30') / 1000);
+    expect(expiredCommit.committed).toBe(false);
+    expect(expiredCommit.reason).toBe('LEASE_LOST_OR_EXPIRED');
+    expect(await repos.risks.listByJourney(jId, 10, testReadEpoch)).toEqual([]);
+    expect(await repos.notifications.listByJourney(jId)).toEqual([]);
+
+    // 2. Worker B claims expired lease & commits with new notification intent cleanly
+    const token2 = await repos.journeys.claimLease(
+      jId,
+      'worker-b',
+      '2026-12-17T16:06:05+05:30',
+      '2026-12-17T16:06:50+05:30'
+    );
+    expect(token2).toBeTruthy();
+    const okCommit = await repos.journeys.commitTickEvaluation({
+      journeyId: jId,
+      leaseToken: token2!,
+      commitNowIso: '2026-12-17T16:06:10+05:30',
+      updates: {
+        alertState: { confirmedLevel: 'WATCH', pendingCount: 0, lastFreshKey: 'k2', reminders: 0 },
+        lastRisk: { ...sampleEval, evaluatedAt: '2026-12-17T16:06:10+05:30' },
+        lastCheckedAt: '2026-12-17T16:06:10+05:30',
+        lastProcessedTickId: 'tick_b1',
+        lastTickScheduledAt: '2026-12-17T10:36:00.000Z',
+        nextCheckAt: '2026-12-17T16:06:00+05:30', // due for step 3
+        updatedAt: '2026-12-17T16:06:10+05:30',
+      },
+      riskEntry: {
+        journeyId: jId,
+        evaluatedAt: '2026-12-17T16:06:10+05:30',
+        tickId: 'tick_b1',
+        tickScheduledAt: '2026-12-17T10:36:00.000Z',
+        evaluation: sampleEval,
+        decisionReason: 'LEVEL_TRANSITION_UNKNOWN_TO_WATCH',
+        notified: true,
+      },
+      riskTtlEpochSeconds: Math.floor(Date.parse('2026-12-17T16:06:10+05:30') / 1000) + 3600,
+      tickId: 'tick_b1',
+      tickScheduledAtIso: '2026-12-17T10:36:00.000Z',
+      tickTtlEpochSeconds: Math.floor(Date.parse('2026-12-17T16:06:10+05:30') / 1000) + 3600,
+      notificationIntent: {
+        journeyId: jId,
+        level: 'WATCH',
+        episode: '2026-12-17_WATCH',
+        status: 'CLAIMED',
+        channel: 'DASHBOARD',
+        messageText: 'fresh watch alert',
+        createdAt: '2026-12-17T16:06:10+05:30',
+        retryCount: 0,
+      },
+    });
+    expect(okCommit.committed).toBe(true);
+    expect(okCommit.notificationClaimed).toBe(true);
+    expect(await repos.notifications.listByJourney(jId)).toHaveLength(1);
+
+    // 3. Subsequent tick with ALREADY-EXISTING notification claim still commits core journey/history/tick!
+    const token3 = await repos.journeys.claimLease(
+      jId,
+      'worker-c',
+      '2026-12-17T16:07:00+05:30',
+      '2026-12-17T16:07:45+05:30'
+    );
+    expect(token3).toBeTruthy();
+    const retryExistingNotif = await repos.journeys.commitTickEvaluation({
+      journeyId: jId,
+      leaseToken: token3!,
+      commitNowIso: '2026-12-17T16:07:05+05:30',
+      updates: {
+        alertState: { confirmedLevel: 'WATCH', pendingCount: 0, lastFreshKey: 'k3', reminders: 0 },
+        lastRisk: { ...sampleEval, evaluatedAt: '2026-12-17T16:07:05+05:30' },
+        lastCheckedAt: '2026-12-17T16:07:05+05:30',
+        lastProcessedTickId: 'tick_c2',
+        lastTickScheduledAt: '2026-12-17T10:37:00.000Z',
+        nextCheckAt: '2026-12-17T16:37:05+05:30',
+        updatedAt: '2026-12-17T16:07:05+05:30',
+      },
+      riskEntry: {
+        journeyId: jId,
+        evaluatedAt: '2026-12-17T16:07:05+05:30',
+        tickId: 'tick_c2',
+        tickScheduledAt: '2026-12-17T10:37:00.000Z',
+        evaluation: sampleEval,
+        decisionReason: 'RECHECK_WITH_EXISTING_INTENT',
+        notified: false,
+      },
+      riskTtlEpochSeconds: Math.floor(Date.parse('2026-12-17T16:07:05+05:30') / 1000) + 3600,
+      tickId: 'tick_c2',
+      tickScheduledAtIso: '2026-12-17T10:37:00.000Z',
+      tickTtlEpochSeconds: Math.floor(Date.parse('2026-12-17T16:07:05+05:30') / 1000) + 3600,
+      notificationIntent: {
+        journeyId: jId,
+        level: 'WATCH',
+        episode: '2026-12-17_WATCH',
+        status: 'CLAIMED',
+        channel: 'DASHBOARD',
+        messageText: 'duplicate watch episode',
+        createdAt: '2026-12-17T16:07:05+05:30',
+        retryCount: 0,
+      },
+    });
+    expect(retryExistingNotif.committed).toBe(true);
+    expect(retryExistingNotif.notificationClaimed).toBe(false);
+    expect(retryExistingNotif.notificationAlreadyExists).toBe(true);
+    expect(await repos.notifications.listByJourney(jId)).toHaveLength(1);
+    expect(await repos.risks.listByJourney(jId, 10, testReadEpoch)).toHaveLength(2);
+  });
+
+  it('prevents expired TTL snapshots from being overwritten by older timestamps and coordinates across instances', async () => {
+    const reposA = createDynamoRepos(docClient, tempTableName);
+    const reposB = createDynamoRepos(docClient, tempTableName);
+    const t0Epoch = 1_850_000_000;
+    const baseIso = '2026-12-17T17:10:00+05:30';
+
+    const newerSnap: TrainSnapshot = {
+      trainNumber: '99123',
+      startDate: '2026-12-17',
+      calls: [{ stationCode: 'PNBE', arrival: { at: baseIso, provenance: 'observed' } }],
+      sourceUpdatedAt: baseIso,
+      fetchedAt: baseIso,
+      label: 'SIMULATED',
+      source: 'simulated',
+    };
+    const olderSnap: TrainSnapshot = {
+      ...newerSnap,
+      sourceUpdatedAt: '2026-12-17T17:00:00+05:30',
+      fetchedAt: '2026-12-17T17:20:00+05:30',
+    };
+
+    expect(await reposA.snapshots.put(newerSnap, t0Epoch + 100, t0Epoch)).toBe(true);
+
+    // Physical item is TTL-expired at t0Epoch + 200, yet older sourceUpdatedAt MUST still be rejected!
+    expect(await reposB.snapshots.put(olderSnap, t0Epoch + 500, t0Epoch + 200)).toBe(false);
+    expect(
+      await reposB.snapshots.get('99123', '2026-12-17', 'SIMULATED', t0Epoch + 200)
+    ).toBeNull();
+
+    // Equal sourceUpdatedAt refreshes expired TTL cleanly without overwriting source freshness
+    expect(
+      await reposB.snapshots.put(
+        { ...newerSnap, fetchedAt: '2026-12-17T17:21:00+05:30' },
+        t0Epoch + 500,
+        t0Epoch + 200
+      )
+    ).toBe(true);
+
+    const sim = new SimulatedProvider();
+    sim.register('99123', '2026-12-17', olderSnap);
+    const coordB = new SnapshotCoordinator(reposB.snapshots, sim);
+    const fetched = await coordB.getOrFetch({
+      trainNumber: '99123',
+      startDate: '2026-12-17',
+      nowIso: new Date((t0Epoch + 210) * 1000).toISOString(),
+      bypassCache: true,
+    });
+    expect(fetched.origin).toBe('cache');
+    expect(fetched.snapshot?.sourceUpdatedAt).toBe(baseIso);
+  });
+
+  it('enforces atomic synced budget & reserve floor in DynamoDB and invokes monitorTickHandler with AWS Lambda Context', async () => {
+    const repos = createDynamoRepos(docClient, tempTableName);
+
+    // Unsynced cycle rejects live-style consumption atomically in DynamoDB
+    const unsynced = await repos.budget.tryConsume('2026-12-14-live-atomic', 500, 150, {
+      requireSynced: true,
+    });
+    expect(unsynced.allowed).toBe(false);
+
+    // Sync with cap near boundary: limit 500, reserve 150 -> effective 350, used 347 -> 3 slots left
+    await repos.budget.syncFromProvider({
+      cycleKey: '2026-12-14-live-atomic',
+      used: 347,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: '2026-12-17T18:00:00+05:30',
+    });
+
+    const concurrent = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        repos.budget.tryConsume('2026-12-14-live-atomic', 500, 150, { requireSynced: true })
+      )
+    );
+    expect(concurrent.filter((r) => r.allowed)).toHaveLength(3);
+    expect(concurrent.filter((r) => !r.allowed)).toHaveLength(7);
+
+    // Now test Lambda monitorTickHandler(event, awsContext) against isolated DynamoDB temp table
+    const prevEnv = { ...process.env };
+    try {
+      process.env.FOGMODE_PROFILE = 'aws-local';
+      process.env.FOGMODE_STORAGE = 'dynamodb';
+      process.env.FOGMODE_PROVIDER = 'simulated';
+      process.env.DYNAMODB_ENDPOINT = endpoint;
+      process.env.DYNAMODB_TABLE_NAME = tempTableName;
+      resetDefaultMonitorTickDepsForTests();
+
+      const lambdaRes = await monitorTickHandler(
+        {
+          Records: [
+            {
+              messageId: 'ddb-lambda-msg-1',
+              receiptHandle: 'rh-1',
+              body: JSON.stringify({
+                type: 'MONITOR_TICK',
+                scheduledAt: '2026-12-17T18:05:00+05:30',
+              }),
+            },
+          ],
+        },
+        {
+          awsRequestId: 'ddb-lambda-ctx-1',
+          functionName: 'FogModeMonitorTickFunction',
+        }
+      );
+      expect(lambdaRes.batchItemFailures).toEqual([]);
+      expect(lambdaRes.processedIds).toEqual(['ddb-lambda-msg-1']);
+    } finally {
+      resetDefaultMonitorTickDepsForTests();
+      process.env = { ...prevEnv };
+    }
+  });
+
+  it('verifies DynamoDB parity on equal-TTL payload preservation, LIVE future-cache recovery, stopped-journey rejection & truthful notification history', async () => {
+    const repos = createDynamoRepos(docClient, tempTableName);
+    const baseIso = '2026-12-17T18:00:00+05:30';
+    const baseEpoch = Math.floor(Date.parse(baseIso) / 1000);
+
+    // 1. Future LIVE sourceUpdatedAt > 2m clock skew is rejected on empty cache
+    const futureBad: TrainSnapshot = {
+      trainNumber: '99777',
+      startDate: '2026-12-17',
+      calls: [],
+      sourceUpdatedAt: '2026-12-17T23:00:00+05:30',
+      fetchedAt: baseIso,
+      label: 'LIVE',
+      source: 'railradar',
+    };
+    expect(await repos.snapshots.put(futureBad, baseEpoch + 300, baseEpoch)).toBe(false);
+    expect(await repos.snapshots.get('99777', '2026-12-17', 'LIVE', baseEpoch)).toBeNull();
+
+    // 2. Inject pre-existing poisoned future LIVE record using skewed epoch, then recover via legitimate concurrent puts
+    const poisonedEpoch = Math.floor(Date.parse('2026-12-17T23:00:00+05:30') / 1000);
+    expect(await repos.snapshots.put(futureBad, poisonedEpoch + 3600, poisonedEpoch)).toBe(true);
+
+    const recovery1805: TrainSnapshot = {
+      ...futureBad,
+      trainName: 'Recovered1805',
+      sourceUpdatedAt: '2026-12-17T18:05:00+05:30',
+      fetchedAt: '2026-12-17T18:05:05+05:30',
+    };
+    const coord = new SnapshotCoordinator(repos.snapshots, {
+      label: 'LIVE',
+      name: 'ddb-recovery',
+      async getSnapshot() {
+        return recovery1805;
+      },
+    });
+    const recRes = await coord.getOrFetch({
+      trainNumber: '99777',
+      startDate: '2026-12-17',
+      nowIso: '2026-12-17T18:05:05+05:30',
+    });
+    expect(recRes.origin).toBe('provider');
+    expect(recRes.snapshot?.trainName).toBe('Recovered1805');
+
+    // 3. Equal expired TTL refresh preserves original stored payload & fetchedAt (matches InMemorySnapshotRepo)
+    const expEpoch = Math.floor(Date.parse('2026-12-17T18:12:00+05:30') / 1000);
+    const alteredEqual: TrainSnapshot = {
+      ...recovery1805,
+      trainName: 'AlteredEqualShouldNotOverwrite',
+      fetchedAt: '2026-12-17T18:12:00+05:30',
+    };
+    expect(await repos.snapshots.put(alteredEqual, expEpoch + 300, expEpoch)).toBe(true);
+    const storedAfterEqual = await repos.snapshots.get('99777', '2026-12-17', 'LIVE', expEpoch + 10);
+    expect(storedAfterEqual?.trainName).toBe('Recovered1805');
+    expect(storedAfterEqual?.fetchedAt).toBe('2026-12-17T18:05:05+05:30');
+
+    // 4. Stopped journey rejects commitTickEvaluation, and historical entries record notified=false & ALREADY_EXISTS
+    const jStopped = `jrn_stop_${randomUUID().slice(0, 6)}`;
+    await repos.journeys.create({
+      ...makeJourney(jStopped, '2026-12-17T16:00:00+05:30'),
+      dataMode: 'SIMULATED',
+    });
+    const tok = await repos.journeys.claimLease(
+      jStopped,
+      'worker-stop-test',
+      '2026-12-17T16:05:00+05:30',
+      '2026-12-17T16:06:00+05:30'
+    );
+    await repos.journeys.stop(jStopped, '2026-12-17T16:05:05+05:30');
+    const stoppedCommit = await repos.journeys.commitTickEvaluation({
+      journeyId: jStopped,
+      leaseToken: tok!,
+      commitNowIso: '2026-12-17T16:05:10+05:30',
+      updates: {
+        alertState: { confirmedLevel: 'WATCH', pendingCount: 0, lastFreshKey: '', reminders: 0 },
+        lastRisk: sampleEval,
+        lastCheckedAt: '2026-12-17T16:05:10+05:30',
+        lastProcessedTickId: 'tick_stop',
+        lastTickScheduledAt: '2026-12-17T10:35:00.000Z',
+        nextCheckAt: '2026-12-17T16:35:10+05:30',
+        updatedAt: '2026-12-17T16:05:10+05:30',
+      },
+      riskEntry: {
+        journeyId: jStopped,
+        evaluatedAt: '2026-12-17T16:05:10+05:30',
+        evaluation: sampleEval,
+        decisionReason: 'STOPPED_RACE',
+        notified: false,
+      },
+      riskTtlEpochSeconds: Math.floor(Date.parse('2026-12-17T16:05:10+05:30') / 1000) + 3600,
+      tickId: 'tick_stop',
+      tickScheduledAtIso: '2026-12-17T10:35:00.000Z',
+      tickTtlEpochSeconds: Math.floor(Date.parse('2026-12-17T16:05:10+05:30') / 1000) + 3600,
+    });
+    expect(stoppedCommit.committed).toBe(false);
+    expect(stoppedCommit.reason).toBe('LEASE_LOST_OR_EXPIRED');
   });
 });

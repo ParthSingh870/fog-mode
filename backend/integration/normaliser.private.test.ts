@@ -41,6 +41,18 @@ describe.runIf(hasPrivateSamples)(
       expect(pnbeB?.departure?.provenance).toBe('observed');
       expect(pnbeAlt?.departure?.provenance).toBe('observed');
 
+      // Train 20801 PNBE separate arrival vs departure delay fields & calculated delays
+      expect(pnbeB?.reportedArrivalDelayMinutes).toBe(25);
+      expect(pnbeB?.reportedDepartureDelayMinutes).toBe(41);
+      const arrDelaySec20801 = Math.round(
+        (Date.parse(pnbeB!.arrival!.at) - Date.parse(pnbeB!.scheduledArrival!)) / 1000
+      );
+      const depDelaySec20801 = Math.round(
+        (Date.parse(pnbeB!.departure!.at) - Date.parse(pnbeB!.scheduledDeparture!)) / 1000
+      );
+      expect(arrDelaySec20801).toBe(26 * 60 + 35); // 26m 35s
+      expect(depDelaySec20801).toBe(38 * 60 + 43); // 38m 43s
+
       const gapSeconds = Math.round(
         (Date.parse(pnbeB!.departure!.at) - Date.parse(pnbeA!.arrival!.at)) / 1000
       );

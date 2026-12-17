@@ -24,6 +24,12 @@ function run(): void {
   console.log('=== Historical Retrospective Verification (RECORDED, 2026-12-10, 12367 -> 20801 @ PNBE) ===');
   console.log('Note: Retrospective evaluation from observed timestamps; not live predictions.');
 
+  const expectedByProfile: Record<number, { level: string; naiveLevel: string }> = {
+    25: { level: 'WATCH', naiveLevel: 'CRITICAL' },
+    35: { level: 'AT_RISK', naiveLevel: 'CRITICAL' },
+    45: { level: 'CRITICAL', naiveLevel: 'CRITICAL' },
+  };
+
   for (const requiredTransferMinutes of profiles) {
     const res = evaluate({
       trainA,
@@ -41,13 +47,26 @@ function run(): void {
       evaluation: res,
     });
 
+    const availableSeconds =
+      res.availableMinutes !== undefined ? Math.round(res.availableMinutes * 60) : undefined;
+    const expected = expectedByProfile[requiredTransferMinutes]!;
+    if (
+      res.dataLabel !== 'RECORDED' ||
+      availableSeconds !== 2455 ||
+      res.level !== expected.level ||
+      res.naiveLevel !== expected.naiveLevel
+    ) {
+      throw new Error(
+        `Hero 10-Dec verification mismatch for ${requiredTransferMinutes}m: availableSeconds=${availableSeconds}, level=${res.level}, naiveLevel=${res.naiveLevel}, label=${res.dataLabel}`
+      );
+    }
+
     console.log(
       JSON.stringify({
         label: res.dataLabel,
         mode: 'retrospective',
         requiredTransferMinutes,
-        availableSeconds:
-          res.availableMinutes !== undefined ? Math.round(res.availableMinutes * 60) : undefined,
+        availableSeconds,
         marginMinutes: res.marginMinutes,
         totalBufferMinutes: res.totalBufferMinutes,
         pessimisticMarginMinutes: res.pessimisticMarginMinutes,

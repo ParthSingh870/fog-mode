@@ -74,9 +74,23 @@ function actionLine(level: RiskLevel, aAlreadyArrived: boolean): TemplatedExplan
   }
 }
 
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+
+function formatIstHm(iso: string | undefined): string {
+  if (!iso) return 'unknown time';
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return 'unknown time';
+  const d = new Date(ms + IST_OFFSET_MS);
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
 /**
  * Deterministic English and Hinglish message templates (no LLM).
  * Explains what both trains are doing, exact available vs required time, and next action.
+ * When Train A has already arrived in live mode, reports time remaining until departure
+ * rather than presenting the original pre-arrival connection gap as currently available.
  */
 export function buildExplanation(ctx: ExplanationContext): TemplatedExplanation {
   const { evaluation: ev, trainANumber, trainBNumber, interchangeStation, requiredTransferMinutes } = ctx;
@@ -84,32 +98,88 @@ export function buildExplanation(ctx: ExplanationContext): TemplatedExplanation 
   if (ev.level === 'UNKNOWN') {
     const reasonHintEn = ev.reasons.includes('STALE_DATA')
       ? 'Railway feed is stale.'
-      : ev.reasons.includes('NOT_TRACKED_YET')
-        ? 'One or both trains only have scheduled times without live tracking yet.'
-        : ev.reasons.includes('TRAIN_A_CANCELLED') || ev.reasons.includes('TRAIN_B_CANCELLED')
-          ? 'One or both trains are reported cancelled or terminated.'
-          : ev.reasons.includes('EXPIRED_PREDICTION')
-            ? `${trainANumber}'s predicted arrival has expired without an observed update.`
-            : ev.reasons.includes('B_DEPARTED_OUTCOME_UNKNOWN')
-              ? `${trainBNumber} has already departed ${interchangeStation} after ${trainANumber} arrived; transfer outcome cannot be confirmed.`
-              : 'Live arrival or departure times are incomplete.';
+      : ev.reasons.includes('MISSING_SOURCE_FRESHNESS')
+        ? 'Railway feed timestamp is missing; freshness cannot be verified.'
+        : ev.reasons.includes('FUTURE_SOURCE_TIMESTAMP') ||
+            ev.reasons.includes('INVALID_FUTURE_OBSERVED_EVENT')
+          ? 'Railway timestamp appears inconsistent or in the future.'
+          : ev.reasons.includes('MIXED_DATA_LABELS') || ev.reasons.includes('DATA_MODE_MISMATCH')
+            ? 'Data sources do not match the journey mode.'
+            : ev.reasons.includes('API_BUDGET_PROTECTED')
+              ? 'Live railway updates are temporarily paused to protect API quota.'
+              : ev.reasons.includes('NOT_TRACKED_YET')
+                ? 'One or both trains only have scheduled times without live tracking yet.'
+                : ev.reasons.includes('TRAIN_A_CANCELLED') || ev.reasons.includes('TRAIN_B_CANCELLED')
+                  ? 'One or both trains are reported cancelled or terminated.'
+                  : ev.reasons.includes('EXPIRED_PREDICTION')
+                    ? `Predicted timing has expired without an observed update.`
+                    : ev.reasons.includes('B_DEPARTED_OUTCOME_UNKNOWN')
+                      ? `${trainBNumber} has already departed ${interchangeStation} after ${trainANumber} arrived; transfer outcome cannot be confirmed.`
+                      : 'Live arrival or departure times are incomplete.';
 
     const reasonHintHi = ev.reasons.includes('STALE_DATA')
       ? 'Railway update purana (stale) hai.'
-      : ev.reasons.includes('NOT_TRACKED_YET')
-        ? 'Ek ya dono trains ke sirf scheduled times hain, live tracking abhi shuru nahi hui.'
-        : ev.reasons.includes('TRAIN_A_CANCELLED') || ev.reasons.includes('TRAIN_B_CANCELLED')
-          ? 'Ek ya dono trains cancelled ya terminated batayi gayi hain.'
-          : ev.reasons.includes('EXPIRED_PREDICTION')
-            ? `${trainANumber} ka predicted arrival time beet chuka hai aur observed update nahi aaya.`
-            : ev.reasons.includes('B_DEPARTED_OUTCOME_UNKNOWN')
-              ? `${trainBNumber} ${interchangeStation} se nikal chuki hai aur ${trainANumber} pehle pahunchi thi; outcome confirm nahi hai.`
-              : 'Live arrival ya departure samay adhura hai.';
+      : ev.reasons.includes('MISSING_SOURCE_FRESHNESS')
+        ? 'Railway update ka timestamp missing hai; data ki taazgi verify nahi ho sakti.'
+        : ev.reasons.includes('FUTURE_SOURCE_TIMESTAMP') ||
+            ev.reasons.includes('INVALID_FUTURE_OBSERVED_EVENT')
+          ? 'Railway timestamp aage ke samay ka ya inconsistent dikh raha hai.'
+          : ev.reasons.includes('MIXED_DATA_LABELS') || ev.reasons.includes('DATA_MODE_MISMATCH')
+            ? 'Data source journey mode se match nahi kar raha hai.'
+            : ev.reasons.includes('API_BUDGET_PROTECTED')
+              ? 'API quota bachane ke liye live updates abhi roke gaye hain.'
+              : ev.reasons.includes('NOT_TRACKED_YET')
+                ? 'Ek ya dono trains ke sirf scheduled times hain, live tracking abhi shuru nahi hui.'
+                : ev.reasons.includes('TRAIN_A_CANCELLED') || ev.reasons.includes('TRAIN_B_CANCELLED')
+                  ? 'Ek ya dono trains cancelled ya terminated batayi gayi hain.'
+                  : ev.reasons.includes('EXPIRED_PREDICTION')
+                    ? `Predicted samay beet chuka hai aur observed update nahi aaya.`
+                    : ev.reasons.includes('B_DEPARTED_OUTCOME_UNKNOWN')
+                      ? `${trainBNumber} ${interchangeStation} se nikal chuki hai aur ${trainANumber} pehle pahunchi thi; outcome confirm nahi hai.`
+                      : 'Live arrival ya departure samay adhura hai.';
 
     const tail = actionLine('UNKNOWN', false);
     return {
       en: `[${ev.dataLabel}] ${reasonHintEn} ${tail.en}`,
       hinglish: `[${ev.dataLabel}] ${reasonHintHi} ${tail.hinglish}`,
+    };
+  }
+
+  // Post-arrival live guidance: show time remaining before Train B departure, NEVER the historical gap as remaining time.
+  if (
+    ev.transferState === 'ARRIVED_PROGRESS_UNKNOWN' &&
+    ev.timeUntilDepartureMinutes !== undefined
+  ) {
+    const arrHm = formatIstHm(ev.etaA?.at);
+    const depHm = formatIstHm(ev.etdB?.at);
+    const remMins = ev.timeUntilDepartureMinutes;
+    const remText = formatMinutesAndSeconds(remMins);
+    const depLabelEn = ev.etdB?.provenance === 'observed' ? 'departed' : 'expected to depart';
+
+    if (remMins <= 0) {
+      return {
+        en: `[${ev.dataLabel}] Your incoming train ${trainANumber} arrived at ${arrHm}. ${trainBNumber} expected departure (${depHm}) has passed without observed departure confirmation. Go now — check your platform immediately and look for alternatives.`,
+        hinglish: `[${ev.dataLabel}] Aapki train ${trainANumber} ${arrHm} par pahunch chuki hai. ${trainBNumber} ka expected departure (${depHm}) beet chuka hai, par departure confirm nahi hua hai. Turant niklein — platform check karein aur alternatives dekhein.`,
+      };
+    }
+
+    if (ev.level === 'CRITICAL') {
+      return {
+        en: `[${ev.dataLabel}] Your incoming train ${trainANumber} arrived at ${arrHm}. Your connecting train ${trainBNumber} is ${depLabelEn} at ${depHm}. Only ${remText} remain before expected departure. Go now — check your platform immediately and proceed promptly.`,
+        hinglish: `[${ev.dataLabel}] Aapki train ${trainANumber} ${arrHm} par pahunch chuki hai. Agli train ${trainBNumber} ${depHm} par nikalne ki ummeed hai. Ab sirf ${remText} bache hain. Turant niklein — platform check karein aur jaldi pahunchein.`,
+      };
+    }
+
+    if (remMins < 30 || ev.level !== 'SAFE') {
+      return {
+        en: `[${ev.dataLabel}] Your incoming train ${trainANumber} arrived at ${arrHm}. Your connecting train ${trainBNumber} is ${depLabelEn} at ${depHm}. Only ${remText} remain before expected departure. If you have not completed your transfer, check your platform and proceed promptly.`,
+        hinglish: `[${ev.dataLabel}] Aapki train ${trainANumber} ${arrHm} par pahunch chuki hai. Agli train ${trainBNumber} ${depHm} par nikalne ki ummeed hai. Ab sirf ${remText} bache hain. Agar aapne transfer poora nahi kiya hai, toh turant platform check karein aur jaldi niklein.`,
+      };
+    }
+
+    return {
+      en: `[${ev.dataLabel}] Your incoming train ${trainANumber} arrived at ${arrHm}. Your connecting train ${trainBNumber} is ${depLabelEn} at ${depHm} (${remText} remaining; transfer progress not confirmed).`,
+      hinglish: `[${ev.dataLabel}] Aapki train ${trainANumber} ${arrHm} par pahunch chuki hai. Agli train ${trainBNumber} ${depHm} par nikalne ki ummeed hai (abhi ${remText} bache hain; transfer progress confirm nahi hai).`,
     };
   }
 

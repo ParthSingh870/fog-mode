@@ -38,6 +38,9 @@ export interface StationCall {
   departure?: TimePoint;
   platform?: string;
   scheduledPlatform?: string;
+  reportedArrivalDelayMinutes?: number;
+  reportedDepartureDelayMinutes?: number;
+  /** @deprecated Prefer reportedArrivalDelayMinutes / reportedDepartureDelayMinutes */
   reportedDelayMinutes?: number;
   cancelled?: boolean;
   terminated?: boolean;
@@ -48,7 +51,7 @@ export interface TrainSnapshot {
   trainName?: string;
   startDate: string; // YYYY-MM-DD
   calls: StationCall[];
-  sourceUpdatedAt: string; // ISO-8601
+  sourceUpdatedAt?: string; // ISO-8601; undefined when upstream freshness is missing/invalid
   fetchedAt: string; // ISO-8601
   label: DataLabel;
   source: 'railradar' | 'recorded' | 'simulated';
@@ -85,6 +88,7 @@ export interface Journey {
   requiredTransferMinutes: number;
   profilePreset: ProfilePreset;
   language: LanguageCode;
+  dataMode?: DataLabel;
   telegramChatId?: string;
   status: JourneyStatus;
   nextCheckAt: string; // ISO-8601
@@ -93,6 +97,10 @@ export interface Journey {
   leaseExpiresAt?: string;
   alertState: AlertState;
   lastRisk?: RiskEvaluation;
+  previousRisk?: RiskEvaluation;
+  lastCheckedAt?: string;
+  lastProcessedTickId?: string;
+  lastTickScheduledAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -118,15 +126,34 @@ export type ReasonCode =
   | 'TRAIN_A_EARLY'
   | 'B_DEPARTED_OUTCOME_UNKNOWN'
   | 'EXPIRED_PREDICTION'
-  | 'API_BUDGET_PROTECTED';
+  | 'TRANSFER_PROGRESS_UNKNOWN'
+  | 'API_BUDGET_PROTECTED'
+  | 'MISSING_SOURCE_FRESHNESS'
+  | 'FUTURE_SOURCE_TIMESTAMP'
+  | 'INVALID_FUTURE_OBSERVED_EVENT'
+  | 'MIXED_DATA_LABELS'
+  | 'DATA_MODE_MISMATCH';
+
+export type TransferState =
+  | 'BEFORE_ARRIVAL'
+  | 'ARRIVED_PROGRESS_UNKNOWN'
+  | 'TRANSFER_CONFIRMED'
+  | 'CONNECTING_DEPARTED';
 
 export interface RiskEvaluation {
   level: RiskLevel;
+  transferState?: TransferState;
   etaA?: TimePoint;
   etdB?: TimePoint;
   scheduledArrivalA?: string;
   scheduledDepartureB?: string;
+  /** Total connection gap (etdB - etaA) in minutes; kept equal to availableMinutes for compatibility */
+  connectionGapMinutes?: number;
   availableMinutes?: number;
+  /** Remaining time from evaluation time `now` until etdB (etdB - now) in minutes */
+  timeUntilDepartureMinutes?: number;
+  /** Elapsed time since Train A's observed arrival (now - etaA) in minutes */
+  elapsedSinceArrivalMinutes?: number;
   marginMinutes?: number;
   tierBufferMinutes?: number;
   horizonBufferMinutes?: number;
@@ -160,11 +187,25 @@ export interface PolicyDecision {
   closeStatus?: JourneyStatus;
 }
 
+export type NotificationIntentStatus =
+  | 'NONE'
+  | 'PERSISTED_CLAIMED'
+  | 'ALREADY_EXISTS'
+  | 'FAILED';
+
 export interface RiskHistoryEntry {
   journeyId: string;
   evaluatedAt: string;
+  tickId?: string;
+  tickScheduledAt?: string;
   evaluation: RiskEvaluation;
   decisionReason: string;
+  alertDecision?: 'NONE' | 'INTENT_TRIGGERED';
+  notificationIntentRequested?: boolean;
+  notificationIntentStatus?: NotificationIntentStatus;
+  /** External delivery status (deferred to Phase 4 Telegram delivery; always false in Phase 3.x) */
+  delivered?: boolean;
+  /** True ONLY when an external notification delivery is confirmed sent (always false in Phase 3.x) */
   notified: boolean;
 }
 
@@ -221,24 +262,102 @@ export interface ReplayFrame {
   };
 }
 
+export const DEFAULT_BUDGET_LIMIT = 500;
+export const DEFAULT_RESERVE_FLOOR = 150;
+
 export interface BudgetState {
   cycleKey: string; // e.g. 2026-12-14 (provider billing/reset cycle start)
   used: number;
   limit: number;
+  providerLimit: number;
+  internalUsed: number;
   reserveFloor: number;
   effectiveLimit: number;
   remaining: number;
+  usableRemaining: number;
+  lastSyncedAt?: string;
+  isSynced: boolean;
+}
+
+export type WatchdogDiagnosticStatus =
+  | 'healthy_active'
+  | 'healthy_idle'
+  | 'scheduler_stopped'
+  | 'worker_unavailable'
+  | 'worker_failing';
+
+export interface WatchdogState {
+  lastTickReceivedAt?: string;
+  lastWorkerHeartbeatAt?: string;
+  lastSuccessfulProcessAt?: string;
+  lastError?: string;
+  lastErrorAt?: string;
+  consecutiveErrors: number;
+  activeDueCount: number;
+}
+
+export interface WatchdogHealthSummary {
+  status: WatchdogDiagnosticStatus;
+  stalled: boolean;
+  ageSeconds?: number;
+  queueDepth?: number;
+  lastTickReceivedAt?: string;
+  lastWorkerHeartbeatAt?: string;
+  lastSuccessfulProcessAt?: string;
+  lastError?: string;
+  lastErrorAt?: string;
 }
 
 export interface HealthStatus {
   ok: boolean;
-  profile: 'demo' | 'aws-local';
+  profile: 'demo' | 'aws-local' | 'prod';
+  storageMode?: 'in-memory' | 'dynamodb';
   tickLastProcessedAt?: string;
   monitorStalled: boolean;
+  watchdog?: WatchdogHealthSummary;
   queueDepth?: number;
+  apiBudgetCycleKey?: string;
+  providerLimit?: number;
+  internalUsed?: number;
+  reserveFloor?: number;
+  usableRemaining?: number;
+  lastSyncedAt?: string;
+  budgetIsSynced?: boolean;
   apiBudgetUsed: number;
   apiBudgetLimit: number;
   apiBudgetRemaining: number;
+}
+
+export interface CommitTickEvaluationParams {
+  journeyId: string;
+  leaseToken: string;
+  commitNowIso: string;
+  /** Optional injectable wall-clock callback invoked immediately before each transaction attempt & retry */
+  resolveCommitNowIso?: () => string;
+  updates: {
+    alertState: AlertState;
+    lastRisk: RiskEvaluation;
+    previousRisk?: RiskEvaluation;
+    lastCheckedAt: string;
+    lastProcessedTickId: string;
+    lastTickScheduledAt: string;
+    nextCheckAt: string;
+    status?: JourneyStatus;
+    updatedAt: string;
+  };
+  riskEntry: RiskHistoryEntry;
+  riskTtlEpochSeconds: number;
+  tickId: string;
+  tickScheduledAtIso: string;
+  tickTtlEpochSeconds: number;
+  notificationIntent?: NotificationRecord;
+}
+
+export interface CommitTickEvaluationResult {
+  committed: boolean;
+  reason?: 'LEASE_LOST_OR_EXPIRED' | 'DUPLICATE_TICK';
+  notificationClaimed: boolean;
+  notificationAlreadyExists: boolean;
 }
 
 // --- Repository Ports (implemented by InMemoryRepo and DynamoRepo) ---
@@ -247,12 +366,18 @@ export interface JourneyRepo {
   create(journey: Journey): Promise<void>;
   getById(journeyId: string): Promise<Journey | null>;
   listDue(nowIso: string, limit?: number): Promise<Journey[]>;
+  listDuePage(
+    nowIso: string,
+    limit?: number,
+    cursor?: string
+  ): Promise<{ items: Journey[]; nextCursor?: string }>;
   claimLease(
     journeyId: string,
     owner: string,
     nowIso: string,
     leaseUntilIso: string
   ): Promise<string | null>;
+  releaseLease(journeyId: string, leaseToken: string): Promise<boolean>;
   updateAfterEvaluation(
     journeyId: string,
     updates: {
@@ -260,11 +385,16 @@ export interface JourneyRepo {
       nowIso: string;
       alertState: AlertState;
       lastRisk: RiskEvaluation;
+      previousRisk?: RiskEvaluation;
+      lastCheckedAt?: string;
+      lastProcessedTickId?: string;
+      lastTickScheduledAt?: string;
       nextCheckAt: string;
       status?: JourneyStatus;
       updatedAt: string;
     }
   ): Promise<boolean>;
+  commitTickEvaluation(params: CommitTickEvaluationParams): Promise<CommitTickEvaluationResult>;
   acknowledge(journeyId: string, level: RiskLevel, ackedAtIso: string): Promise<Journey | null>;
   stop(journeyId: string, stoppedAtIso: string): Promise<Journey | null>;
   bindTelegram(journeyId: string, chatId: string, updatedAtIso: string): Promise<Journey | null>;
@@ -275,9 +405,14 @@ export interface SnapshotRepo {
     trainNumber: string,
     startDate: string,
     label?: DataLabel,
-    nowEpochSeconds?: number
+    nowEpochSeconds?: number,
+    options?: { consistentRead?: boolean }
   ): Promise<TrainSnapshot | null>;
-  put(snapshot: TrainSnapshot, ttlEpochSeconds: number): Promise<boolean>;
+  put(
+    snapshot: TrainSnapshot,
+    ttlEpochSeconds: number,
+    nowEpochSeconds?: number
+  ): Promise<boolean>;
 }
 
 export interface RiskRepo {
@@ -299,8 +434,42 @@ export interface NotificationRepo {
 
 export interface BudgetRepo {
   get(cycleKey: string, limit?: number, reserveFloor?: number): Promise<BudgetState>;
-  tryConsume(cycleKey: string, limit: number, reserveFloor: number): Promise<{
+  tryConsume(
+    cycleKey: string,
+    limit: number,
+    reserveFloor: number,
+    options?: { requireSynced?: boolean }
+  ): Promise<{
     allowed: boolean;
     state: BudgetState;
   }>;
+  syncFromProvider(params: {
+    cycleKey: string;
+    used: number;
+    limit: number;
+    reserveFloor?: number;
+    syncedAtIso: string;
+  }): Promise<{
+    updated: boolean;
+    reason?: string;
+    state: BudgetState;
+  }>;
+}
+
+export interface WatchdogRepo {
+  getState(): Promise<WatchdogState>;
+  recordTickReceived(atIso: string): Promise<void>;
+  recordWorkerHeartbeat(atIso: string, activeDueCount?: number): Promise<void>;
+  recordTickSuccess(atIso: string, activeDueCount?: number): Promise<void>;
+  recordTickError(atIso: string, errorMessage: string): Promise<void>;
+}
+
+export interface TickDedupeRepo {
+  hasProcessedTick(journeyId: string, tickId: string): Promise<boolean>;
+  markTickProcessed(
+    journeyId: string,
+    tickId: string,
+    scheduledAtIso: string,
+    ttlEpochSeconds: number
+  ): Promise<boolean>;
 }

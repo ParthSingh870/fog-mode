@@ -1,3 +1,4 @@
+import { GetQueueAttributesCommand, SQSClient } from '@aws-sdk/client-sqs';
 import { ZodError } from 'zod';
 import { createDynamoClients } from '../repositories/dynamoClient';
 import { createDynamoRepos } from '../repositories/dynamoRepo';
@@ -8,6 +9,7 @@ import {
   createJourney,
   getJourneyRisk,
 } from '../services/journeyService';
+import { evaluateWatchdogHealth } from '../services/watchdogHealth';
 
 export interface ApiGatewayEventLike {
   httpMethod?: string;
@@ -74,6 +76,7 @@ export interface ApiHandlerDeps {
   allowLocalRecordedFallback?: boolean;
   allowSimulatedFallback?: boolean;
   privateSamplesDir?: string;
+  getQueueDepth?: () => Promise<number | undefined>;
 }
 
 export function createApiHandler(deps: ApiHandlerDeps) {
@@ -93,15 +96,38 @@ export function createApiHandler(deps: ApiHandlerDeps) {
         const resetDay = Number(process.env.RAILRADAR_RESET_DAY ?? 14);
         const cycleKey = resolveBudgetCycleKey(nowIso, resetDay);
         const budget = await deps.repos.budget.get(cycleKey);
+        const watchdogState = await deps.repos.watchdog.getState();
+        const queueDepth = deps.getQueueDepth ? await deps.getQueueDepth() : undefined;
+        const rawProfile = (process.env.FOGMODE_PROFILE ?? 'demo').trim().toLowerCase();
+        const responseProfile =
+          rawProfile === 'aws-local' ? 'aws-local' : rawProfile === 'prod' ? 'prod' : 'demo';
+
+        const watchdog = evaluateWatchdogHealth(watchdogState, {
+          nowIso,
+          queueDepth,
+          config: {
+            requireSchedulerTicks: responseProfile === 'aws-local' || responseProfile === 'prod',
+          },
+        });
+
         return json(200, {
-          ok: true,
-          profile: process.env.FOGMODE_PROFILE === 'aws-local' ? 'aws-local' : 'demo',
+          ok: !watchdog.stalled,
+          profile: responseProfile,
           storageMode: deps.storageMode ?? 'in-memory',
-          monitorStalled: false,
+          tickLastProcessedAt: watchdog.lastSuccessfulProcessAt,
+          monitorStalled: watchdog.stalled,
+          watchdog,
+          queueDepth,
           apiBudgetCycleKey: budget.cycleKey,
+          providerLimit: budget.providerLimit,
+          internalUsed: budget.internalUsed,
+          reserveFloor: budget.reserveFloor,
+          usableRemaining: budget.usableRemaining,
+          lastSyncedAt: budget.lastSyncedAt ?? null,
+          budgetIsSynced: budget.isSynced,
           apiBudgetUsed: budget.used,
           apiBudgetLimit: budget.limit,
-          apiBudgetRemaining: budget.remaining,
+          apiBudgetRemaining: budget.usableRemaining,
         });
       }
 
@@ -123,6 +149,7 @@ export function createApiHandler(deps: ApiHandlerDeps) {
           allowLocalRecordedFallback: deps.allowLocalRecordedFallback,
           allowSimulatedFallback: deps.allowSimulatedFallback,
           privateSamplesDir: deps.privateSamplesDir,
+          profile: process.env.FOGMODE_PROFILE,
         });
         return json(200, result);
       }
@@ -168,16 +195,46 @@ export function createApiHandler(deps: ApiHandlerDeps) {
   };
 }
 
+async function probeSqsQueueDepth(): Promise<number | undefined> {
+  const queueUrl = (process.env.SQS_QUEUE_URL ?? '').trim();
+  const sqsEndpoint = (process.env.SQS_ENDPOINT ?? '').trim();
+  if (!queueUrl) return undefined;
+  try {
+    const sqs = new SQSClient({
+      region: process.env.AWS_REGION ?? 'us-east-1',
+      endpoint: sqsEndpoint || undefined,
+      credentials: sqsEndpoint
+        ? {
+            accessKeyId: process.env.AWS_ACCESS_KEY_ID ?? 'test',
+            secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY ?? 'test',
+          }
+        : undefined,
+    });
+    const res = await sqs.send(
+      new GetQueueAttributesCommand({
+        QueueUrl: queueUrl,
+        AttributeNames: ['ApproximateNumberOfMessages'],
+      })
+    );
+    const raw = res.Attributes?.ApproximateNumberOfMessages;
+    return raw !== undefined ? Number(raw) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function buildDefaultRuntimeDeps(): ApiHandlerDeps {
   const storagePref = (process.env.FOGMODE_STORAGE ?? '').trim().toLowerCase();
   const hasEndpoint = Boolean((process.env.DYNAMODB_ENDPOINT ?? '').trim());
+  const isProd = (process.env.FOGMODE_PROFILE ?? '').trim().toLowerCase() === 'prod';
 
-  if (storagePref === 'dynamodb' || (storagePref !== 'memory' && hasEndpoint)) {
+  if (storagePref === 'dynamodb' || isProd || (storagePref !== 'memory' && hasEndpoint)) {
     const { docClient } = createDynamoClients();
     const tableName = (process.env.DYNAMODB_TABLE_NAME ?? 'FogMode').trim() || 'FogMode';
     return {
       repos: createDynamoRepos(docClient, tableName),
       storageMode: 'dynamodb',
+      getQueueDepth: probeSqsQueueDepth,
     };
   }
 
@@ -187,4 +244,18 @@ function buildDefaultRuntimeDeps(): ApiHandlerDeps {
   };
 }
 
-export const apiHandler = createApiHandler(buildDefaultRuntimeDeps());
+let cachedDefaultApiHandler: ReturnType<typeof createApiHandler> | undefined;
+
+export function resetDefaultApiHandlerForTests(): void {
+  cachedDefaultApiHandler = undefined;
+}
+
+export async function apiHandler(
+  event: ApiGatewayEventLike,
+  _context?: unknown
+): Promise<ApiGatewayResult> {
+  if (!cachedDefaultApiHandler) {
+    cachedDefaultApiHandler = createApiHandler(buildDefaultRuntimeDeps());
+  }
+  return cachedDefaultApiHandler(event);
+}

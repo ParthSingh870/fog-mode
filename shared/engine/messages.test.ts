@@ -87,4 +87,70 @@ describe('shared/engine messages', () => {
     expect(text.en).toContain('Do not assume it is safe');
     expect(text.hinglish).toContain('safe na maanein');
   });
+
+  it('renders live post-arrival remaining time (13 min 33 s) without claiming 77 min 41 s is available', () => {
+    const evaluation: RiskEvaluation = {
+      level: 'WATCH',
+      transferState: 'ARRIVED_PROGRESS_UNKNOWN',
+      etaA: { at: '2026-12-17T17:08:19+05:30', provenance: 'observed' },
+      etdB: { at: '2026-12-17T18:26:00+05:30', provenance: 'predicted' },
+      connectionGapMinutes: 77 + 41 / 60,
+      availableMinutes: 77 + 41 / 60,
+      timeUntilDepartureMinutes: 13 + 33 / 60,
+      elapsedSinceArrivalMinutes: 64 + 8 / 60,
+      reasons: ['TRANSFER_PROGRESS_UNKNOWN', 'WATCH_BUFFER_TIGHT'],
+      dataLabel: 'LIVE',
+      evaluatedAt: '2026-12-17T18:12:27+05:30',
+      stale: false,
+    };
+
+    const text = buildExplanation({
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      evaluation,
+    });
+
+    expect(text.en).toContain('arrived at 17:08');
+    expect(text.en).toContain('18:26');
+    expect(text.en).toContain('13 min 33 s');
+    expect(text.en).toContain('check your platform');
+    expect(text.en).not.toContain('77 min');
+    expect(text.en.toLowerCase()).not.toContain('comfortable');
+
+    expect(text.hinglish).toContain('17:08');
+    expect(text.hinglish).toContain('18:26');
+    expect(text.hinglish).toContain('13 min 33 s');
+    expect(text.hinglish).not.toContain('77 min');
+  });
+
+  it('renders clear En & Hinglish UNKNOWN messages for missing/future freshness, mixed labels, and protected budget (Fixes D, E, H)', () => {
+    const cases: Array<{ reason: RiskEvaluation['reasons'][number]; enMatch: RegExp; hiMatch: RegExp }> = [
+      { reason: 'MISSING_SOURCE_FRESHNESS', enMatch: /timestamp is missing/i, hiMatch: /timestamp missing/i },
+      { reason: 'FUTURE_SOURCE_TIMESTAMP', enMatch: /in the future/i, hiMatch: /aage ke samay/i },
+      { reason: 'INVALID_FUTURE_OBSERVED_EVENT', enMatch: /in the future/i, hiMatch: /aage ke samay/i },
+      { reason: 'MIXED_DATA_LABELS', enMatch: /do not match/i, hiMatch: /match nahi/i },
+      { reason: 'DATA_MODE_MISMATCH', enMatch: /do not match/i, hiMatch: /match nahi/i },
+      { reason: 'API_BUDGET_PROTECTED', enMatch: /protect API quota/i, hiMatch: /quota bachane/i },
+    ];
+
+    for (const c of cases) {
+      const res = buildExplanation({
+        trainANumber: '12367',
+        trainBNumber: '20801',
+        interchangeStation: 'PNBE',
+        requiredTransferMinutes: 25,
+        evaluation: {
+          level: 'UNKNOWN',
+          reasons: [c.reason],
+          dataLabel: 'LIVE',
+          evaluatedAt: '2026-12-17T18:00:00+05:30',
+          stale: true,
+        },
+      });
+      expect(res.en).toMatch(c.enMatch);
+      expect(res.hinglish).toMatch(c.hiMatch);
+    }
+  });
 });

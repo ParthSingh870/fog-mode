@@ -9,6 +9,7 @@ import {
 } from '../../shared/engine';
 import {
   PROFILE_MINUTES,
+  type DataLabel,
   type Journey,
   type ProfilePreset,
   type RiskEvaluation,
@@ -41,6 +42,7 @@ export const CreateJourneyInputSchema = z.object({
     .default('luggage'),
   requiredTransferMinutes: z.number().int().min(1).max(240).optional(),
   language: z.enum(['en', 'hinglish']).default('en'),
+  dataMode: z.enum(['LIVE', 'RECORDED', 'SIMULATED']).default('LIVE'),
 });
 
 export type CreateJourneyInput = z.infer<typeof CreateJourneyInputSchema>;
@@ -56,6 +58,7 @@ export interface PublicJourneySummary {
   requiredTransferMinutes: number;
   profilePreset: ProfilePreset;
   language: 'en' | 'hinglish';
+  dataMode: DataLabel;
   status: Journey['status'];
   nextCheckAt: string;
   createdAt: string;
@@ -85,6 +88,7 @@ export function toPublicJourney(journey: Journey): PublicJourneySummary {
     requiredTransferMinutes: journey.requiredTransferMinutes,
     profilePreset: journey.profilePreset,
     language: journey.language,
+    dataMode: journey.dataMode ?? 'LIVE',
     status: journey.status,
     nextCheckAt: journey.nextCheckAt,
     createdAt: journey.createdAt,
@@ -125,6 +129,7 @@ export async function createJourney(
     requiredTransferMinutes,
     profilePreset: input.profilePreset,
     language: input.language,
+    dataMode: input.dataMode,
     status: 'ACTIVE',
     nextCheckAt: nowIso,
     alertState: {
@@ -165,15 +170,20 @@ function tryLoadLocalRecordedSample(
   });
 }
 
-function makeMissingSnapshot(trainNumber: string, startDate: string, nowIso: string): TrainSnapshot {
+function makeMissingSnapshot(
+  trainNumber: string,
+  startDate: string,
+  label: DataLabel,
+  nowIso: string
+): TrainSnapshot {
   return {
     trainNumber,
     startDate,
     calls: [],
-    sourceUpdatedAt: nowIso,
+    sourceUpdatedAt: undefined,
     fetchedAt: nowIso,
-    label: 'LIVE',
-    source: 'railradar',
+    label,
+    source: label === 'RECORDED' ? 'recorded' : label === 'SIMULATED' ? 'simulated' : 'railradar',
   };
 }
 
@@ -192,6 +202,7 @@ export async function getJourneyRisk(
     allowLocalRecordedFallback?: boolean;
     allowSimulatedFallback?: boolean;
     privateSamplesDir?: string;
+    profile?: string;
   } = {}
 ): Promise<JourneyRiskResult> {
   const cleanId = journeyId.trim();
@@ -202,51 +213,67 @@ export async function getJourneyRisk(
 
   const nowIso = toIstIso(options.nowIso ?? new Date().toISOString());
   const nowEpochSeconds = Math.floor(Date.parse(nowIso) / 1000);
-  const allowRecordedFallback = options.allowLocalRecordedFallback ?? true;
-  const allowSimulatedFallback =
-    options.allowSimulatedFallback ?? process.env.FOGMODE_ALLOW_SIMULATED_FALLBACK === 'true';
+  const profile = (options.profile ?? process.env.FOGMODE_PROFILE ?? 'demo').trim().toLowerCase();
+  const isProd = profile === 'prod';
+  // Explicit opt-in only; local private samples and simulated fallback are strictly disabled in prod.
+  const allowRecordedLocal = !isProd && (options.allowLocalRecordedFallback ?? false);
+
+  // Legacy journeys without `dataMode` default conservatively from their last recorded/simulated label
+  // or stay read-only RECORDED in non-prod / rejected in prod so historical demos never become LIVE.
+  const requestedMode: DataLabel | undefined =
+    journey.dataMode ??
+    journey.lastRisk?.dataLabel ??
+    (isProd ? undefined : allowRecordedLocal ? 'RECORDED' : undefined);
+
+  if (!requestedMode || (isProd && requestedMode !== 'LIVE')) {
+    const evaluation: RiskEvaluation = {
+      level: 'UNKNOWN',
+      reasons: ['DATA_MODE_MISMATCH'],
+      dataLabel: requestedMode ?? 'LIVE',
+      evaluatedAt: nowIso,
+      stale: false,
+    };
+    return {
+      journeyId: journey.journeyId,
+      evaluation,
+      explanation: buildExplanation({
+        trainANumber: journey.trainANumber,
+        trainBNumber: journey.trainBNumber,
+        interchangeStation: journey.interchangeStation,
+        requiredTransferMinutes: journey.requiredTransferMinutes,
+        evaluation,
+      }),
+    };
+  }
 
   async function resolveSnapshot(trainNumber: string, startDate: string): Promise<TrainSnapshot | null> {
-    const live = await repos.snapshots.get(trainNumber, startDate, 'LIVE', nowEpochSeconds);
-    if (live) return live;
-
-    if (allowSimulatedFallback) {
-      const simulated = await repos.snapshots.get(
-        trainNumber,
-        startDate,
-        'SIMULATED',
-        nowEpochSeconds
-      );
-      if (simulated) return simulated;
+    if (requestedMode === 'LIVE') {
+      return repos.snapshots.get(trainNumber, startDate, 'LIVE', nowEpochSeconds);
     }
-
-    if (allowRecordedFallback) {
-      const recordedInRepo = await repos.snapshots.get(
-        trainNumber,
-        startDate,
-        'RECORDED',
-        nowEpochSeconds
-      );
-      if (recordedInRepo) return recordedInRepo;
-
-      const localSample = tryLoadLocalRecordedSample(
-        trainNumber,
-        startDate,
-        options.privateSamplesDir
-      );
-      if (localSample) return localSample;
+    if (requestedMode === 'SIMULATED') {
+      return repos.snapshots.get(trainNumber, startDate, 'SIMULATED', nowEpochSeconds);
     }
-
+    const recordedInRepo = await repos.snapshots.get(
+      trainNumber,
+      startDate,
+      'RECORDED',
+      nowEpochSeconds
+    );
+    if (recordedInRepo) return recordedInRepo;
+    if (allowRecordedLocal) {
+      return tryLoadLocalRecordedSample(trainNumber, startDate, options.privateSamplesDir);
+    }
     return null;
   }
 
   const snapA = await resolveSnapshot(journey.trainANumber, journey.trainADate);
   const snapB = await resolveSnapshot(journey.trainBNumber, journey.trainBDate);
 
-  const trainA = snapA ?? makeMissingSnapshot(journey.trainANumber, journey.trainADate, nowIso);
-  const trainB = snapB ?? makeMissingSnapshot(journey.trainBNumber, journey.trainBDate, nowIso);
+  const trainA = snapA ?? makeMissingSnapshot(journey.trainANumber, journey.trainADate, requestedMode, nowIso);
+  const trainB = snapB ?? makeMissingSnapshot(journey.trainBNumber, journey.trainBDate, requestedMode, nowIso);
 
-  const isRecordedPair = trainA.label === 'RECORDED' && trainB.label === 'RECORDED';
+  const isRecordedPair =
+    requestedMode === 'RECORDED' && snapA?.label === 'RECORDED' && snapB?.label === 'RECORDED';
   const callA = trainA.calls.find((c) => c.stationCode === journey.interchangeStation);
   const evalNow = isRecordedPair && callA?.arrival?.at ? callA.arrival.at : nowIso;
 

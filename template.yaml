@@ -2,29 +2,147 @@ AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: Fog Mode - Two-train connection monitor (AWS Winter Hacks 2026)
 
+Parameters:
+  FogModeProfile:
+    Type: String
+    Default: demo
+    AllowedValues:
+      - demo
+      - aws-local
+      - prod
+  TableName:
+    Type: String
+    Default: FogMode
+  DynamoDbEndpoint:
+    Type: String
+    Default: ''
+    Description: Optional local DynamoDB endpoint override (empty in AWS production)
+  SqsEndpoint:
+    Type: String
+    Default: ''
+    Description: Optional local SQS endpoint override (empty in AWS production)
+  RailRadarResetDay:
+    Type: Number
+    Default: 14
+  FogModeProvider:
+    Type: String
+    Default: simulated
+    AllowedValues:
+      - live
+      - recorded
+      - simulated
+    Description: Explicit snapshot provider mode (prod enforces live)
+  EnableLiveRailRadar:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: Explicit opt-in required before live RailRadar calls are permitted
+  AllowAwsCloud:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: Explicit opt-in required for real AWS DynamoDB endpoint resolution in prod
+  RailRadarApiKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: Production-only API key injected securely at deploy time via SSM/Secrets Manager (never hardcoded)
+
 Globals:
   Function:
     Runtime: nodejs22.x
-    Timeout: 10
+    Timeout: 15
     MemorySize: 256
     Architectures:
       - x86_64
     Environment:
       Variables:
-        FOGMODE_PROFILE: demo
+        FOGMODE_PROFILE: !Ref FogModeProfile
+        FOGMODE_PROVIDER: !Ref FogModeProvider
+        FOGMODE_ENABLE_LIVE_RAILRADAR: !Ref EnableLiveRailRadar
         FOGMODE_STORAGE: dynamodb
-        DYNAMODB_ENDPOINT: http://dynamodb-practice:8000
-        DYNAMODB_TABLE_NAME: FogMode
-        FOGMODE_ALLOW_SIMULATED_FALLBACK: 'true'
+        ALLOW_AWS_CLOUD: !Ref AllowAwsCloud
+        DYNAMODB_TABLE_NAME: !Ref TableName
+        DYNAMODB_ENDPOINT: !Ref DynamoDbEndpoint
+        SQS_ENDPOINT: !Ref SqsEndpoint
+        SQS_QUEUE_URL: !Ref FogMonitorQueue
+        RAILRADAR_RESET_DAY: !Ref RailRadarResetDay
         AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
 
 Resources:
+  FogModeTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref TableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: gsi1pk
+          AttributeType: S
+        - AttributeName: gsi1sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: gsi1pk
+              KeyType: HASH
+            - AttributeName: gsi1sk
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  FogMonitorDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: fog-monitor-dlq
+      MessageRetentionPeriod: 1209600
+
+  FogMonitorQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: fog-monitor
+      VisibilityTimeout: 60
+      ReceiveMessageWaitTimeSeconds: 10
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt FogMonitorDLQ.Arn
+        maxReceiveCount: 3
+
   FogModeApiFunction:
     Type: AWS::Serverless::Function
     Properties:
       CodeUri: dist/lambdas/
       Handler: api.apiHandler
       Description: HTTP API handler for journey creation, risk evaluation, and health
+      Timeout: 10
+      MemorySize: 256
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FogModeTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:ConditionCheckItem
+              Resource:
+                - !GetAtt FogModeTable.Arn
+            - Effect: Allow
+              Action:
+                - sqs:GetQueueAttributes
+              Resource: !GetAtt FogMonitorQueue.Arn
       Events:
         CreateJourney:
           Type: Api
@@ -42,7 +160,80 @@ Resources:
             Path: /health
             Method: get
 
+  FogModeMonitorTickFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: dist/lambdas/
+      Handler: monitorTick.monitorTickHandler
+      Description: SQS consumer for scheduled MONITOR_TICK evaluations
+      Timeout: 30
+      MemorySize: 256
+      # Production RAILRADAR_API_KEY must be injected via AWS SSM Parameter Store (SecureString)
+      # or AWS Secrets Manager / deployment-time NoEcho parameter—never hardcoded in template or git.
+      Environment:
+        Variables:
+          RAILRADAR_API_KEY: !Ref RailRadarApiKey
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FogModeTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:ConditionCheckItem
+              Resource:
+                - !GetAtt FogModeTable.Arn
+      Events:
+        MonitorTickSQS:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt FogMonitorQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  FogMonitorSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AllowSendToFogMonitorQueue
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt FogMonitorQueue.Arn
+
+  FogMonitorSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: fog-monitor-1m
+      ScheduleExpression: rate(1 minute)
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      State: ENABLED
+      Target:
+        Arn: !GetAtt FogMonitorQueue.Arn
+        RoleArn: !GetAtt FogMonitorSchedulerRole.Arn
+        Input: '{"type":"MONITOR_TICK","tickId":"<aws.scheduler.execution-id>","scheduledAt":"<aws.scheduler.scheduled-time>"}'
+
 Outputs:
   ApiUrl:
-    Description: Local or API Gateway endpoint URL
+    Description: API Gateway endpoint URL
     Value: !Sub 'https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/'
+  FogModeTableName:
+    Description: DynamoDB single table name
+    Value: !Ref FogModeTable
+  FogMonitorQueueUrl:
+    Description: SQS monitor queue URL
+    Value: !Ref FogMonitorQueue
+  FogMonitorDlqUrl:
+    Description: SQS dead-letter queue URL
+    Value: !Ref FogMonitorDLQ

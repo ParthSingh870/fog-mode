@@ -1,5 +1,7 @@
 import { spawn, execFileSync } from 'node:child_process';
-import { DeleteCommand } from '@aws-sdk/lib-dynamodb';
+import { randomUUID } from 'node:crypto';
+import { DeleteTableCommand } from '@aws-sdk/client-dynamodb';
+import { ensureFogModeTable } from '../repositories/bootstrap';
 import { createDynamoClients } from '../repositories/dynamoClient';
 import { createDynamoRepos } from '../repositories/dynamoRepo';
 
@@ -13,12 +15,16 @@ function killTree(pid: number | undefined): void {
 }
 
 async function main(): Promise<void> {
-  const { docClient } = createDynamoClients({ endpoint: 'http://127.0.0.1:8000' });
-  const repos = createDynamoRepos(docClient, 'FogMode');
+  const tempTable = `FogMode_verify_sam_${Date.now()}_${randomUUID().slice(0, 6)}`;
+  const { baseClient, docClient } = createDynamoClients({ endpoint: 'http://127.0.0.1:8000' });
+  const repos = createDynamoRepos(docClient, tempTable);
+
+  await ensureFogModeTable(baseClient, tempTable);
+
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
-  const etaA = new Date(nowMs + 10 * 60_000).toISOString();
-  const etdB = new Date(nowMs + 51 * 60_000).toISOString();
+  const etaA = new Date(nowMs - 2 * 60_000).toISOString(); // arrived 2m ago (observed)
+  const etdB = new Date(nowMs + 42 * 60_000).toISOString(); // departs in 42m (predicted, +3m buffer -> gap 44m - 25m - 3m = 16m -> WATCH)
   const ttl = Math.floor(nowMs / 1000) + 600;
 
   await repos.snapshots.put(
@@ -41,8 +47,8 @@ async function main(): Promise<void> {
       calls: [
         {
           stationCode: 'PNBE',
-          scheduledDeparture: new Date(nowMs + 12 * 60_000).toISOString(),
-          departure: { at: etdB, provenance: 'observed' },
+          scheduledDeparture: new Date(nowMs + 5 * 60_000).toISOString(),
+          departure: { at: etdB, provenance: 'predicted' },
         },
       ],
       sourceUpdatedAt: nowIso,
@@ -53,17 +59,29 @@ async function main(): Promise<void> {
     ttl
   );
 
+  const paramOverrides = [
+    'FogModeProfile=demo',
+    'FogModeProvider=simulated',
+    'EnableLiveRailRadar=false',
+    `TableName=${tempTable}`,
+    'DynamoDbEndpoint=http://dynamodb-practice:8000',
+    'AllowAwsCloud=false',
+  ].join(' ');
+
   const proc = spawn(
     'sam',
     [
       'local',
       'start-api',
+      '--skip-pull-image',
       '--docker-network',
       'sam-practice-network',
       '--warm-containers',
       'EAGER',
       '--port',
       '3000',
+      '--parameter-overrides',
+      `"${paramOverrides}"`,
     ],
     {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -75,7 +93,6 @@ async function main(): Promise<void> {
   proc.stdout.on('data', (d) => { logs += d.toString(); });
   proc.stderr.on('data', (d) => { logs += d.toString(); });
 
-  let createdId: string | null = null;
   try {
     let health: unknown = null;
     for (let i = 0; i < 60; i++) {
@@ -91,7 +108,6 @@ async function main(): Promise<void> {
         if (err instanceof Error && err.message.startsWith('SAM /health returned')) {
           throw err;
         }
-        // waiting for SAM HTTP socket
       }
       await new Promise((r) => setTimeout(r, 1000));
     }
@@ -107,22 +123,39 @@ async function main(): Promise<void> {
         trainBDate: '2026-12-17',
         interchangeStation: 'PNBE',
         profilePreset: 'luggage',
+        dataMode: 'SIMULATED',
       }),
     });
+    if (postRes.status !== 201) {
+      throw new Error(`SAM POST /journeys failed (${postRes.status}): ${await postRes.text()}`);
+    }
     const created = (await postRes.json()) as { journeyId: string };
-    createdId = created.journeyId;
+    const createdId = created.journeyId;
 
     const riskRes = await fetch(`http://127.0.0.1:3000/journeys/${createdId}/risk`);
+    if (riskRes.status !== 200) {
+      throw new Error(`SAM GET /risk failed (${riskRes.status}): ${await riskRes.text()}`);
+    }
     const riskBody = (await riskRes.json()) as {
       evaluation: { level: string; naiveLevel?: string; dataLabel: string; availableMinutes?: number };
       explanation: { en: string };
     };
 
     const persistedOnHost = await repos.journeys.getById(createdId);
+    if (
+      !persistedOnHost ||
+      riskBody.evaluation.level !== 'WATCH' ||
+      riskBody.evaluation.dataLabel !== 'SIMULATED'
+    ) {
+      throw new Error(
+        `Unexpected SAM verification state: persisted=${Boolean(persistedOnHost)}, eval=${JSON.stringify(riskBody.evaluation)}`
+      );
+    }
 
     console.log(
       JSON.stringify(
         {
+          tableName: tempTable,
           samHealth: health,
           createStatus: postRes.status,
           journeyId: createdId,
@@ -140,26 +173,7 @@ async function main(): Promise<void> {
     );
   } finally {
     killTree(proc.pid);
-    if (createdId) {
-      await docClient.send(
-        new DeleteCommand({
-          TableName: 'FogMode',
-          Key: { PK: `JOURNEY#${createdId}`, SK: 'META' },
-        })
-      );
-    }
-    await docClient.send(
-      new DeleteCommand({
-        TableName: 'FogMode',
-        Key: { PK: 'SNAP#SIMULATED#99101#2026-12-17', SK: 'LATEST' },
-      })
-    );
-    await docClient.send(
-      new DeleteCommand({
-        TableName: 'FogMode',
-        Key: { PK: 'SNAP#SIMULATED#99102#2026-12-17', SK: 'LATEST' },
-      })
-    );
+    await baseClient.send(new DeleteTableCommand({ TableName: tempTable })).catch(() => {});
   }
 }
 

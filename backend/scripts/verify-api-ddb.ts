@@ -1,6 +1,9 @@
 import { spawn, execFileSync } from 'node:child_process';
-import { DeleteCommand } from '@aws-sdk/lib-dynamodb';
+import { randomUUID } from 'node:crypto';
+import { DeleteTableCommand } from '@aws-sdk/client-dynamodb';
+import { ensureFogModeTable } from '../repositories/bootstrap';
 import { createDynamoClients } from '../repositories/dynamoClient';
+import { createDynamoRepos } from '../repositories/dynamoRepo';
 
 function killTree(pid: number | undefined): void {
   if (!pid) return;
@@ -11,15 +14,17 @@ function killTree(pid: number | undefined): void {
   }
 }
 
-async function startServer() {
+async function startServer(tableName: string) {
   const proc = spawn('npx', ['tsx', 'backend/dev/apiServer.ts'], {
     stdio: ['ignore', 'pipe', 'pipe'],
     shell: true,
     env: {
       ...process.env,
+      PORT: '3001',
+      FOGMODE_PROFILE: 'demo',
       FOGMODE_STORAGE: 'dynamodb',
       DYNAMODB_ENDPOINT: 'http://127.0.0.1:8000',
-      DYNAMODB_TABLE_NAME: 'FogMode',
+      DYNAMODB_TABLE_NAME: tableName,
     },
   });
   let logs = '';
@@ -40,35 +45,93 @@ async function startServer() {
 }
 
 async function main(): Promise<void> {
-  let createdId: string | null = null;
+  const tempTable = `FogMode_verify_api_${Date.now()}_${randomUUID().slice(0, 6)}`;
+  const { baseClient, docClient } = createDynamoClients({ endpoint: 'http://127.0.0.1:8000' });
+  const repos = createDynamoRepos(docClient, tempTable);
+
+  await ensureFogModeTable(baseClient, tempTable);
   try {
-    const s1 = await startServer();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const arrA = new Date(nowMs - 3 * 60_000).toISOString();
+    const depB = new Date(nowMs + 39 * 60_000).toISOString();
+    const ttl = Math.floor(nowMs / 1000) + 600;
+
+    // 42 min connection gap (arrA -> depB) - 25m req - 3m predicted buffer = +14m -> WATCH
+    await repos.snapshots.put(
+      {
+        trainNumber: '99401',
+        startDate: '2026-12-17',
+        calls: [{ stationCode: 'PNBE', arrival: { at: arrA, provenance: 'observed' } }],
+        sourceUpdatedAt: nowIso,
+        fetchedAt: nowIso,
+        label: 'SIMULATED',
+        source: 'simulated',
+      },
+      ttl
+    );
+    await repos.snapshots.put(
+      {
+        trainNumber: '99402',
+        startDate: '2026-12-17',
+        calls: [
+          {
+            stationCode: 'PNBE',
+            scheduledDeparture: new Date(nowMs + 10 * 60_000).toISOString(),
+            departure: { at: depB, provenance: 'predicted' },
+          },
+        ],
+        sourceUpdatedAt: nowIso,
+        fetchedAt: nowIso,
+        label: 'SIMULATED',
+        source: 'simulated',
+      },
+      ttl
+    );
+
+    const s1 = await startServer(tempTable);
     const postRes = await fetch('http://127.0.0.1:3001/journeys', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        trainANumber: '12367',
-        trainADate: '2026-12-10',
-        trainBNumber: '20801',
-        trainBDate: '2026-12-10',
+        trainANumber: '99401',
+        trainADate: '2026-12-17',
+        trainBNumber: '99402',
+        trainBDate: '2026-12-17',
         interchangeStation: 'PNBE',
         profilePreset: 'luggage',
+        dataMode: 'SIMULATED',
       }),
     });
+    if (postRes.status !== 201) {
+      throw new Error(`POST /journeys failed with HTTP ${postRes.status}: ${await postRes.text()}`);
+    }
     const created = (await postRes.json()) as { journeyId: string };
-    createdId = created.journeyId;
+    const createdId = created.journeyId;
     killTree(s1.proc.pid);
     await new Promise((r) => setTimeout(r, 500));
 
-    const s2 = await startServer();
+    const s2 = await startServer(tempTable);
     try {
       const riskRes = await fetch(`http://127.0.0.1:3001/journeys/${createdId}/risk`);
+      if (riskRes.status !== 200) {
+        throw new Error(`GET /journeys/${createdId}/risk failed with HTTP ${riskRes.status}`);
+      }
       const riskBody = (await riskRes.json()) as {
-        evaluation: { level: string; dataLabel: string };
+        evaluation: { level: string; dataLabel: string; availableMinutes?: number };
       };
+      if (
+        riskBody.evaluation.level !== 'WATCH' ||
+        riskBody.evaluation.dataLabel !== 'SIMULATED'
+      ) {
+        throw new Error(
+          `Unexpected risk evaluation after API restart: ${JSON.stringify(riskBody.evaluation)}`
+        );
+      }
       console.log(
         JSON.stringify(
           {
+            tableName: tempTable,
             process1Storage: s1.health.storageMode,
             createStatus: postRes.status,
             journeyId: createdId,
@@ -85,15 +148,7 @@ async function main(): Promise<void> {
       killTree(s2.proc.pid);
     }
   } finally {
-    if (createdId) {
-      const { docClient } = createDynamoClients({ endpoint: 'http://127.0.0.1:8000' });
-      await docClient.send(
-        new DeleteCommand({
-          TableName: 'FogMode',
-          Key: { PK: `JOURNEY#${createdId}`, SK: 'META' },
-        })
-      );
-    }
+    await baseClient.send(new DeleteTableCommand({ TableName: tempTable })).catch(() => {});
   }
 }
 

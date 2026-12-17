@@ -20,10 +20,12 @@ export interface EvaluateInput {
   /** Optional override for stale threshold (e.g. max(15, 2 * pollIntervalMinutes)). */
   staleThresholdMinutes?: number;
   /**
-   * 'live' (default): enforces stale-feed check and marks B-already-departed (with A earlier) as UNKNOWN.
+   * 'live' (default): enforces stale-feed check, post-arrival transfer uncertainty, and B-departed outcome unknown.
    * 'retrospective': evaluates archival recorded snapshots at their observed timestamps without live staleness.
    */
   mode?: 'live' | 'retrospective';
+  /** Explicit passenger confirmation that physical transfer is complete (never inferred from alert ack). */
+  transferCompleted?: boolean;
 }
 
 const MS_PER_MINUTE = 60_000;
@@ -55,6 +57,19 @@ function classifyMargin(pessimisticMarginMinutes: number): RiskLevel {
   if (pessimisticMarginMinutes >= watchMin) return 'WATCH';
   if (pessimisticMarginMinutes >= atRiskMin) return 'AT_RISK';
   return 'CRITICAL';
+}
+
+const SEVERITY_ORDER: Record<RiskLevel, number> = {
+  UNKNOWN: -1,
+  SAFE: 0,
+  WATCH: 1,
+  AT_RISK: 2,
+  CRITICAL: 3,
+  MISSED: 4,
+};
+
+function worstRiskLevel(a: RiskLevel, b: RiskLevel): RiskLevel {
+  return SEVERITY_ORDER[b] > SEVERITY_ORDER[a] ? b : a;
 }
 
 /**
@@ -111,7 +126,10 @@ function buildUnknown(
     reasons,
     dataLabel,
     evaluatedAt,
-    stale: reasons.includes('STALE_DATA'),
+    stale:
+      reasons.includes('STALE_DATA') ||
+      reasons.includes('MISSING_SOURCE_FRESHNESS') ||
+      reasons.includes('FUTURE_SOURCE_TIMESTAMP'),
     ...extras,
   };
 }
@@ -136,6 +154,11 @@ export function evaluate(input: EvaluateInput): RiskEvaluation {
     input.requiredTransferMinutes > ENGINE_CONFIG.maxTransferMinutes
   ) {
     return buildUnknown(input.now, dataLabel, ['INVALID_TRANSFER_MINUTES']);
+  }
+
+  // 1b. Reject mixed data labels so LIVE/RECORDED/SIMULATED sources never mix silently
+  if (input.trainA.label !== input.trainB.label) {
+    return buildUnknown(input.now, dataLabel, ['MIXED_DATA_LABELS'], { stale: true });
   }
 
   const callA = findStationCall(input.trainA, input.interchangeStation);
@@ -189,35 +212,61 @@ export function evaluate(input: EvaluateInput): RiskEvaluation {
   const validEtaAMs = etaAMs!;
   const validEtdBMs = etdBMs!;
 
-  // 4. Compute snapshot freshness (age in minutes, clamped >= 0)
+  // 4. Compute snapshot freshness (never infer freshness from fetchedAt or unreasonable future timestamps)
   const updatedAMs = parseIsoMs(input.trainA.sourceUpdatedAt);
   const updatedBMs = parseIsoMs(input.trainB.sourceUpdatedAt);
+  const rawAgeMinutesA =
+    updatedAMs !== undefined ? (nowMs - updatedAMs) / MS_PER_MINUTE : undefined;
+  const rawAgeMinutesB =
+    updatedBMs !== undefined ? (nowMs - updatedBMs) / MS_PER_MINUTE : undefined;
   const ageMinutesA =
-    updatedAMs !== undefined ? Math.max(0, (nowMs - updatedAMs) / MS_PER_MINUTE) : undefined;
+    rawAgeMinutesA !== undefined ? Math.max(0, rawAgeMinutesA) : undefined;
   const ageMinutesB =
-    updatedBMs !== undefined ? Math.max(0, (nowMs - updatedBMs) / MS_PER_MINUTE) : undefined;
+    rawAgeMinutesB !== undefined ? Math.max(0, rawAgeMinutesB) : undefined;
 
   const staleThreshold =
     input.staleThresholdMinutes ?? ENGINE_CONFIG.defaultStaleThresholdMinutes;
+  const maxFutureSkew = ENGINE_CONFIG.maxFutureClockSkewMinutes;
 
-  const isStale =
-    mode === 'live' &&
-    (ageMinutesA === undefined ||
-      ageMinutesB === undefined ||
-      ageMinutesA > staleThreshold ||
-      ageMinutesB > staleThreshold);
+  if (mode === 'live') {
+    if (rawAgeMinutesA === undefined || rawAgeMinutesB === undefined) {
+      return buildUnknown(input.now, dataLabel, ['MISSING_SOURCE_FRESHNESS'], {
+        etaA: validEtaA,
+        etdB: validEtdB,
+        scheduledArrivalA: callA?.scheduledArrival,
+        scheduledDepartureB: callB?.scheduledDeparture,
+        ageMinutesA,
+        ageMinutesB,
+        stale: true,
+        ...naive,
+      });
+    }
 
-  if (isStale) {
-    return buildUnknown(input.now, dataLabel, ['STALE_DATA'], {
-      etaA: validEtaA,
-      etdB: validEtdB,
-      scheduledArrivalA: callA?.scheduledArrival,
-      scheduledDepartureB: callB?.scheduledDeparture,
-      ageMinutesA,
-      ageMinutesB,
-      stale: true,
-      ...naive,
-    });
+    if (rawAgeMinutesA < -maxFutureSkew || rawAgeMinutesB < -maxFutureSkew) {
+      return buildUnknown(input.now, dataLabel, ['FUTURE_SOURCE_TIMESTAMP'], {
+        etaA: validEtaA,
+        etdB: validEtdB,
+        scheduledArrivalA: callA?.scheduledArrival,
+        scheduledDepartureB: callB?.scheduledDeparture,
+        ageMinutesA,
+        ageMinutesB,
+        stale: true,
+        ...naive,
+      });
+    }
+
+    if (ageMinutesA! > staleThreshold || ageMinutesB! > staleThreshold) {
+      return buildUnknown(input.now, dataLabel, ['STALE_DATA'], {
+        etaA: validEtaA,
+        etdB: validEtdB,
+        scheduledArrivalA: callA?.scheduledArrival,
+        scheduledDepartureB: callB?.scheduledDeparture,
+        ageMinutesA,
+        ageMinutesB,
+        stale: true,
+        ...naive,
+      });
+    }
   }
 
   // 5. Provenance gate: scheduled-only (or non-live) on either train -> UNKNOWN
@@ -237,12 +286,34 @@ export function evaluate(input: EvaluateInput): RiskEvaluation {
     });
   }
 
-  // 5b. Expired prediction gate (live mode): a predicted arrival more than staleThreshold
-  // in the past without turning observed cannot be trusted to declare SAFE or MISSED.
+  // 5a. Observed event timestamps cannot lie unreasonably in the future relative to evaluation time
   if (
     mode === 'live' &&
-    validEtaA.provenance === 'predicted' &&
-    nowMs - validEtaAMs > staleThreshold * MS_PER_MINUTE
+    ((validEtaA.provenance === 'observed' &&
+      validEtaAMs > nowMs + maxFutureSkew * MS_PER_MINUTE) ||
+      (validEtdB.provenance === 'observed' &&
+        validEtdBMs > nowMs + maxFutureSkew * MS_PER_MINUTE))
+  ) {
+    return buildUnknown(input.now, dataLabel, ['INVALID_FUTURE_OBSERVED_EVENT'], {
+      etaA: validEtaA,
+      etdB: validEtdB,
+      scheduledArrivalA: callA?.scheduledArrival,
+      scheduledDepartureB: callB?.scheduledDeparture,
+      ageMinutesA,
+      ageMinutesB,
+      stale: false,
+      ...naive,
+    });
+  }
+
+  // 5b. Expired prediction gate (live mode): a predicted arrival or predicted departure
+  // more than staleThreshold in the past without turning observed cannot be trusted.
+  if (
+    mode === 'live' &&
+    ((validEtaA.provenance === 'predicted' &&
+      nowMs - validEtaAMs > staleThreshold * MS_PER_MINUTE) ||
+      (validEtdB.provenance === 'predicted' &&
+        nowMs - validEtdBMs > staleThreshold * MS_PER_MINUTE))
   ) {
     return buildUnknown(input.now, dataLabel, ['EXPIRED_PREDICTION'], {
       etaA: validEtaA,
@@ -257,11 +328,23 @@ export function evaluate(input: EvaluateInput): RiskEvaluation {
   }
 
   // 6. Compute exact connection times and buffers (never round before classification)
-  const availableMinutes = (validEtdBMs - validEtaAMs) / MS_PER_MINUTE;
-  const marginMinutes = availableMinutes - input.requiredTransferMinutes;
+  const connectionGapMinutes = (validEtdBMs - validEtaAMs) / MS_PER_MINUTE;
+  const availableMinutes = connectionGapMinutes;
+  const timeUntilDepartureMinutes = (validEtdBMs - nowMs) / MS_PER_MINUTE;
+  const trainAObservedArrived =
+    validEtaA.provenance === 'observed' && nowMs >= validEtaAMs;
+  const elapsedSinceArrivalMinutes = trainAObservedArrived
+    ? (nowMs - validEtaAMs) / MS_PER_MINUTE
+    : undefined;
+
+  const effectiveRequiredTransfer =
+    mode === 'live' && input.transferCompleted === true ? 0 : input.requiredTransferMinutes;
+  const marginMinutes = availableMinutes - effectiveRequiredTransfer;
 
   const tierBufferMinutes =
-    ENGINE_CONFIG.tierBufferMinutes[validEtaA.provenance] +
+    (mode === 'live' && trainAObservedArrived
+      ? 0
+      : ENGINE_CONFIG.tierBufferMinutes[validEtaA.provenance]) +
     ENGINE_CONFIG.tierBufferMinutes[validEtdB.provenance];
 
   const minutesUntilEtaA = (validEtaAMs - nowMs) / MS_PER_MINUTE;
@@ -281,12 +364,12 @@ export function evaluate(input: EvaluateInput): RiskEvaluation {
   const delayCheckA = checkDelayMismatch(
     callA?.scheduledArrival,
     validEtaA,
-    callA?.reportedDelayMinutes
+    callA?.reportedArrivalDelayMinutes ?? callA?.reportedDelayMinutes
   );
   const delayCheckB = checkDelayMismatch(
     callB?.scheduledDeparture,
     validEtdB,
-    callB?.reportedDelayMinutes
+    callB?.reportedDepartureDelayMinutes ?? callB?.reportedDelayMinutes
   );
 
   if (delayCheckA.mismatch || delayCheckB.mismatch) {
@@ -315,7 +398,7 @@ export function evaluate(input: EvaluateInput): RiskEvaluation {
     reasons.push('PLATFORM_CHANGED');
   }
 
-  // 8. Determine MISSED vs B-departed outcome unknown vs margin-based risk level
+  // 8. Determine MISSED vs B-departed outcome unknown vs transfer-state-aware risk level
   const bObservedDeparted = validEtdB.provenance === 'observed';
   const aArrivalConfirmedOrFreshPredicted =
     validEtaA.provenance === 'observed' || validEtaA.provenance === 'predicted';
@@ -324,11 +407,15 @@ export function evaluate(input: EvaluateInput): RiskEvaluation {
     reasons.push('MISSED_OBSERVED');
     return {
       level: 'MISSED',
+      transferState: 'CONNECTING_DEPARTED',
       etaA: validEtaA,
       etdB: validEtdB,
       scheduledArrivalA: callA?.scheduledArrival,
       scheduledDepartureB: callB?.scheduledDeparture,
+      connectionGapMinutes,
       availableMinutes,
+      timeUntilDepartureMinutes,
+      elapsedSinceArrivalMinutes,
       marginMinutes,
       tierBufferMinutes,
       horizonBufferMinutes,
@@ -348,11 +435,15 @@ export function evaluate(input: EvaluateInput): RiskEvaluation {
     reasons.push('B_DEPARTED_OUTCOME_UNKNOWN');
     return {
       level: 'UNKNOWN',
+      transferState: 'CONNECTING_DEPARTED',
       etaA: validEtaA,
       etdB: validEtdB,
       scheduledArrivalA: callA?.scheduledArrival,
       scheduledDepartureB: callB?.scheduledDeparture,
+      connectionGapMinutes,
       availableMinutes,
+      timeUntilDepartureMinutes,
+      elapsedSinceArrivalMinutes,
       marginMinutes,
       tierBufferMinutes,
       horizonBufferMinutes,
@@ -368,7 +459,32 @@ export function evaluate(input: EvaluateInput): RiskEvaluation {
     };
   }
 
-  const level = classifyMargin(pessimisticMarginMinutes);
+  const transferState =
+    mode === 'live' && trainAObservedArrived
+      ? input.transferCompleted === true
+        ? ('TRANSFER_CONFIRMED' as const)
+        : ('ARRIVED_PROGRESS_UNKNOWN' as const)
+      : ('BEFORE_ARRIVAL' as const);
+
+  const gapLevel = classifyMargin(pessimisticMarginMinutes);
+  let level: RiskLevel = gapLevel;
+
+  if (transferState === 'ARRIVED_PROGRESS_UNKNOWN') {
+    // Remaining departure window after uncertainty buffer, without assuming transfer is complete
+    const pessimisticTimeLeft = timeUntilDepartureMinutes - totalBufferMinutes;
+    const departureWindowLevel = classifyMargin(pessimisticTimeLeft);
+    level = worstRiskLevel(gapLevel, departureWindowLevel);
+    if (departureWindowLevel !== 'SAFE' || timeUntilDepartureMinutes < ENGINE_CONFIG.thresholdsMinutes.safeMin) {
+      reasons.push('TRANSFER_PROGRESS_UNKNOWN');
+    }
+  } else if (transferState === 'TRANSFER_CONFIRMED') {
+    const pessimisticTimeLeft = timeUntilDepartureMinutes - totalBufferMinutes;
+    level = classifyMargin(pessimisticTimeLeft);
+  } else if (mode === 'live' && timeUntilDepartureMinutes < 0) {
+    // Unconfirmed predicted/derived departure has already passed without observed departure
+    level = 'CRITICAL';
+  }
+
   if (level === 'SAFE') reasons.push('SAFE_MARGIN');
   else if (level === 'WATCH') reasons.push('WATCH_BUFFER_TIGHT');
   else if (level === 'AT_RISK') reasons.push('AT_RISK_MARGIN_TIGHT');
@@ -376,11 +492,15 @@ export function evaluate(input: EvaluateInput): RiskEvaluation {
 
   return {
     level,
+    transferState,
     etaA: validEtaA,
     etdB: validEtdB,
     scheduledArrivalA: callA?.scheduledArrival,
     scheduledDepartureB: callB?.scheduledDeparture,
+    connectionGapMinutes,
     availableMinutes,
+    timeUntilDepartureMinutes,
+    elapsedSinceArrivalMinutes,
     marginMinutes,
     tierBufferMinutes,
     horizonBufferMinutes,

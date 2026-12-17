@@ -138,12 +138,11 @@ function normaliseStop(stop: RawRouteStop): StationCall {
         ? stop.departureDay - 1
         : undefined;
 
-  const reportedDelayMinutes =
-    typeof stop.delayArrival === 'number'
-      ? stop.delayArrival
-      : typeof stop.delayDeparture === 'number'
-        ? stop.delayDeparture
-        : undefined;
+  const reportedArrivalDelayMinutes =
+    typeof stop.delayArrival === 'number' ? stop.delayArrival : undefined;
+  const reportedDepartureDelayMinutes =
+    typeof stop.delayDeparture === 'number' ? stop.delayDeparture : undefined;
+  const reportedDelayMinutes = reportedArrivalDelayMinutes ?? reportedDepartureDelayMinutes;
 
   return {
     stationCode: stop.stationCode.trim().toUpperCase(),
@@ -155,6 +154,8 @@ function normaliseStop(stop: RawRouteStop): StationCall {
     departure: pickTimePoint(stop, 'departure'),
     platform: stop.platform?.trim() || undefined,
     scheduledPlatform: stop.scheduledPlatform?.trim() || undefined,
+    reportedArrivalDelayMinutes,
+    reportedDepartureDelayMinutes,
     reportedDelayMinutes,
     cancelled: cancelled || undefined,
     terminated: terminated || undefined,
@@ -175,9 +176,14 @@ export function normaliseRailRadarResponse(
   }
 
   const fetchedAt = toIstIso(options.fetchedAt ?? new Date().toISOString());
-  const sourceUpdatedAt = parsed.data.lastUpdatedAt
-    ? toIstIso(parsed.data.lastUpdatedAt)
-    : fetchedAt;
+  // Never fall back to fetchedAt: missing/invalid source freshness must stay explicitly unknown.
+  let sourceUpdatedAt: string | undefined;
+  if (parsed.data.lastUpdatedAt) {
+    const updatedMs = Date.parse(parsed.data.lastUpdatedAt);
+    if (!Number.isNaN(updatedMs)) {
+      sourceUpdatedAt = toIstIso(parsed.data.lastUpdatedAt);
+    }
+  }
 
   const trainStatusLower = (parsed.data.status ?? '').toLowerCase();
   const trainCancelled = trainStatusLower.includes('cancel');

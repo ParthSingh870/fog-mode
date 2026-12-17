@@ -6,3 +6,9 @@ export {
   type ExplanationContext,
   type TemplatedExplanation,
 } from './messages';
+export {
+  POLLING_CONFIG,
+  computeAdaptivePolling,
+  type ComputePollingInput,
+  type PollingScheduleResult,
+} from './polling';

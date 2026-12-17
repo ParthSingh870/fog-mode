@@ -4,7 +4,7 @@ import {
   SQSClient,
   SendMessageCommand,
 } from '@aws-sdk/client-sqs';
-import { monitorTickHandler, type MonitorTickPayload } from '../handlers/monitorTick';
+import { createMonitorTickHandler, type MonitorTickPayload } from '../handlers/monitorTick';
 import { pollSqsOnce } from '../workers/sqsPoller';
 
 async function run(): Promise<void> {
@@ -38,13 +38,13 @@ async function run(): Promise<void> {
     );
 
     const handledPayloads: Array<{ messageId: string; type: string }> = [];
+    const tickHandler = createMonitorTickHandler((tick, messageId) => {
+      handledPayloads.push({ messageId, type: tick.type });
+    });
     const pollResult = await pollSqsOnce({
       sqs,
       queueUrl,
-      handler: (event) =>
-        monitorTickHandler(event, (tick, messageId) => {
-          handledPayloads.push({ messageId, type: tick.type });
-        }),
+      handler: tickHandler,
     });
 
     console.log(

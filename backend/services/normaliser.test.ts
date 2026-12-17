@@ -125,11 +125,46 @@ describe('normaliseRailRadarResponse (synthetic fixtures)', () => {
       at: '2026-12-10T17:28:00+05:30',
       provenance: 'observed',
     });
+    expect(snapA.calls[0]?.reportedArrivalDelayMinutes).toBe(37);
     expect(snapA.calls[0]?.reportedDelayMinutes).toBe(37);
     expect(snapB.calls[0]?.departure).toEqual({
       at: '2026-12-10T18:08:00+05:30',
       provenance: 'observed',
     });
+    expect(snapB.calls[0]?.reportedDepartureDelayMinutes).toBe(38);
+  });
+
+  it('preserves separate reportedArrivalDelayMinutes and reportedDepartureDelayMinutes when both exist', () => {
+    const raw = {
+      success: true,
+      data: {
+        trainNumber: '20801',
+        startDate: '2026-12-10',
+        lastUpdatedAt: '2026-12-10T18:10:00+05:30',
+        route: [
+          {
+            stationCode: 'PNBE',
+            isHalt: true,
+            scheduledArrival: '2026-12-10T17:23:00+05:30',
+            actualArrival: '2026-12-10T17:49:35+05:30',
+            delayArrival: 25,
+            scheduledDeparture: '2026-12-10T17:30:00+05:30',
+            actualDeparture: '2026-12-10T18:08:43+05:30',
+            delayDeparture: 41,
+            provenance: 'observed',
+          },
+        ],
+      },
+    };
+
+    const snap = normaliseRailRadarResponse(raw, {
+      label: 'SIMULATED',
+      source: 'simulated',
+      fetchedAt: '2026-12-10T18:10:00+05:30',
+    });
+
+    expect(snap.calls[0]?.reportedArrivalDelayMinutes).toBe(25);
+    expect(snap.calls[0]?.reportedDepartureDelayMinutes).toBe(41);
   });
 
   it('rejects responses with success=false', () => {
@@ -139,5 +174,35 @@ describe('normaliseRailRadarResponse (synthetic fixtures)', () => {
         data: { trainNumber: '12367', startDate: '2026-12-10', route: [] },
       })
     ).toThrow(/success=false/);
+  });
+
+  it('keeps sourceUpdatedAt undefined when lastUpdatedAt is missing or invalid (never falls back to fetchedAt) (Fix D)', () => {
+    const missing = normaliseRailRadarResponse(
+      {
+        success: true,
+        data: {
+          trainNumber: '12367',
+          startDate: '2026-12-17',
+          route: [],
+        },
+      },
+      { fetchedAt: '2026-12-17T18:00:00+05:30' }
+    );
+    expect(missing.sourceUpdatedAt).toBeUndefined();
+    expect(missing.fetchedAt).toBe('2026-12-17T18:00:00+05:30');
+
+    const invalid = normaliseRailRadarResponse(
+      {
+        success: true,
+        data: {
+          trainNumber: '12367',
+          startDate: '2026-12-17',
+          lastUpdatedAt: 'not-a-timestamp',
+          route: [],
+        },
+      },
+      { fetchedAt: '2026-12-17T18:00:00+05:30' }
+    );
+    expect(invalid.sourceUpdatedAt).toBeUndefined();
   });
 });

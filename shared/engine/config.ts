@@ -28,6 +28,9 @@ export const ENGINE_CONFIG = {
   /** Default stale-feed threshold when poll interval is not provided (minutes). */
   defaultStaleThresholdMinutes: 15,
 
+  /** Maximum allowed future clock skew for source timestamps or observed events (minutes). */
+  maxFutureClockSkewMinutes: 2,
+
   /** Allowed requiredTransferMinutes range (inclusive). */
   minTransferMinutes: 0,
   maxTransferMinutes: 240,

@@ -4,7 +4,7 @@ import {
   type SQSClient,
 } from '@aws-sdk/client-sqs';
 import { describe, expect, it, vi } from 'vitest';
-import { monitorTickHandler } from '../handlers/monitorTick';
+import { createMonitorTickHandler } from '../handlers/monitorTick';
 import { pollSqsOnce } from './sqsPoller';
 
 function createMockSqs(messages: Array<{ MessageId: string; ReceiptHandle: string; Body: string }>) {
@@ -44,7 +44,7 @@ describe('pollSqsOnce deletion & retry semantics', () => {
     const result = await pollSqsOnce({
       sqs,
       queueUrl: 'http://127.0.0.1:4566/000000000000/test-queue',
-      handler: (event) => monitorTickHandler(event),
+      handler: createMonitorTickHandler(() => {}),
     });
 
     expect(result).toEqual({
@@ -76,7 +76,7 @@ describe('pollSqsOnce deletion & retry semantics', () => {
     const result = await pollSqsOnce({
       sqs,
       queueUrl: 'http://127.0.0.1:4566/000000000000/test-queue',
-      handler: (event) => monitorTickHandler(event),
+      handler: createMonitorTickHandler(() => {}),
     });
 
     expect(result).toEqual({

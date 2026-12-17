@@ -7,16 +7,16 @@ async function main() {
   mkdirSync(outDir, { recursive: true });
 
   await build({
-    entryPoints: ['backend/handlers/api.ts'],
+    entryPoints: ['backend/handlers/api.ts', 'backend/handlers/monitorTick.ts'],
     bundle: true,
     platform: 'node',
     target: 'node22',
     format: 'cjs',
-    outfile: path.join(outDir, 'api.js'),
+    outdir: outDir,
     sourcemap: true,
   });
 
-  console.log('Built Lambda bundle: dist/lambdas/api.js');
+  console.log('Built Lambda bundles: dist/lambdas/api.js, dist/lambdas/monitorTick.js');
 }
 
 main().catch((err) => {

@@ -32,7 +32,7 @@ export async function pollSqsOnce(options: PollOnceOptions): Promise<PollOnceRes
       MaxNumberOfMessages: options.maxNumberOfMessages ?? 10,
       WaitTimeSeconds: options.waitTimeSeconds ?? 2,
       VisibilityTimeout: options.visibilityTimeout ?? 30,
-      MessageSystemAttributeNames: ['ApproximateReceiveCount'],
+      MessageSystemAttributeNames: ['ApproximateReceiveCount', 'SentTimestamp'],
     })
   );
 

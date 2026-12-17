@@ -15,6 +15,18 @@ const ALLOWED_LOCAL_HOSTS = new Set([
 export interface DynamoClientOptions {
   endpoint?: string;
   region?: string;
+  profile?: string;
+  allowAwsCloud?: boolean;
+}
+
+export interface ResolvedDynamoRuntimeConfig {
+  mode: 'local' | 'aws-prod';
+  region: string;
+  endpoint?: string;
+  credentials?: {
+    accessKeyId: string;
+    secretAccessKey: string;
+  };
 }
 
 /**
@@ -35,14 +47,87 @@ export function resolveSafeLocalDynamoEndpoint(explicitEndpoint?: string): strin
     throw new Error(`Invalid DYNAMODB_ENDPOINT URL: "${endpoint}"`);
   }
 
-  const allowAwsCloud = process.env.ALLOW_AWS_CLOUD === 'true';
-  if (!allowAwsCloud && !ALLOWED_LOCAL_HOSTS.has(parsed.hostname)) {
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported DYNAMODB_ENDPOINT protocol: "${parsed.protocol}"`);
+  }
+
+  if (!ALLOWED_LOCAL_HOSTS.has(parsed.hostname.toLowerCase())) {
     throw new Error(
-      `Refusing non-local DynamoDB endpoint "${parsed.hostname}" without ALLOW_AWS_CLOUD=true.`
+      `Refusing non-local DynamoDB endpoint host "${parsed.hostname}" during local development.`
     );
   }
 
   return endpoint;
+}
+
+/**
+ * Resolves DynamoDB client configuration cleanly between local development (fail-closed local endpoint
+ * + deterministic local credential namespace) and explicit production AWS mode (IAM role credentials
+ * + default AWS endpoint resolution unless an https custom endpoint is explicitly configured).
+ */
+export function resolveDynamoRuntimeConfig(
+  options: DynamoClientOptions = {}
+): ResolvedDynamoRuntimeConfig {
+  const profile = (options.profile ?? process.env.FOGMODE_PROFILE ?? 'demo').trim().toLowerCase();
+  const region = (options.region ?? process.env.AWS_REGION ?? 'us-east-1').trim() || 'us-east-1';
+  const allowAwsCloud = options.allowAwsCloud ?? process.env.ALLOW_AWS_CLOUD === 'true';
+
+  if (profile === 'prod') {
+    if (!allowAwsCloud) {
+      throw new Error(
+        'Production DynamoDB initialization requires explicit ALLOW_AWS_CLOUD=true authorization.'
+      );
+    }
+
+    if (
+      process.env.DYNAMODB_LOCAL_ACCESS_KEY_ID ||
+      process.env.DYNAMODB_LOCAL_SECRET_ACCESS_KEY ||
+      process.env.AWS_ACCESS_KEY_ID === 'local' ||
+      process.env.AWS_SECRET_ACCESS_KEY === 'local'
+    ) {
+      throw new Error(
+        'Refusing local dummy DynamoDB credentials in production mode; use IAM role credentials.'
+      );
+    }
+
+    const explicitProdEndpoint = (options.endpoint ?? process.env.DYNAMODB_ENDPOINT ?? '').trim();
+    if (explicitProdEndpoint) {
+      let parsed: URL;
+      try {
+        parsed = new URL(explicitProdEndpoint);
+      } catch {
+        throw new Error('Invalid production DYNAMODB_ENDPOINT URL.');
+      }
+      if (parsed.protocol !== 'https:' || ALLOWED_LOCAL_HOSTS.has(parsed.hostname.toLowerCase())) {
+        throw new Error(
+          `Refusing unsafe or local DYNAMODB_ENDPOINT host "${parsed.hostname}" in production mode.`
+        );
+      }
+    }
+
+    return {
+      mode: 'aws-prod',
+      region,
+      endpoint: explicitProdEndpoint || undefined,
+      credentials: undefined,
+    };
+  }
+
+  const endpoint = resolveSafeLocalDynamoEndpoint(options.endpoint);
+  // Keep a single consistent credential namespace for DynamoDB Local (when -sharedDb is off)
+  // so host scripts and SAM Lambda containers see the same tables regardless of SAM's AWS_ACCESS_KEY_ID.
+  const accessKeyId = (process.env.DYNAMODB_LOCAL_ACCESS_KEY_ID ?? '').trim() || 'local';
+  const secretAccessKey = (process.env.DYNAMODB_LOCAL_SECRET_ACCESS_KEY ?? '').trim() || 'local';
+
+  return {
+    mode: 'local',
+    region,
+    endpoint,
+    credentials: {
+      accessKeyId,
+      secretAccessKey,
+    },
+  };
 }
 
 export function createDynamoClients(options: DynamoClientOptions = {}): {
@@ -50,19 +135,12 @@ export function createDynamoClients(options: DynamoClientOptions = {}): {
   docClient: DynamoDBDocumentClient;
   endpoint: string;
 } {
-  const endpoint = resolveSafeLocalDynamoEndpoint(options.endpoint);
-  const allowAwsCloud = process.env.ALLOW_AWS_CLOUD === 'true';
+  const resolved = resolveDynamoRuntimeConfig(options);
+
   const baseClient = new DynamoDBClient({
-    region: options.region ?? process.env.AWS_REGION ?? 'us-east-1',
-    endpoint,
-    // Keep a single consistent credential namespace for DynamoDB Local (when -sharedDb is off)
-    // so host scripts and SAM Lambda containers see the same tables regardless of SAM's AWS_ACCESS_KEY_ID.
-    credentials: allowAwsCloud
-      ? undefined
-      : {
-          accessKeyId: process.env.DYNAMODB_LOCAL_ACCESS_KEY_ID ?? 'local',
-          secretAccessKey: process.env.DYNAMODB_LOCAL_SECRET_ACCESS_KEY ?? 'local',
-        },
+    region: resolved.region,
+    endpoint: resolved.endpoint,
+    credentials: resolved.credentials,
   });
 
   const docClient = DynamoDBDocumentClient.from(baseClient, {
@@ -71,5 +149,5 @@ export function createDynamoClients(options: DynamoClientOptions = {}): {
     },
   });
 
-  return { baseClient, docClient, endpoint };
+  return { baseClient, docClient, endpoint: resolved.endpoint ?? 'aws-default' };
 }

@@ -69,6 +69,7 @@ describe('shared/engine evaluate()', () => {
       interchangeStation: 'PNBE',
       requiredTransferMinutes: 25,
       now: '2026-12-10T17:25:00+05:30',
+      mode: 'retrospective',
     });
     expect(res.pessimisticMarginMinutes).toBe(30);
     expect(res.level).toBe('SAFE');
@@ -91,6 +92,7 @@ describe('shared/engine evaluate()', () => {
       interchangeStation: 'PNBE',
       requiredTransferMinutes: 25,
       now,
+      mode: 'retrospective',
     });
     expect(res.pessimisticMarginMinutes).toBeCloseTo(29 + 59 / 60, 6);
     expect(res.level).toBe('WATCH');
@@ -113,6 +115,7 @@ describe('shared/engine evaluate()', () => {
       interchangeStation: 'PNBE',
       requiredTransferMinutes: 25,
       now,
+      mode: 'retrospective',
     });
     expect(res.pessimisticMarginMinutes).toBe(10);
     expect(res.level).toBe('WATCH');
@@ -135,6 +138,7 @@ describe('shared/engine evaluate()', () => {
       interchangeStation: 'PNBE',
       requiredTransferMinutes: 25,
       now,
+      mode: 'retrospective',
     });
     expect(res.level).toBe('AT_RISK');
   });
@@ -156,6 +160,7 @@ describe('shared/engine evaluate()', () => {
       interchangeStation: 'PNBE',
       requiredTransferMinutes: 25,
       now: '2026-12-10T17:20:00+05:30',
+      mode: 'retrospective',
     });
     expect(res.marginMinutes).toBe(0);
     expect(res.pessimisticMarginMinutes).toBe(0);
@@ -214,12 +219,14 @@ describe('shared/engine evaluate()', () => {
       scheduledArrival: '2026-12-10T17:00:00+05:30',
       arrivalAt: '2026-12-10T16:50:00+05:30',
       arrivalProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-10T17:00:00+05:30',
     });
     const trainB = makeSnapshot({
       trainNumber: '20801',
       scheduledDeparture: '2026-12-10T17:45:00+05:30',
       departureAt: '2026-12-10T17:45:00+05:30',
       departureProvenance: 'predicted',
+      sourceUpdatedAt: '2026-12-10T17:00:00+05:30',
     });
     const res = evaluate({
       trainA,
@@ -264,12 +271,14 @@ describe('shared/engine evaluate()', () => {
       scheduledArrival: '2026-12-10T16:48:00+05:30',
       arrivalAt: '2026-12-10T16:48:00+05:30',
       arrivalProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-10T17:00:00+05:30',
     });
     const trainB = makeSnapshot({
       trainNumber: '20801',
       scheduledDeparture: '2026-12-10T17:30:00+05:30',
       departureAt: '2026-12-10T17:50:00+05:30',
       departureProvenance: 'predicted',
+      sourceUpdatedAt: '2026-12-10T17:00:00+05:30',
     });
     const res = evaluate({
       trainA,
@@ -312,11 +321,13 @@ describe('shared/engine evaluate()', () => {
       trainNumber: '12367',
       arrivalAt: '2026-12-10T17:00:00+05:30',
       arrivalProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-10T17:10:00+05:30',
     });
     const trainB = makeSnapshot({
       trainNumber: '20801',
       departureAt: '2026-12-10T18:00:00+05:30',
-      departureProvenance: 'observed',
+      departureProvenance: 'predicted',
+      sourceUpdatedAt: '2026-12-10T17:10:00+05:30',
     });
     const res = evaluate({
       trainA,
@@ -613,6 +624,7 @@ describe('shared/engine evaluate()', () => {
       interchangeStation: 'PNBE',
       requiredTransferMinutes: 25,
       now: '2026-12-10T17:25:00+05:30',
+      mode: 'retrospective',
     });
     expect(res.marginMinutes).toBe(-10);
     expect(res.level).toBe('CRITICAL');
@@ -845,6 +857,322 @@ describe('shared/engine evaluate()', () => {
       const rank = severityRank[res.level];
       expect(rank).toBeGreaterThanOrEqual(prevRank);
       prevRank = rank;
+    }
+  });
+
+  it('compares Train B departure timestamps against reportedDepartureDelayMinutes (not arrival delay)', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      scheduledArrival: '2026-12-10T16:48:00+05:30',
+      arrivalAt: '2026-12-10T17:27:48+05:30', // +39m48s
+      arrivalProvenance: 'observed',
+    });
+    trainA.calls[0]!.reportedArrivalDelayMinutes = 39;
+
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      scheduledDeparture: '2026-12-10T17:30:00+05:30',
+      departureAt: '2026-12-10T18:08:43+05:30', // +38m43s
+      departureProvenance: 'observed',
+    });
+    trainB.calls[0]!.reportedArrivalDelayMinutes = 25;
+    trainB.calls[0]!.reportedDepartureDelayMinutes = 39;
+    trainB.calls[0]!.reportedDelayMinutes = 25;
+
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-10T17:28:00+05:30',
+    });
+    // Must NOT flag DELAY_FIELD_MISMATCH by comparing 38m43s departure delay against 25m arrival delay
+    expect(res.reasons).not.toContain('DELAY_FIELD_MISMATCH');
+  });
+
+  it('live smoke regression: arrived 64m08s ago with 13m33s until predicted departure must not return SAFE', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-17T17:08:19+05:30',
+      arrivalProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-17T18:10:00+05:30',
+      label: 'SIMULATED',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-17T18:26:00+05:30',
+      departureProvenance: 'predicted',
+      sourceUpdatedAt: '2026-12-17T18:10:00+05:30',
+      label: 'SIMULATED',
+    });
+
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-17T18:12:27+05:30',
+      mode: 'live',
+    });
+
+    expect(Math.round((res.connectionGapMinutes ?? 0) * 60)).toBe(77 * 60 + 41);
+    expect(Math.round((res.elapsedSinceArrivalMinutes ?? 0) * 60)).toBe(64 * 60 + 8);
+    expect(Math.round((res.timeUntilDepartureMinutes ?? 0) * 60)).toBe(13 * 60 + 33);
+    expect(res.transferState).toBe('ARRIVED_PROGRESS_UNKNOWN');
+    expect(res.level).not.toBe('SAFE');
+    expect(res.level).toBe('WATCH');
+    expect(res.reasons).toContain('TRANSFER_PROGRESS_UNKNOWN');
+  });
+
+  it('distinguishes BEFORE_ARRIVAL, exact arrival now, 5m after arrival, and explicit transferCompleted', () => {
+    const trainABefore = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-17T17:08:19+05:30',
+      arrivalProvenance: 'predicted',
+      sourceUpdatedAt: '2026-12-17T17:00:00+05:30',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-17T18:10:00+05:30',
+      departureProvenance: 'predicted',
+      sourceUpdatedAt: '2026-12-17T17:00:00+05:30',
+    });
+
+    // Before arrival
+    const before = evaluate({
+      trainA: trainABefore,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-17T17:05:00+05:30',
+    });
+    expect(before.transferState).toBe('BEFORE_ARRIVAL');
+    expect(before.elapsedSinceArrivalMinutes).toBeUndefined();
+
+    // Arrived exactly now & 5 min ago
+    const trainAArrived = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-17T17:08:00+05:30',
+      arrivalProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-17T17:08:00+05:30',
+    });
+    const atExact = evaluate({
+      trainA: trainAArrived,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-17T17:08:00+05:30',
+    });
+    expect(atExact.transferState).toBe('ARRIVED_PROGRESS_UNKNOWN');
+    expect(atExact.elapsedSinceArrivalMinutes).toBe(0);
+    expect(atExact.level).toBe('SAFE');
+
+    const fiveMinLater = evaluate({
+      trainA: trainAArrived,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-17T17:13:00+05:30',
+    });
+    expect(fiveMinLater.elapsedSinceArrivalMinutes).toBe(5);
+    expect(fiveMinLater.timeUntilDepartureMinutes).toBe(57);
+    expect(fiveMinLater.level).toBe('SAFE');
+
+    // Connecting train departing shortly (2 min left, 3 min buffer -> CRITICAL)
+    const departingShortly = evaluate({
+      trainA: {
+        ...trainAArrived,
+        sourceUpdatedAt: '2026-12-17T18:07:00+05:30',
+      },
+      trainB: {
+        ...trainB,
+        sourceUpdatedAt: '2026-12-17T18:07:00+05:30',
+      },
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-17T18:08:00+05:30',
+    });
+    expect(departingShortly.level).toBe('CRITICAL');
+
+    // Explicit transferCompleted=true overrides unknown transfer progress
+    const confirmed = evaluate({
+      trainA: {
+        ...trainAArrived,
+        sourceUpdatedAt: '2026-12-17T18:00:00+05:30',
+      },
+      trainB: {
+        ...trainB,
+        sourceUpdatedAt: '2026-12-17T18:00:00+05:30',
+      },
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-17T18:00:00+05:30', // 10 min left, buffer 3 -> 7 min -> AT_RISK
+      transferCompleted: true,
+    });
+    expect(confirmed.transferState).toBe('TRANSFER_CONFIRMED');
+    expect(confirmed.level).toBe('AT_RISK');
+  });
+
+  it('negative remaining time without observed departure never produces confirmed MISSED', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-17T17:08:00+05:30',
+      arrivalProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-17T18:27:00+05:30',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-17T18:26:00+05:30',
+      departureProvenance: 'predicted', // NOT observed yet
+      sourceUpdatedAt: '2026-12-17T18:27:00+05:30',
+    });
+
+    // 2 min past predicted departure (within staleThreshold) -> CRITICAL, never MISSED
+    const justPast = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-17T18:28:00+05:30',
+    });
+    expect(justPast.timeUntilDepartureMinutes).toBe(-2);
+    expect(justPast.level).toBe('CRITICAL');
+    expect(justPast.level).not.toBe('MISSED');
+
+    // 20 min past predicted departure without observed update -> UNKNOWN (EXPIRED_PREDICTION), never MISSED
+    const longPast = evaluate({
+      trainA: { ...trainA, sourceUpdatedAt: '2026-12-17T18:45:00+05:30' },
+      trainB: { ...trainB, sourceUpdatedAt: '2026-12-17T18:45:00+05:30' },
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-17T18:46:00+05:30',
+    });
+    expect(longPast.level).toBe('UNKNOWN');
+    expect(longPast.reasons).toContain('EXPIRED_PREDICTION');
+    expect(longPast.level).not.toBe('MISSED');
+  });
+
+  it('handles midnight crossing post-arrival time metrics accurately', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-17T23:50:00+05:30',
+      arrivalProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-18T00:52:00+05:30',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-18T01:08:00+05:30',
+      departureProvenance: 'predicted',
+      sourceUpdatedAt: '2026-12-18T00:52:00+05:30',
+    });
+    const res = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: '2026-12-18T00:55:00+05:30',
+    });
+    expect(res.connectionGapMinutes).toBe(78);
+    expect(res.elapsedSinceArrivalMinutes).toBe(65);
+    expect(res.timeUntilDepartureMinutes).toBe(13);
+    expect(res.level).toBe('WATCH');
+  });
+
+  it('rejects missing/future sourceUpdatedAt, future observed events, and mixed labels (Fixes D & E)', () => {
+    const evalNow = '2026-12-17T17:00:00+05:30';
+    const validA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-17T16:50:00+05:30',
+      arrivalProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-17T16:58:00+05:30',
+      label: 'LIVE',
+    });
+    const validB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-17T18:00:00+05:30',
+      departureProvenance: 'predicted',
+      sourceUpdatedAt: '2026-12-17T16:58:00+05:30',
+      label: 'LIVE',
+    });
+
+    // 1. Missing sourceUpdatedAt -> UNKNOWN MISSING_SOURCE_FRESHNESS
+    const missingFresh = evaluate({
+      trainA: { ...validA, sourceUpdatedAt: undefined },
+      trainB: validB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: evalNow,
+    });
+    expect(missingFresh.level).toBe('UNKNOWN');
+    expect(missingFresh.stale).toBe(true);
+    expect(missingFresh.reasons).toContain('MISSING_SOURCE_FRESHNESS');
+
+    // 2. Source timestamp several hours in the future -> UNKNOWN FUTURE_SOURCE_TIMESTAMP
+    const farFuture = evaluate({
+      trainA: { ...validA, sourceUpdatedAt: '2026-12-17T22:00:00+05:30' },
+      trainB: validB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: evalNow,
+    });
+    expect(farFuture.level).toBe('UNKNOWN');
+    expect(farFuture.stale).toBe(true);
+    expect(farFuture.reasons).toContain('FUTURE_SOURCE_TIMESTAMP');
+
+    // 3. Clock skew boundary: +1m59s passes, +2m01s fails
+    const withinSkew = evaluate({
+      trainA: { ...validA, sourceUpdatedAt: '2026-12-17T17:01:59+05:30' },
+      trainB: validB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: evalNow,
+    });
+    expect(withinSkew.level).toBe('SAFE');
+
+    const beyondSkew = evaluate({
+      trainA: { ...validA, sourceUpdatedAt: '2026-12-17T17:02:01+05:30' },
+      trainB: validB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: evalNow,
+    });
+    expect(beyondSkew.level).toBe('UNKNOWN');
+    expect(beyondSkew.reasons).toContain('FUTURE_SOURCE_TIMESTAMP');
+
+    // 4. Invalid future observed event (20 min in future marked observed)
+    const futureObserved = evaluate({
+      trainA: validA,
+      trainB: {
+        ...validB,
+        calls: [
+          {
+            stationCode: 'PNBE',
+            departure: { at: '2026-12-17T17:20:00+05:30', provenance: 'observed' },
+          },
+        ],
+      },
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: evalNow,
+    });
+    expect(futureObserved.level).toBe('UNKNOWN');
+    expect(futureObserved.reasons).toContain('INVALID_FUTURE_OBSERVED_EVENT');
+
+    // 5. Mixed data labels (LIVE + SIMULATED, LIVE + RECORDED, RECORDED + SIMULATED) -> UNKNOWN MIXED_DATA_LABELS
+    for (const [labelA, labelB] of [
+      ['LIVE', 'SIMULATED'],
+      ['LIVE', 'RECORDED'],
+      ['RECORDED', 'SIMULATED'],
+    ] as const) {
+      const mixed = evaluate({
+        trainA: { ...validA, label: labelA },
+        trainB: { ...validB, label: labelB },
+        interchangeStation: 'PNBE',
+        requiredTransferMinutes: 25,
+        now: evalNow,
+      });
+      expect(mixed.level).toBe('UNKNOWN');
+      expect(mixed.reasons).toContain('MIXED_DATA_LABELS');
     }
   });
 });
