@@ -74,3 +74,42 @@ Running log of architectural decisions, spike results, and **"What fought back"*
 |---|---|---|---|
 | 2026-12-17 14:21 IST | `messages.test.ts` failed 1 assertion (`'Nazar rakhein'` vs `'nazar rakhein'`) | Case-sensitive substring check on Hinglish sentence tail | Updated assertion to `.toLowerCase().toContain('nazar rakhein')` and re-ran full suite (53/53 passed). |
 | 2026-12-17 14:23 IST | `sam` inside sandbox raised `spawn sam ENOENT` then `PermissionError` on `AppData\Roaming\AWS SAM\metadata.json` | Windows `sam.cmd` needs `shell: true` for `spawn`, and sandbox blocks user AppData & Docker daemon pipe | Added `shell: true` and ran `sam local start-api` verification outside sandbox (`BypassSandbox: true`); cleaned up child tree via `taskkill`. |
+
+---
+
+## Phase 2: DynamoDB and Idempotency (2026-12-17)
+
+### Database Design Decisions
+1. **Single-table `FogMode` (`PK`, `SK`, `GSI1`, `ttl`):**
+   - **Journey:** `PK=JOURNEY#<id>`, `SK=META`, `gsi1pk='DUE'`, `gsi1sk=<nextCheckAtUtc>` (only while `status === 'ACTIVE'`; `stop` and terminal updates `REMOVE gsi1pk, gsi1sk`).
+   - **Risk History:** `PK=JOURNEY#<id>`, `SK=RISK#<evaluatedAtUtc>`, filtered by `ttl > nowEpochSeconds` in application code.
+   - **Notification:** `PK=JOURNEY#<id>`, `SK=NOTIF#<level>#<episode>`, claimed atomically with `ConditionExpression: attribute_not_exists(PK)`.
+   - **Snapshot Cache:** `PK=SNAP#<label>#<trainNumber>#<startDate>`, `SK=LATEST`. Keying by `DataLabel` (`LIVE`, `RECORDED`, `SIMULATED`) prevents replay/synthetic data from contaminating live monitoring. `PutCommand` checks `attribute_not_exists(PK) OR sourceUpdatedAtUtc < :newUpdatedAtUtc` so identical or older snapshots never overwrite newer data, and `sourceUpdatedAt` stays independent of `fetchedAt`.
+   - **API Budget:** `PK=BUDGET#<cycleKey>`, `SK=RAILRADAR`. Cycle key (`resolveBudgetCycleKey`) anchors to the provider's observed reset day (`14` from `2027-01-14`) rather than assuming calendar month 1st. `effectiveLimit = max(0, limit - reserveFloor)` is precomputed in TypeScript before the DynamoDB `ConditionExpression`, and zero available budget returns `allowed: false` immediately without writing.
+2. **UTC timestamp normalization for DynamoDB comparisons (`backend/repositories/timeUtils.ts`):** All `gsi1sk`, `leaseExpiresAt`, `sourceUpdatedAtUtc`, and `RISK#` keys are normalized via `toUtcIso()` so mixed-offset ISO strings (`+05:30` vs `Z`) sort and compare lexicographically without ambiguity.
+3. **Unique lease tokens & strict worker fencing:** `claimLease()` mints a fresh `leaseToken` (`randomUUID()`) per acquisition and does NOT allow the same `leaseOwner` to bypass an active lease. `updateAfterEvaluation()` checks `leaseToken = :leaseToken AND leaseExpiresAt > :nowUtc`, rejecting expired leases even if no new worker has claimed yet, as well as stale workers attempting late overwrites.
+4. **Local endpoint safety (`backend/repositories/dynamoClient.ts`):** `resolveSafeLocalDynamoEndpoint()` requires `DYNAMODB_ENDPOINT` to be set and restricted to local/Docker hostnames unless `ALLOW_AWS_CLOUD=true`, preventing accidental connections to real AWS cloud DynamoDB.
+5. **Notification recovery & delivery honesty:**
+   - DynamoDB `attribute_not_exists(PK)` prevents **multiple workers from claiming and attempting to send** the same `(journeyId, level, episode)` alert concurrently, **not** exactly-once external Telegram delivery (a network timeout after Telegram accepts the HTTP request remains ambiguous).
+   - If a worker crashes after `claim()` (`status = 'CLAIMED'`) and before `markSent()`, recovery in Phase 4 transitions stale `CLAIMED` records (`now - createdAt > claimTimeout`) conditionally (`ConditionExpression: #status = :claimed`) to `FAILED` / retryable state or re-claims with an updated retry token before re-attempting delivery.
+
+### Phase 2 Verification Results
+- **`npm run typecheck`:** Passed (`0` errors).
+- **`npm test` (offline, no Docker/keys/private samples):** Passed — **8 test files, 62 tests** (added 6 tests in `backend/repositories/inMemoryRepo.test.ts`).
+- **`npm run test:private`:** Passed — **2 test files, 2 tests**.
+- **`npm run ddb:bootstrap` (run twice against `http://127.0.0.1:8000`):** Run 1 `created: true, ttlEnabled: true, gsiVerified: true`; Run 2 `created: false, ttlEnabled: true, gsiVerified: true`.
+- **`npm run test:ddb` (isolated temp table `FogMode_test_*`, cleaned up in `afterAll`):** Passed — **1 test file, 6 tests** (`727ms`), verifying:
+  - Idempotent bootstrap preserving items
+  - Journey persistence across separate repo instances, `GSI1` due queries, ack/stop lifecycle
+  - **20 concurrent notification claims:** `1` winner, `19` conditional rejections, `0` unexpected errors (+ distinct journey/episode/escalation not suppressed)
+  - **10 concurrent lease claims (including duplicate same-worker identity):** `1` winner, expired lease rejection before re-claim, recovery with new `leaseToken`, stale-worker overwrite rejection
+  - **20 concurrent budget increments** (`limit=10, reserveFloor=3` -> `effectiveLimit=7`): `7` allowed, `13` rejected, `used=7`, plus zero-budget rejection
+  - Snapshot label isolation, identical/older `sourceUpdatedAt` rejection, app-level TTL expiry, and chronological risk history
+- **`verify-api-ddb.ts` (process restart persistence):** `POST /journeys` persisted `jrn_a87ca666128b` in `FogMode`; new `api:dev:ddb` process retrieved it with `200` (`WATCH`, `RECORDED`).
+- **`verify-sam-ddb.ts` (`sam local start-api --docker-network sam-practice-network` -> `dynamodb-practice:8000`):** `GET /health` (`storageMode: "dynamodb"`, `apiBudgetCycleKey: "2026-12-14"`), `POST /journeys` persisted `jrn_1b1022b7b270` (`persistedInDynamoFromHost: true`), and `GET /journeys/:id/risk` evaluated stored synthetic `SIMULATED` snapshots to `200` (`level: "WATCH"`, `naiveLevel: "CRITICAL"`, `dataLabel: "SIMULATED"`).
+
+### Phase 2 "What Fought Back" Log
+| Timestamp | What broke / surprised us | Why | Fix / Action |
+|---|---|---|---|
+| 2026-12-17 15:40 IST | `npm run test:private` picked up `dynamoRepo.ddb.test.ts` and failed with `ETIMEDOUT 127.0.0.1:8000` inside sandbox | `vitest.private.config.ts` used `*.test.ts` instead of `*.private.test.ts` | Narrowed `vitest.private.config.ts` to `backend/integration/**/*.private.test.ts` and created `vitest.ddb.config.ts` (`*.ddb.test.ts`). |
+| 2026-12-17 16:05 IST | `sam local start-api` returned `500 Cannot do operations on a non-existent table` even though `FogMode` existed on `dynamodb-practice:8000` | `dynamodb-practice` runs without `-sharedDb`, partitioning tables by `(accessKeyId, region)`. Host used `'local'`, while SAM injected a different `AWS_ACCESS_KEY_ID` into the Lambda environment | Updated `createDynamoClients()` in `dynamoClient.ts` to use deterministic `DYNAMODB_LOCAL_ACCESS_KEY_ID ?? 'local'` for local DynamoDB endpoints so host and SAM share the same table namespace. |

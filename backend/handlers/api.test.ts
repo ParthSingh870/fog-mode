@@ -44,6 +44,7 @@ describe('backend/handlers/api (InMemoryRepo)', () => {
       repos,
       nowIso: () => '2026-12-10T17:28:00+05:30',
       allowLocalRecordedFallback: false,
+      allowSimulatedFallback: true,
     });
 
     // POST /journeys (including whitespace/tab sanitisation test)
@@ -101,6 +102,7 @@ describe('backend/handlers/api (InMemoryRepo)', () => {
       repos,
       nowIso: () => '2026-12-10T17:28:00+05:30',
       allowLocalRecordedFallback: false,
+      allowSimulatedFallback: true,
     });
 
     const createRes = await handler({

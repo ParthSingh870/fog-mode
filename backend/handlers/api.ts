@@ -1,5 +1,8 @@
 import { ZodError } from 'zod';
+import { createDynamoClients } from '../repositories/dynamoClient';
+import { createDynamoRepos } from '../repositories/dynamoRepo';
 import { createInMemoryRepos, type RepoBundle } from '../repositories/inMemoryRepo';
+import { resolveBudgetCycleKey } from '../repositories/timeUtils';
 import {
   JourneyNotFoundError,
   createJourney,
@@ -66,8 +69,10 @@ function parseBody(event: ApiGatewayEventLike): unknown {
 
 export interface ApiHandlerDeps {
   repos: RepoBundle;
+  storageMode?: 'in-memory' | 'dynamodb';
   nowIso?: () => string;
   allowLocalRecordedFallback?: boolean;
+  allowSimulatedFallback?: boolean;
   privateSamplesDir?: string;
 }
 
@@ -85,13 +90,15 @@ export function createApiHandler(deps: ApiHandlerDeps) {
     try {
       if (method === 'GET' && reqPath === '/health') {
         const nowIso = deps.nowIso ? deps.nowIso() : new Date().toISOString();
-        const monthKey = nowIso.slice(0, 7);
-        const budget = await deps.repos.budget.get(monthKey);
+        const resetDay = Number(process.env.RAILRADAR_RESET_DAY ?? 14);
+        const cycleKey = resolveBudgetCycleKey(nowIso, resetDay);
+        const budget = await deps.repos.budget.get(cycleKey);
         return json(200, {
           ok: true,
           profile: process.env.FOGMODE_PROFILE === 'aws-local' ? 'aws-local' : 'demo',
-          storageMode: 'in-memory',
+          storageMode: deps.storageMode ?? 'in-memory',
           monitorStalled: false,
+          apiBudgetCycleKey: budget.cycleKey,
           apiBudgetUsed: budget.used,
           apiBudgetLimit: budget.limit,
           apiBudgetRemaining: budget.remaining,
@@ -114,6 +121,7 @@ export function createApiHandler(deps: ApiHandlerDeps) {
         const result = await getJourneyRisk(journeyId, deps.repos, {
           nowIso: deps.nowIso?.(),
           allowLocalRecordedFallback: deps.allowLocalRecordedFallback,
+          allowSimulatedFallback: deps.allowSimulatedFallback,
           privateSamplesDir: deps.privateSamplesDir,
         });
         return json(200, result);
@@ -160,10 +168,23 @@ export function createApiHandler(deps: ApiHandlerDeps) {
   };
 }
 
-// Module-scoped InMemoryRepo: shared within a warm process/container,
-// isolated across separate Lambda cold starts or separate Lambda functions until Phase 2 DynamoRepo.
-const defaultRepos = createInMemoryRepos();
+function buildDefaultRuntimeDeps(): ApiHandlerDeps {
+  const storagePref = (process.env.FOGMODE_STORAGE ?? '').trim().toLowerCase();
+  const hasEndpoint = Boolean((process.env.DYNAMODB_ENDPOINT ?? '').trim());
 
-export const apiHandler = createApiHandler({
-  repos: defaultRepos,
-});
+  if (storagePref === 'dynamodb' || (storagePref !== 'memory' && hasEndpoint)) {
+    const { docClient } = createDynamoClients();
+    const tableName = (process.env.DYNAMODB_TABLE_NAME ?? 'FogMode').trim() || 'FogMode';
+    return {
+      repos: createDynamoRepos(docClient, tableName),
+      storageMode: 'dynamodb',
+    };
+  }
+
+  return {
+    repos: createInMemoryRepos(),
+    storageMode: 'in-memory',
+  };
+}
+
+export const apiHandler = createApiHandler(buildDefaultRuntimeDeps());

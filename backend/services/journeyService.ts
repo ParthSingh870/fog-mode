@@ -190,6 +190,7 @@ export async function getJourneyRisk(
   options: {
     nowIso?: string;
     allowLocalRecordedFallback?: boolean;
+    allowSimulatedFallback?: boolean;
     privateSamplesDir?: string;
   } = {}
 ): Promise<JourneyRiskResult> {
@@ -200,25 +201,47 @@ export async function getJourneyRisk(
   }
 
   const nowIso = toIstIso(options.nowIso ?? new Date().toISOString());
-  const allowFallback = options.allowLocalRecordedFallback ?? true;
+  const nowEpochSeconds = Math.floor(Date.parse(nowIso) / 1000);
+  const allowRecordedFallback = options.allowLocalRecordedFallback ?? true;
+  const allowSimulatedFallback =
+    options.allowSimulatedFallback ?? process.env.FOGMODE_ALLOW_SIMULATED_FALLBACK === 'true';
 
-  let snapA = await repos.snapshots.get(journey.trainANumber, journey.trainADate);
-  if (!snapA && allowFallback) {
-    snapA = tryLoadLocalRecordedSample(
-      journey.trainANumber,
-      journey.trainADate,
-      options.privateSamplesDir
-    );
+  async function resolveSnapshot(trainNumber: string, startDate: string): Promise<TrainSnapshot | null> {
+    const live = await repos.snapshots.get(trainNumber, startDate, 'LIVE', nowEpochSeconds);
+    if (live) return live;
+
+    if (allowSimulatedFallback) {
+      const simulated = await repos.snapshots.get(
+        trainNumber,
+        startDate,
+        'SIMULATED',
+        nowEpochSeconds
+      );
+      if (simulated) return simulated;
+    }
+
+    if (allowRecordedFallback) {
+      const recordedInRepo = await repos.snapshots.get(
+        trainNumber,
+        startDate,
+        'RECORDED',
+        nowEpochSeconds
+      );
+      if (recordedInRepo) return recordedInRepo;
+
+      const localSample = tryLoadLocalRecordedSample(
+        trainNumber,
+        startDate,
+        options.privateSamplesDir
+      );
+      if (localSample) return localSample;
+    }
+
+    return null;
   }
 
-  let snapB = await repos.snapshots.get(journey.trainBNumber, journey.trainBDate);
-  if (!snapB && allowFallback) {
-    snapB = tryLoadLocalRecordedSample(
-      journey.trainBNumber,
-      journey.trainBDate,
-      options.privateSamplesDir
-    );
-  }
+  const snapA = await resolveSnapshot(journey.trainANumber, journey.trainADate);
+  const snapB = await resolveSnapshot(journey.trainBNumber, journey.trainBDate);
 
   const trainA = snapA ?? makeMissingSnapshot(journey.trainANumber, journey.trainADate, nowIso);
   const trainB = snapB ?? makeMissingSnapshot(journey.trainBNumber, journey.trainBDate, nowIso);

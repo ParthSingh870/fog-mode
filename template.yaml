@@ -12,6 +12,10 @@ Globals:
     Environment:
       Variables:
         FOGMODE_PROFILE: demo
+        FOGMODE_STORAGE: dynamodb
+        DYNAMODB_ENDPOINT: http://dynamodb-practice:8000
+        DYNAMODB_TABLE_NAME: FogMode
+        FOGMODE_ALLOW_SIMULATED_FALLBACK: 'true'
         AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
 
 Resources:

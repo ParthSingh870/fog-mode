@@ -89,6 +89,7 @@ export interface Journey {
   status: JourneyStatus;
   nextCheckAt: string; // ISO-8601
   leaseOwner?: string;
+  leaseToken?: string;
   leaseExpiresAt?: string;
   alertState: AlertState;
   lastRisk?: RiskEvaluation;
@@ -221,10 +222,11 @@ export interface ReplayFrame {
 }
 
 export interface BudgetState {
-  monthKey: string; // YYYY-MM
+  cycleKey: string; // e.g. 2026-12-14 (provider billing/reset cycle start)
   used: number;
   limit: number;
   reserveFloor: number;
+  effectiveLimit: number;
   remaining: number;
 }
 
@@ -250,30 +252,41 @@ export interface JourneyRepo {
     owner: string,
     nowIso: string,
     leaseUntilIso: string
-  ): Promise<boolean>;
+  ): Promise<string | null>;
   updateAfterEvaluation(
     journeyId: string,
     updates: {
+      leaseToken: string;
+      nowIso: string;
       alertState: AlertState;
       lastRisk: RiskEvaluation;
       nextCheckAt: string;
       status?: JourneyStatus;
       updatedAt: string;
     }
-  ): Promise<void>;
+  ): Promise<boolean>;
   acknowledge(journeyId: string, level: RiskLevel, ackedAtIso: string): Promise<Journey | null>;
   stop(journeyId: string, stoppedAtIso: string): Promise<Journey | null>;
   bindTelegram(journeyId: string, chatId: string, updatedAtIso: string): Promise<Journey | null>;
 }
 
 export interface SnapshotRepo {
-  get(trainNumber: string, startDate: string): Promise<TrainSnapshot | null>;
-  put(snapshot: TrainSnapshot, ttlEpochSeconds: number): Promise<void>;
+  get(
+    trainNumber: string,
+    startDate: string,
+    label?: DataLabel,
+    nowEpochSeconds?: number
+  ): Promise<TrainSnapshot | null>;
+  put(snapshot: TrainSnapshot, ttlEpochSeconds: number): Promise<boolean>;
 }
 
 export interface RiskRepo {
   append(entry: RiskHistoryEntry, ttlEpochSeconds: number): Promise<void>;
-  listByJourney(journeyId: string, limit?: number): Promise<RiskHistoryEntry[]>;
+  listByJourney(
+    journeyId: string,
+    limit?: number,
+    nowEpochSeconds?: number
+  ): Promise<RiskHistoryEntry[]>;
 }
 
 export interface NotificationRepo {
@@ -285,8 +298,8 @@ export interface NotificationRepo {
 }
 
 export interface BudgetRepo {
-  get(monthKey: string): Promise<BudgetState>;
-  tryConsume(monthKey: string, limit: number, reserveFloor: number): Promise<{
+  get(cycleKey: string, limit?: number, reserveFloor?: number): Promise<BudgetState>;
+  tryConsume(cycleKey: string, limit: number, reserveFloor: number): Promise<{
     allowed: boolean;
     state: BudgetState;
   }>;
