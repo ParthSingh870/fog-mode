@@ -1,0 +1,26 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+build/
+.aws-sam/
+coverage/
+
+# Environment & secrets (never commit)
+.env
+.env.*
+!.env.example
+
+# Private railway data & raw API responses (never commit)
+backend/samples/private/
+samples/private/
+data/raw/
+*.private.json
+
+# Logs & OS artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+docs/ROADMAP.md
+docs/PRE_EVENT_CHECKS.md

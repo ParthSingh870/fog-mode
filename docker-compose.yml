@@ -1,0 +1,22 @@
+# Fresh-clone local AWS emulation stack for Fog Mode.
+# Note: Do not run `docker compose up` if `dynamodb-practice` (8000) or
+# `localstack-practice` (4566) are already occupying these host ports.
+
+services:
+  dynamodb-local:
+    image: amazon/dynamodb-local:latest
+    container_name: fogmode-dynamodb
+    command: "-jar DynamoDBLocal.jar -sharedDb -inMemory"
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  localstack:
+    image: localstack/localstack:latest
+    container_name: fogmode-localstack
+    ports:
+      - "127.0.0.1:4566:4566"
+    environment:
+      - SERVICES=sqs,scheduler,lambda,logs
+      - LOCALSTACK_AUTH_TOKEN=${LOCALSTACK_AUTH_TOKEN:-}
+    profiles:
+      - aws-local
