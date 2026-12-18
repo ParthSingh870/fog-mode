@@ -5,7 +5,9 @@ import { createDemoScenarioFrames } from '../../backend/workers/demoScenario';
 
 // One existing frame, not a replay. Use the same clock for the cache, TTL and risk handler.
 export async function createDemoHandler() {
-  const frame = createDemoScenarioFrames()[2]!;
+  // The post-arrival example needs the fresh 17:21 departure, not a cached WATCH read.
+  const frame = createDemoScenarioFrames().find(item => item.name === 'AT_RISK_FIRST_FRESH');
+  if (!frame) throw new Error('Missing Phase 4 post-arrival demo frame.');
   const provider = new ScenarioProvider([frame]);
   const now = provider.currentSimulatedNowIso();
   const epoch = Math.floor(Date.parse(now) / 1000);

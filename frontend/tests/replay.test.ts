@@ -78,10 +78,18 @@ test('all presets and custom transfer times use identical railway inputs', () =>
     const minutes = PROFILE_MINUTES[profilePreset];
     const preset = replay(s, { profilePreset }, clock('17:05'));
     assert.deepEqual(preset, replay(s, { profilePreset: 'custom', requiredTransferMinutes: minutes }, clock('17:05')));
-    assert.equal(preset.at(-1)!.fogMode.marginMinutes, 31 - minutes);
+    // 17:44 minus 16:50 = 54 min. The clock advances but the cached source does not.
+    assert.deepEqual(preset.map(f => f.fogMode.marginMinutes), [54 - minutes, 54 - minutes, 54 - minutes]);
+    assert.deepEqual(preset.map(f => f.fogMode.ageMinutesB), [0, 2, 12]);
+    assert.deepEqual(preset.map(f => f.fogMode.timeUntilDepartureMinutes), [51, 49, 39]);
+    assert.equal(preset.at(-1)!.fogMode.pessimisticMarginMinutes, 54 - minutes - 3);
   }
-  assert.equal(run(s, '17:05').at(-1)!.fogMode.level, 'AT_RISK');
-  assert.equal(replay(s, { profilePreset: 'senior' }, clock('17:05')).at(-1)!.fogMode.level, 'CRITICAL');
+  assert.equal(run(s, '17:05').at(-1)!.fogMode.level, 'WATCH');
+  assert.equal(replay(s, { profilePreset: 'senior' }, clock('17:05')).at(-1)!.fogMode.level, 'WATCH');
+  assert.equal(replay(s, { profilePreset: 'extra_mobility' }, clock('17:05')).at(-1)!.fogMode.level, 'AT_RISK');
+  const fresh = example('infeasible');
+  assert.equal(run(fresh, '16:59').at(-1)!.fogMode.level, 'AT_RISK');
+  assert.equal(replay(fresh, { profilePreset: 'senior' }, clock('16:59')).at(-1)!.fogMode.level, 'CRITICAL');
   for (const requiredTransferMinutes of [0, 241, 1.5, NaN]) {
     assert.throws(() => replay(s, { profilePreset: 'custom', requiredTransferMinutes }, clock('17:05')), RangeError);
   }
@@ -99,7 +107,16 @@ test('ticks age unchanged data and move to UNKNOWN without a new observation', (
 
 test('existing demo progression preserves provenance, explanations and simulation labels', () => {
   const frames = run(example('infeasible'), '17:10');
-  assert.deepEqual(frames.map(f => f.fogMode.level), ['SAFE', 'WATCH', 'AT_RISK', 'CRITICAL']);
+  const times = ['16:50', '16:53', '16:55', '16:57', '16:59', '17:01', '17:03', '17:09', '17:10'];
+  assert.deepEqual(frames.map(f => Date.parse(f.at)), times.map(t => Date.parse(clock(t).now())));
+  assert.deepEqual(frames.map(f => f.fogMode.level),
+    ['SAFE', 'WATCH', 'WATCH', 'WATCH', 'AT_RISK', 'AT_RISK', 'CRITICAL', 'CRITICAL', 'CRITICAL']);
+  assert.deepEqual(frames.map(f => f.fogMode.ageMinutesA), [0, 0, 2, 0, 0, 0, 0, 0, 1]);
+  assert.equal(frames.at(-1)!.fogMode.timeUntilDepartureMinutes, 4);
+  const full = run(example('infeasible'), '17:17');
+  // 17:10 is an injected cutoff tick, not a ninth source receipt.
+  assert.deepEqual(full.slice(0, 8), frames.slice(0, 8));
+  assert.deepEqual(full.slice(8).map(f => f.fogMode.level), ['SAFE', 'SAFE', 'WATCH', 'WATCH']);
   for (const frame of frames) {
     assert.equal(frame.label, 'SIMULATED');
     assert.equal(frame.fogMode.evaluatedAt, frame.at);

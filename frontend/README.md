@@ -25,7 +25,7 @@ Open [Fog Mode](http://127.0.0.1:5173/). Vite proxies `/api/` to the local demo 
 ## Try the connection
 
 1. Select **Reset demo** and **Start monitoring**. This checks 99201 → 99202 at PNBE on 17 December 2026, with the luggage profile.
-2. The simulated clock is fixed at 17:05 IST. Arrival was observed at 16:50 and departure is predicted for 17:21. The original gap is 31 minutes, but only 16 minutes remain. Transfer progress is unknown.
+2. The simulated clock is fixed at 16:59 IST. Arrival was observed at 16:50 and departure is predicted for 17:21. The original gap is 31 minutes, but only 22 minutes remain. Transfer progress is unknown.
 3. Return to Setup and try a different profile or enter 1–240 whole minutes under Custom. Submitting creates a new journey and runs the same backend evaluation. Other train/date/station combinations may have incomplete data.
 
 Setup validates numbers, origin dates and station codes. Monitor displays the assessment, suggested action, timing provenance, update ages and explanation.

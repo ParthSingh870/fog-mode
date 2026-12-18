@@ -68,10 +68,22 @@ test('profile changes recalculate the full visible comparison at the same clock'
   const changed = visibleFrames(state, custom);
   assert.deepEqual(changed.map(f => f.at), visibleFrames(state, luggage).map(f => f.at));
   assert.ok(changed.every(f => f.requiredTransferMinutes === 40));
-  assert.match(render(state), /AT RISK/);
-  assert.match(render(state, custom), /CRITICAL/);
-  assert.match(render(state, custom), /16 min until expected departure/);
+  // Cached at 16:55: the same 54-minute gap gives buffered margins of 26 and 11.
+  assert.equal(visibleFrames(state, luggage).at(-1)!.fogMode.pessimisticMarginMinutes, 26);
+  assert.equal(changed.at(-1)!.fogMode.pessimisticMarginMinutes, 11);
+  assert.match(render(state), /WATCH/);
+  assert.match(render(state, custom), /49 min until expected departure/);
+  assert.match(render(state, custom), /\+14 min/);
   assert.doesNotMatch(render(state, custom), /25 min/);
+  const longer: Passenger = { profilePreset: 'custom', requiredTransferMinutes: 52 };
+  assert.equal(visibleFrames(state, longer).at(-1)!.fogMode.level, 'CRITICAL');
+  assert.match(render(state, longer), /CRITICAL/);
+
+  const full = start(scenario('infeasible'));
+  const fresh = playback(full, { type: 'seek', index: full.steps.indexOf('2026-12-17T11:29:00.000Z') });
+  assert.match(render(fresh), /AT RISK/);
+  assert.match(render(fresh, custom), /CRITICAL/);
+  assert.match(render(fresh, custom), /22 min until expected departure/);
 });
 
 test('clock-only steps expose staleness and qualify the naive comparison', () => {

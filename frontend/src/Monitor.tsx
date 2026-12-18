@@ -4,7 +4,7 @@ import {
 } from 'lucide-react';
 import type { RiskLevel, TimePoint } from '../../shared/types';
 import { formatMinutesAndSeconds } from '../../shared/engine/messages';
-import { describeError, type journeyApi, type JourneyRiskResult, type PublicJourneySummary } from './api';
+import { describeError, isConfirmedMiss, type journeyApi, type JourneyRiskResult, type PublicJourneySummary } from './api';
 
 const guidance: Record<RiskLevel, [string, string, LucideIcon]> = {
   SAFE: ['Connection looks comfortable', 'Keep checking for changes before you transfer.', CircleCheck],
@@ -42,7 +42,7 @@ export function Assessment({ journey: j, result }: {
   const afterArrival = ev.transferState === 'ARRIVED_PROGRESS_UNKNOWN' || ev.transferState === 'TRANSFER_CONFIRMED';
   const departed = ev.transferState === 'CONNECTING_DEPARTED';
   const minutes = afterArrival ? ev.timeUntilDepartureMinutes : ev.availableMinutes;
-  const explanation = ev.level === 'MISSED' || departed
+  const explanation = departed && ev.level !== 'MISSED'
     ? 'Departure was observed. Train times alone cannot tell us whether you boarded.'
     : ev.dataLabel === 'SIMULATED' && ev.reasons.some(r => r === 'MISSING_ARRIVAL_A' || r === 'MISSING_DEPARTURE_B')
       ? 'No complete simulation for these details. Use Reset demo in Setup to restore the example.'
@@ -50,7 +50,8 @@ export function Assessment({ journey: j, result }: {
   return <>
     <section className={'panel verdict ' + ev.level} role="status">
       <div className="flex items-center gap-3"><Icon size={30} aria-hidden />
-        <h1>{ev.stale ? 'Updates unreliable' : title}</h1>
+        <h1>{ev.stale ? 'Updates unreliable' :
+          ev.level === 'MISSED' && !isConfirmedMiss(ev) ? 'Connection may be missed' : title}</h1>
       </div>
       <p>{action}</p>
       <dl className="grid grid-cols-2 gap-4">
@@ -105,7 +106,7 @@ export function Monitor({ journey, api }: {
         if (controller.signal.aborted) return;
         setState({ result });
         // Cache reads only. Do not drive the worker or poll a fixed demonstration.
-        if (live && result.evaluation.level !== 'MISSED') timer = window.setTimeout(load, 60_000);
+        if (live && !isConfirmedMiss(result.evaluation)) timer = window.setTimeout(load, 60_000);
       } catch (error) {
         if (!controller.signal.aborted) setState({ error: describeError(error) });
       }

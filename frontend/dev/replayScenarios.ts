@@ -10,12 +10,17 @@ const trainB = { trainNumber: '99202', startDate: date };
 
 export function simulatedScenarios(): Scenario[] {
   const existing = createDemoScenarioFrames();
-  const pair = (index: number) => Object.values(existing[index]!.snapshots);
+  function frame(name: string) {
+    const match = existing.find(item => item.name === name);
+    if (!match) throw new Error('Missing Phase 4 demo frame: ' + name);
+    return match.snapshots;
+  }
+  const baseline = frame('SAFE_BASELINE');
 
   function prediction(leg: 'A' | 'B', received: string, estimate: string): TrainSnapshot {
     const train = leg === 'A' ? trainA : trainB;
     const key = train.trainNumber + '#' + date;
-    const template = existing[0]!.snapshots[key]!;
+    const template = baseline[key]!;
     const event = leg === 'A' ? 'arrival' : 'departure';
     return {
       ...template, fetchedAt: at(received), sourceUpdatedAt: at(received),
@@ -41,8 +46,11 @@ export function simulatedScenarios(): Scenario[] {
     scenario('recovery', 'Connecting train delay improves the transfer', [
       first, second, lateA, prediction('B', '16:40', '18:20'),
     ]),
-    scenario('profiles', 'Same connection, different transfer needs', [...pair(1), ...pair(2)]),
+    // A separate sparse-feed branch. Do not import subsequent fresh updates from the lifecycle.
+    scenario('profiles', 'Same connection, different transfer needs', [
+      ...Object.values(frame('WATCH_FIRST_FRESH')), ...Object.values(frame('WATCH_CACHED_IGNORED')),
+    ]),
     scenario('stale', 'Railway updates stop', [first, second], ['16:45', '16:46']),
-    scenario('infeasible', 'The transfer window closes', existing.flatMap((_, index) => pair(index))),
+    scenario('infeasible', 'Changing transfer window', existing.flatMap(item => Object.values(item.snapshots))),
   ];
 }

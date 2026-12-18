@@ -6,11 +6,20 @@
 
 | Method | Missed / infeasible | Ever warned / feasible | Warning at cutoff / feasible | Mean first lead, min (n) | State changes / pairs | UNKNOWN / checks |
 |---|---:|---:|---:|---:|---:|---:|
-| First train only | 4/16 | 12/19 | 12/19 | 47.00 (12) | 8/50 | 0/90 |
-| Both, raw margin | 1/16 | 12/19 | 6/19 | 37.60 (15) | 20/50 | 0/90 |
-| Fog Mode | 0/16 | 14/19 | 8/19 | 39.38 (16) | 23/50 | 5/90 |
+| First train only | 4/16 | 12/19 | 12/19 | 48.17 (12) | 8/80 | 0/120 |
+| Both, raw margin | 3/16 | 11/19 | 5/19 | 43.69 (13) | 17/80 | 0/120 |
+| Fog Mode | 2/16 | 13/19 | 7/19 | 45.29 (14) | 20/80 | 5/120 |
 
-Full alert policy, notification count and alert churn: **unavailable**. No delivery decisions inferred.
+Phase 4 alert policy exists but was **not evaluated**. Notification count and alert churn are unavailable. These are risk levels, not delivery decisions.
+
+## Infeasible runs without a Fog Mode risk warning
+
+- profiles / family (30 min): WATCH → WATCH → WATCH
+- profiles / senior (35 min): WATCH → WATCH → WATCH
+
+The profiles branch receives the 16:53 estimate again at 16:55 (cached). At the 17:05 cutoff it is 12 minutes old, within the 15-minute freshness limit. The predicted 17:44 departure gives a 54-minute gap from 16:50. After the 3-minute buffer, family and senior have 21 and 16 minutes of margin. Both are WATCH, not warnings by this definition. The separate held-out 17:19 departure leaves only 29 minutes.
+
+The infeasible branch ends at 17:10, before the held-out 17:13 departure. The full interactive lifecycle continues on a different path; its later recovery estimates are not observations in this experiment.
 
 ## Observation windows and held-out endings
 
@@ -21,9 +30,9 @@ Full alert policy, notification count and alert churn: **unavailable**. No deliv
 | both-delayed | 16:30 | 16:35 | 2 | 17:06 | 17:55 |
 | first-delayed | 16:30 | 16:35 | 2 | 17:14 | 17:31 |
 | recovery | 16:30 | 16:40 | 3 | 17:14 | 18:15 |
-| profiles | 17:00 | 17:05 | 2 | 16:50 | 17:19 |
+| profiles | 16:53 | 17:05 | 3 | 16:50 | 17:19 |
 | stale | 16:30 | 16:46 | 3 | — | — |
-| infeasible | 16:50 | 17:10 | 4 | 16:50 | 17:13 |
+| infeasible | 16:50 | 17:10 | 9 | 16:50 | 17:13 |
 | twin-late | 16:30 | 16:30 | 1 | 17:10 | 17:31 |
 | twin-on-time | 16:30 | 16:30 | 1 | 16:56 | 17:33 |
 

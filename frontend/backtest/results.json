@@ -14,10 +14,11 @@
   "excluded": 5,
   "feasible": 19,
   "infeasible": 16,
-  "framesPerMethod": 90,
-  "adjacentPairs": 50,
+  "framesPerMethod": 120,
+  "adjacentPairs": 80,
   "policy": {
-    "available": false,
+    "available": true,
+    "evaluated": false,
     "notifications": null,
     "alertChurn": null
   },
@@ -30,27 +31,27 @@
       "transitions": 8,
       "unknown": 0,
       "leadSamples": 12,
-      "meanLeadMinutes": 47
+      "meanLeadMinutes": 48.166666666666664
     },
     {
       "method": "marginOnly",
-      "missed": 1,
-      "unnecessary": 12,
-      "stillWarningFeasible": 6,
-      "transitions": 20,
+      "missed": 3,
+      "unnecessary": 11,
+      "stillWarningFeasible": 5,
+      "transitions": 17,
       "unknown": 0,
-      "leadSamples": 15,
-      "meanLeadMinutes": 37.6
+      "leadSamples": 13,
+      "meanLeadMinutes": 43.69230769230769
     },
     {
       "method": "fogMode",
-      "missed": 0,
-      "unnecessary": 14,
-      "stillWarningFeasible": 8,
-      "transitions": 23,
+      "missed": 2,
+      "unnecessary": 13,
+      "stillWarningFeasible": 7,
+      "transitions": 20,
       "unknown": 5,
-      "leadSamples": 16,
-      "meanLeadMinutes": 39.375
+      "leadSamples": 14,
+      "meanLeadMinutes": 45.285714285714285
     }
   ],
   "rows": [
@@ -519,7 +520,13 @@
       "feasible": true,
       "timeline": [
         {
-          "at": "2026-12-17T11:30:00.000Z",
+          "at": "2026-12-17T11:23:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "SAFE",
+          "fogMode": "SAFE"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
           "naive": "WATCH",
           "marginOnly": "SAFE",
           "fogMode": "SAFE"
@@ -527,8 +534,8 @@
         {
           "at": "2026-12-17T11:35:00.000Z",
           "naive": "WATCH",
-          "marginOnly": "WATCH",
-          "fogMode": "WATCH"
+          "marginOnly": "SAFE",
+          "fogMode": "SAFE"
         }
       ]
     },
@@ -547,7 +554,13 @@
       "feasible": true,
       "timeline": [
         {
-          "at": "2026-12-17T11:30:00.000Z",
+          "at": "2026-12-17T11:23:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
           "naive": "WATCH",
           "marginOnly": "WATCH",
           "fogMode": "WATCH"
@@ -555,8 +568,8 @@
         {
           "at": "2026-12-17T11:35:00.000Z",
           "naive": "WATCH",
-          "marginOnly": "AT_RISK",
-          "fogMode": "AT_RISK"
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
         }
       ]
     },
@@ -575,7 +588,13 @@
       "feasible": false,
       "timeline": [
         {
-          "at": "2026-12-17T11:30:00.000Z",
+          "at": "2026-12-17T11:23:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
           "naive": "WATCH",
           "marginOnly": "WATCH",
           "fogMode": "WATCH"
@@ -583,8 +602,8 @@
         {
           "at": "2026-12-17T11:35:00.000Z",
           "naive": "WATCH",
-          "marginOnly": "AT_RISK",
-          "fogMode": "CRITICAL"
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
         }
       ]
     },
@@ -603,7 +622,13 @@
       "feasible": false,
       "timeline": [
         {
-          "at": "2026-12-17T11:30:00.000Z",
+          "at": "2026-12-17T11:23:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
           "naive": "AT_RISK",
           "marginOnly": "WATCH",
           "fogMode": "WATCH"
@@ -611,8 +636,8 @@
         {
           "at": "2026-12-17T11:35:00.000Z",
           "naive": "AT_RISK",
-          "marginOnly": "CRITICAL",
-          "fogMode": "CRITICAL"
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
         }
       ]
     },
@@ -631,7 +656,13 @@
       "feasible": false,
       "timeline": [
         {
-          "at": "2026-12-17T11:30:00.000Z",
+          "at": "2026-12-17T11:23:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
           "naive": "CRITICAL",
           "marginOnly": "AT_RISK",
           "fogMode": "AT_RISK"
@@ -639,8 +670,8 @@
         {
           "at": "2026-12-17T11:35:00.000Z",
           "naive": "CRITICAL",
-          "marginOnly": "CRITICAL",
-          "fogMode": "CRITICAL"
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
         }
       ]
     },
@@ -815,22 +846,52 @@
           "fogMode": "SAFE"
         },
         {
-          "at": "2026-12-17T11:30:00.000Z",
+          "at": "2026-12-17T11:23:00.000Z",
           "naive": "WATCH",
           "marginOnly": "SAFE",
           "fogMode": "SAFE"
         },
         {
-          "at": "2026-12-17T11:35:00.000Z",
+          "at": "2026-12-17T11:25:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "SAFE",
+          "fogMode": "SAFE"
+        },
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "SAFE",
+          "fogMode": "SAFE"
+        },
+        {
+          "at": "2026-12-17T11:29:00.000Z",
           "naive": "WATCH",
           "marginOnly": "WATCH",
           "fogMode": "WATCH"
         },
         {
+          "at": "2026-12-17T11:31:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:39:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
+        },
+        {
           "at": "2026-12-17T11:40:00.000Z",
           "naive": "WATCH",
           "marginOnly": "AT_RISK",
-          "fogMode": "CRITICAL"
+          "fogMode": "AT_RISK"
         }
       ]
     },
@@ -855,16 +916,46 @@
           "fogMode": "SAFE"
         },
         {
-          "at": "2026-12-17T11:30:00.000Z",
+          "at": "2026-12-17T11:23:00.000Z",
           "naive": "WATCH",
           "marginOnly": "WATCH",
           "fogMode": "WATCH"
         },
         {
-          "at": "2026-12-17T11:35:00.000Z",
+          "at": "2026-12-17T11:25:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:29:00.000Z",
           "naive": "WATCH",
           "marginOnly": "AT_RISK",
           "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:31:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:39:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
         },
         {
           "at": "2026-12-17T11:40:00.000Z",
@@ -895,15 +986,45 @@
           "fogMode": "SAFE"
         },
         {
-          "at": "2026-12-17T11:30:00.000Z",
+          "at": "2026-12-17T11:23:00.000Z",
           "naive": "WATCH",
           "marginOnly": "WATCH",
           "fogMode": "WATCH"
         },
         {
-          "at": "2026-12-17T11:35:00.000Z",
+          "at": "2026-12-17T11:25:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:29:00.000Z",
           "naive": "WATCH",
           "marginOnly": "AT_RISK",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:31:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "AT_RISK",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:39:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "CRITICAL",
           "fogMode": "CRITICAL"
         },
         {
@@ -935,13 +1056,43 @@
           "fogMode": "WATCH"
         },
         {
-          "at": "2026-12-17T11:30:00.000Z",
+          "at": "2026-12-17T11:23:00.000Z",
           "naive": "AT_RISK",
           "marginOnly": "WATCH",
           "fogMode": "WATCH"
         },
         {
-          "at": "2026-12-17T11:35:00.000Z",
+          "at": "2026-12-17T11:25:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:29:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:31:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:39:00.000Z",
           "naive": "AT_RISK",
           "marginOnly": "CRITICAL",
           "fogMode": "CRITICAL"
@@ -975,13 +1126,43 @@
           "fogMode": "WATCH"
         },
         {
-          "at": "2026-12-17T11:30:00.000Z",
+          "at": "2026-12-17T11:23:00.000Z",
           "naive": "CRITICAL",
           "marginOnly": "AT_RISK",
           "fogMode": "AT_RISK"
         },
         {
-          "at": "2026-12-17T11:35:00.000Z",
+          "at": "2026-12-17T11:25:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:29:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:31:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:39:00.000Z",
           "naive": "CRITICAL",
           "marginOnly": "CRITICAL",
           "fogMode": "CRITICAL"

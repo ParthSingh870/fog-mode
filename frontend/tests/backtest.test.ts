@@ -36,6 +36,24 @@ test('changing held-out outcomes changes scoring but cannot affect any method', 
   assert.equal(raw.meanLeadMinutes, null);
 });
 
+test('Phase 4 cached profile misses remain visible without leaking later lifecycle events', () => {
+  const r = backtest(cases());
+  assert.equal(r.framesPerMethod, 120);
+  assert.equal(r.policy.evaluated, false);
+  const misses = r.rows.filter(row => row.feasible === false &&
+    !row.timeline.some(check => r.warningLevels.includes(check.fogMode)));
+  assert.deepEqual(misses.map(row => [row.scenario, row.passenger.profilePreset]),
+    [['profiles', 'family'], ['profiles', 'senior']]);
+  for (const row of misses) {
+    assert.equal(Date.parse(row.outcome!.departure) - Date.parse(row.outcome!.arrival), 29 * 60_000);
+    assert.deepEqual(row.timeline.map(check => check.fogMode), ['WATCH', 'WATCH', 'WATCH']);
+  }
+  const item = get('infeasible');
+  const prefix = item.scenario.observations.filter(o => Date.parse(o.fetchedAt) <= Date.parse(item.cutoff));
+  assert.equal(prefix.length, 16);
+  assert.deepEqual(backtest([item]), backtest([{ ...item, scenario: { ...item.scenario, observations: prefix } }]));
+});
+
 test('future recovery is invisible before receipt; clearing does not erase earlier warnings', () => {
   const item = get('recovery');
   const early = backtest([{ ...item, cutoff: get('first-delayed').cutoff }], luggage);

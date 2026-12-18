@@ -87,7 +87,7 @@ export function backtest(experiments: Experiment[], passengers: Passenger[] = pr
     feasible: rows.filter(row => row.feasible === true).length,
     infeasible: rows.filter(row => row.feasible === false).length,
     framesPerMethod: frames, adjacentPairs: frames - rows.length,
-    policy: { available: false, notifications: null, alertChurn: null },
+    policy: { available: true, evaluated: false, notifications: null, alertChurn: null },
     metrics: methods.map(method => summarize(rows, method)), rows,
   };
 }

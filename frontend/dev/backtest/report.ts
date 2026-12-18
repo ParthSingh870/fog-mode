@@ -4,6 +4,8 @@ export function markdown(result: ReturnType<typeof backtest>) {
   const r = result;
   const names = { naive: 'First train only', marginOnly: 'Both, raw margin', fogMode: 'Fog Mode' };
   const unique = new Map(r.rows.map(row => [row.scenario, row]));
+  const missed = r.rows.filter(row => row.feasible === false &&
+    !row.timeline.some(check => r.warningLevels.includes(check.fogMode)));
   return [
     '# SIMULATED · Fog Mode connection backtest',
     '',
@@ -22,7 +24,16 @@ export function markdown(result: ReturnType<typeof backtest>) {
       m.transitions + '/' + r.adjacentPairs, m.unknown + '/' + r.framesPerMethod + ' |',
     ].join(' | ')),
     '',
-    'Full alert policy, notification count and alert churn: **unavailable**. No delivery decisions inferred.',
+    'Phase 4 alert policy exists but was **not evaluated**. Notification count and alert churn are unavailable. These are risk levels, not delivery decisions.',
+    '',
+    '## Infeasible runs without a Fog Mode risk warning',
+    '',
+    ...missed.map(row => '- ' + row.scenario + ' / ' + row.passenger.profilePreset +
+      ' (' + row.required + ' min): ' + row.timeline.map(check => check.fogMode).join(' → ')),
+    '',
+    'The profiles branch receives the 16:53 estimate again at 16:55 (cached). At the 17:05 cutoff it is 12 minutes old, within the 15-minute freshness limit. The predicted 17:44 departure gives a 54-minute gap from 16:50. After the 3-minute buffer, family and senior have 21 and 16 minutes of margin. Both are WATCH, not warnings by this definition. The separate held-out 17:19 departure leaves only 29 minutes.',
+    '',
+    'The infeasible branch ends at 17:10, before the held-out 17:13 departure. The full interactive lifecycle continues on a different path; its later recovery estimates are not observations in this experiment.',
     '',
     '## Observation windows and held-out endings',
     '',

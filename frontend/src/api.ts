@@ -1,7 +1,7 @@
 import type {
   CreateJourneyInput, JourneyRiskResult, PublicJourneySummary,
 } from '../../backend/services/journeyService';
-import type { DataLabel, TimePoint } from '../../shared/types';
+import type { DataLabel, RiskEvaluation, TimePoint } from '../../shared/types';
 
 export type { PublicJourneySummary, JourneyRiskResult };
 
@@ -31,6 +31,10 @@ function validPoint(point?: TimePoint) {
     ['observed', 'predicted', 'scheduled', 'derived'].includes(point.provenance));
 }
 
+export function isConfirmedMiss(ev: RiskEvaluation) {
+  return ev.level === 'MISSED' && ev.missedCertainty === 'CONFIRMED';
+}
+
 function verifyRisk(result: JourneyRiskResult, journey: PublicJourneySummary) {
   const ev = result?.evaluation;
   if (!ev || result.journeyId !== journey.journeyId || ev.dataLabel !== journey.dataMode ||
@@ -52,6 +56,11 @@ function verifyRisk(result: JourneyRiskResult, journey: PublicJourneySummary) {
         ev.timeUntilDepartureMinutes === undefined || !ev.transferState)))) {
     throw new ApiError(invalid);
   }
+  if (ev.level === 'MISSED' && (
+    ev.transferState !== 'CONNECTING_DEPARTED' || ev.etdB?.provenance !== 'observed' ||
+    (ev.missedCertainty !== 'ESTIMATED' && ev.missedCertainty !== 'CONFIRMED') ||
+    isConfirmedMiss(ev) !== (ev.etaA?.provenance === 'observed')
+  )) throw new ApiError(invalid);
   return result;
 }
 

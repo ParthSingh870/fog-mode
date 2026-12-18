@@ -4,7 +4,8 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createDemoHandler } from '../dev/demo';
 import { demo, prepare, type FormValues } from '../src/journey';
-import { describeError, journeyApi, readMode } from '../src/api';
+import { describeError, isConfirmedMiss, journeyApi, readMode } from '../src/api';
+import { buildExplanation, evaluate } from '../../shared/engine';
 import { Assessment } from '../src/Monitor';
 import { PROFILE_MINUTES } from '../../shared/types';
 
@@ -69,8 +70,13 @@ test('demo handler → adapter → passenger view separates post-arrival time an
   assert.equal(j.requiredTransferMinutes, PROFILE_MINUTES.luggage);
   const result = await api.risk(j, signal);
   assert.equal(result.evaluation.level, 'AT_RISK');
+  // 16:50 arrival, 16:59 check, 17:21 prediction. Gap less luggage and buffer = 3.
+  assert.equal(Date.parse(result.evaluation.evaluatedAt), Date.parse('2026-12-17T16:59:00+05:30'));
+  assert.equal(result.evaluation.elapsedSinceArrivalMinutes, 9);
+  assert.equal(result.evaluation.pessimisticMarginMinutes, 3);
+  assert.equal(result.evaluation.timeUntilDepartureMinutes, 22);
   const html = renderToStaticMarkup(createElement(Assessment, { journey: j, result }));
-  for (const expected of ['SIMULATED', 'Connection at risk', 'Until expected departure', '16 min',
+  for (const expected of ['SIMULATED', 'Connection at risk', 'Until expected departure', '22 min',
     '25 min', 'Original gap: 31 min', 'Observed', 'Predicted', '17:21']) {
     assert.ok(html.includes(expected), expected);
   }
@@ -80,11 +86,44 @@ test('custom profile reaches the engine; unseeded dates return UNKNOWN, not a fa
   t.mock.method(globalThis, 'fetch', await handlerTransport());
   const j = await api.create(input({ profilePreset: 'custom', customMinutes: '40' }), signal);
   assert.equal(j.requiredTransferMinutes, 40);
-  assert.equal((await api.risk(j, signal)).evaluation.level, 'CRITICAL');
+  const { evaluation } = await api.risk(j, signal);
+  assert.equal(evaluation.marginMinutes, 31 - 40);
+  assert.equal(evaluation.pessimisticMarginMinutes, -12);
+  assert.equal(evaluation.level, 'CRITICAL');
   const other = await api.create(input({ trainBDate: '2026-12-18' }), signal);
   const result = await api.risk(other, signal);
   assert.equal(result.evaluation.level, 'UNKNOWN');
   assert.match(renderToStaticMarkup(createElement(Assessment, { journey: other, result })), /No complete simulation/);
+});
+
+test('only an observed missed connection ends checks; estimates retain cautious wording', async t => {
+  const transport = await handlerTransport();
+  let body: unknown;
+  t.mock.method(globalThis, 'fetch', (...args: Parameters<typeof transport>) =>
+    body ? Response.json(body) : transport(...args));
+  const j = await api.create(input(), signal);
+  const now = '2026-12-17T16:59:00+05:30';
+  const common = { sourceUpdatedAt: now, fetchedAt: now, label: 'SIMULATED', source: 'simulated' } as const;
+  for (const provenance of ['predicted', 'derived', 'observed'] as const) {
+    const evaluation = evaluate({
+      ...j, now,
+      trainA: { ...common, trainNumber: j.trainANumber, startDate: j.trainADate, calls: [
+        { stationCode: j.interchangeStation, arrival: { at: '2026-12-17T16:56:00+05:30', provenance } },
+      ] },
+      trainB: { ...common, trainNumber: j.trainBNumber, startDate: j.trainBDate, calls: [
+        { stationCode: j.interchangeStation, departure: { at: '2026-12-17T16:54:00+05:30', provenance: 'observed' } },
+      ] },
+    });
+    body = { journeyId: j.journeyId, evaluation, explanation: buildExplanation({ ...j, evaluation }) };
+    const result = await api.risk(j, signal);
+    assert.equal(result.evaluation.level, 'MISSED');
+    assert.equal(isConfirmedMiss(result.evaluation), provenance === 'observed');
+    const html = renderToStaticMarkup(createElement(Assessment, { journey: j, result }));
+    assert.match(html, provenance === 'observed' ? /2 min before your incoming train/ : /may have been missed/);
+    body = { journeyId: j.journeyId, evaluation: { ...evaluation, missedCertainty: undefined },
+      explanation: result.explanation };
+    await assert.rejects(api.risk(j, signal), /incomplete or inconsistent/);
+  }
 });
 
 test('mode or journey mixups, stale positive verdicts and incomplete payloads fail closed', async t => {
