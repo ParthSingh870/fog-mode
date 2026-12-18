@@ -11,6 +11,7 @@ import {
   AlternativesUpstreamError,
   type AlternativesProvider,
 } from './alternativesProviders';
+import { getJourneyAlternatives } from './alternativesService';
 import { createJourney } from './journeyService';
 import { TelegramOutboxSink } from './notificationSink';
 import { runOutboxOnce } from './outboxService';
@@ -754,5 +755,352 @@ describe('B2b Telegram inline View Alternatives button & callback flow', () => {
     });
     expect(providerCalls).toBe(1);
     expect(tg.callbackAnswers.at(-1)?.text).toContain('STOPPED_BY_USER');
+  });
+
+  it('rejects RESOLVED_MISSED Telegram alternatives callback with not-available message, zero provider calls, zero sendMessage, and unchanged budget', async () => {
+    const repos = createInMemoryRepos();
+    const nowIso = '2026-12-18T18:00:00+05:30';
+    await repos.budget.syncFromProvider({
+      cycleKey: '2026-12-14',
+      used: 18,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: nowIso,
+    });
+
+    const created = await createJourney(
+      {
+        trainANumber: '12367',
+        trainADate: '2026-12-18',
+        trainBNumber: '20801',
+        trainBDate: '2026-12-18',
+        interchangeStation: 'PNBE',
+        destinationStation: 'NDLS',
+        language: 'en',
+        dataMode: 'SIMULATED',
+      },
+      repos,
+      { nowIso }
+    );
+    await repos.journeys.bindTelegram(created.journeyId, '555099', nowIso);
+
+    await seedEvaluatedJourney(repos, {
+      journeyId: created.journeyId,
+      nowIso,
+      sourceUpdatedAt: '2026-12-18T17:58:00+05:30',
+      arrivalA: '2026-12-18T17:58:00+05:30',
+      departureB: '2026-12-18T17:50:00+05:30',
+      status: 'RESOLVED_MISSED',
+      alertState: {
+        confirmedLevel: 'MISSED',
+        pendingCount: 0,
+        lastFreshKey: 'k1',
+        reminders: 0,
+        episodeActive: false,
+        episodeId: 'ep_legacy',
+      },
+      lastRisk: {
+        ...makeSampleRiskEval({
+          nowIso,
+          arrivalA: '2026-12-18T17:58:00+05:30',
+          departureB: '2026-12-18T17:50:00+05:30',
+          level: 'MISSED',
+        }),
+        etaA: { at: '2026-12-18T17:58:00+05:30', provenance: 'observed' },
+        etdB: { at: '2026-12-18T17:50:00+05:30', provenance: 'observed' },
+      },
+    });
+
+    await seedSentTelegramNotification(repos, {
+      journeyId: created.journeyId,
+      level: 'MISSED',
+      alertKind: 'MISSED_CONFIRMED',
+      episode: 'ep_legacy',
+      telegramMessageId: 901,
+      nowIso,
+    });
+
+    let providerCalls = 0;
+    const provider: AlternativesProvider = {
+      label: 'SIMULATED',
+      async fetchCandidates() {
+        providerCalls += 1;
+        return { fetchedAt: nowIso, upstreamRequests: 0, candidates: [] };
+      },
+    };
+
+    const tg = new MockTelegramBotClient();
+    tg.updatesToReturn = [
+      {
+        update_id: 9001,
+        callback_query: {
+          id: 'cbq_legacy_missed',
+          from: { id: 555099 },
+          data: buildAlternativesCallbackData({
+            journeyId: created.journeyId,
+            episode: 'ep_legacy',
+            level: 'MISSED',
+          }),
+          message: { message_id: 901, chat: { id: 555099, type: 'private' } },
+        },
+      },
+    ];
+
+    await pollTelegramOnce({
+      repos,
+      telegram: tg,
+      nowIso: () => '2026-12-18T18:10:00+05:30',
+      alternativesDeps: { alternativesProviders: { SIMULATED: provider } },
+    });
+
+    expect(providerCalls).toBe(0);
+    expect(tg.sentMessages).toHaveLength(0);
+    expect(tg.callbackAnswers).toHaveLength(1);
+    expect(tg.callbackAnswers[0]!.text).toContain('UNSUPPORTED_LEGACY_STATUS');
+    expect(tg.callbackAnswers[0]!.text).not.toContain('Checking alternative trains');
+    const budgetAfter = await repos.budget.get('2026-12-14');
+    expect(budgetAfter.used).toBe(18);
+    expect(budgetAfter.internalUsed).toBe(18);
+  });
+
+  it('maintains status-eligibility parity between Telegram callback and GET /journeys/:id/alternatives across all statuses', async () => {
+    const closureIso = '2026-12-18T18:00:00+05:30';
+    const cases: Array<{
+      name: string;
+      status: JourneyStatus;
+      checkNowIso: string;
+      alertLevel: 'CRITICAL' | 'MISSED';
+      alertKind: 'ESCALATION' | 'MISSED_CONFIRMED';
+      episodeActive: boolean;
+      expectProceed: boolean;
+    }> = [
+      {
+        name: 'ACTIVE (matching active episode)',
+        status: 'ACTIVE',
+        checkNowIso: '2026-12-18T18:10:00+05:30',
+        alertLevel: 'CRITICAL',
+        alertKind: 'ESCALATION',
+        episodeActive: true,
+        expectProceed: true,
+      },
+      {
+        name: 'RESOLVED_MISSED_CONFIRMED (inside 180m window)',
+        status: 'RESOLVED_MISSED_CONFIRMED',
+        checkNowIso: '2026-12-18T18:30:00+05:30',
+        alertLevel: 'MISSED',
+        alertKind: 'MISSED_CONFIRMED',
+        episodeActive: false,
+        expectProceed: true,
+      },
+      {
+        name: 'RESOLVED_MISSED_CONFIRMED (outside 180m window)',
+        status: 'RESOLVED_MISSED_CONFIRMED',
+        checkNowIso: '2026-12-18T21:00:01+05:30',
+        alertLevel: 'MISSED',
+        alertKind: 'MISSED_CONFIRMED',
+        episodeActive: false,
+        expectProceed: false,
+      },
+      {
+        name: 'RESOLVED_MISSED (legacy)',
+        status: 'RESOLVED_MISSED',
+        checkNowIso: '2026-12-18T18:10:00+05:30',
+        alertLevel: 'MISSED',
+        alertKind: 'MISSED_CONFIRMED',
+        episodeActive: false,
+        expectProceed: false,
+      },
+      {
+        name: 'STOPPED',
+        status: 'STOPPED',
+        checkNowIso: '2026-12-18T18:10:00+05:30',
+        alertLevel: 'CRITICAL',
+        alertKind: 'ESCALATION',
+        episodeActive: true,
+        expectProceed: false,
+      },
+      {
+        name: 'STOPPED_BY_USER',
+        status: 'STOPPED_BY_USER',
+        checkNowIso: '2026-12-18T18:10:00+05:30',
+        alertLevel: 'CRITICAL',
+        alertKind: 'ESCALATION',
+        episodeActive: true,
+        expectProceed: false,
+      },
+      {
+        name: 'COMPLETED_OUTCOME_UNKNOWN',
+        status: 'COMPLETED_OUTCOME_UNKNOWN',
+        checkNowIso: '2026-12-18T18:10:00+05:30',
+        alertLevel: 'CRITICAL',
+        alertKind: 'ESCALATION',
+        episodeActive: false,
+        expectProceed: false,
+      },
+      {
+        name: 'RESOLVED_MADE',
+        status: 'RESOLVED_MADE',
+        checkNowIso: '2026-12-18T18:10:00+05:30',
+        alertLevel: 'CRITICAL',
+        alertKind: 'ESCALATION',
+        episodeActive: false,
+        expectProceed: false,
+      },
+      {
+        name: 'unknown status string',
+        status: 'UNEXPECTED_FUTURE_STATUS' as JourneyStatus,
+        checkNowIso: '2026-12-18T18:10:00+05:30',
+        alertLevel: 'CRITICAL',
+        alertKind: 'ESCALATION',
+        episodeActive: true,
+        expectProceed: false,
+      },
+    ];
+
+    for (let idx = 0; idx < cases.length; idx++) {
+      const c = cases[idx]!;
+      const repos = createInMemoryRepos();
+      const created = await createJourney(
+        {
+          trainANumber: '12367',
+          trainADate: '2026-12-18',
+          trainBNumber: '20801',
+          trainBDate: '2026-12-18',
+          interchangeStation: 'PNBE',
+          destinationStation: 'NDLS',
+          language: 'en',
+          dataMode: 'SIMULATED',
+        },
+        repos,
+        { nowIso: '2026-12-18T17:00:00+05:30' }
+      );
+      const chatId = String(560000 + idx);
+      await repos.journeys.bindTelegram(created.journeyId, chatId, '2026-12-18T17:01:00+05:30');
+
+      const isMissedCase = c.alertLevel === 'MISSED';
+      await seedEvaluatedJourney(repos, {
+        journeyId: created.journeyId,
+        nowIso: closureIso,
+        sourceUpdatedAt: '2026-12-18T18:09:00+05:30',
+        arrivalA: isMissedCase ? '2026-12-18T17:58:00+05:30' : '2026-12-18T18:30:00+05:30',
+        departureB: isMissedCase ? '2026-12-18T17:50:00+05:30' : '2026-12-18T18:45:00+05:30',
+        status: c.status,
+        alertState: {
+          confirmedLevel: c.alertLevel,
+          pendingCount: 0,
+          lastFreshKey: 'k1',
+          reminders: 0,
+          episodeActive: c.episodeActive,
+          episodeId: 'ep_parity',
+        },
+        lastRisk: {
+          ...makeSampleRiskEval({
+            nowIso: closureIso,
+            arrivalA: isMissedCase ? '2026-12-18T17:58:00+05:30' : '2026-12-18T18:30:00+05:30',
+            departureB: isMissedCase ? '2026-12-18T17:50:00+05:30' : '2026-12-18T18:45:00+05:30',
+            level: c.alertLevel,
+            ...(c.status === 'RESOLVED_MISSED_CONFIRMED' ? { missedCertainty: 'CONFIRMED' } : {}),
+          }),
+          ...(isMissedCase
+            ? {
+                etaA: { at: '2026-12-18T17:58:00+05:30', provenance: 'observed' as const },
+                etdB: { at: '2026-12-18T17:50:00+05:30', provenance: 'observed' as const },
+              }
+            : {}),
+        },
+      });
+
+      await seedSentTelegramNotification(repos, {
+        journeyId: created.journeyId,
+        level: c.alertLevel,
+        alertKind: c.alertKind,
+        episode: 'ep_parity',
+        telegramMessageId: 500 + idx,
+        nowIso: closureIso,
+      });
+
+      let tgProviderCalls = 0;
+      const tgProvider: AlternativesProvider = {
+        label: 'SIMULATED',
+        async fetchCandidates() {
+          tgProviderCalls += 1;
+          return {
+            fetchedAt: c.checkNowIso,
+            upstreamRequests: 0,
+            candidates: [
+              {
+                trainNumber: '12309',
+                departureAt: '2026-12-18T20:00:00+05:30',
+                departureProvenance: 'predicted',
+                fromStation: 'PNBE',
+                toStation: 'NDLS',
+                boardingDate: '2026-12-18',
+                dataLabel: 'SIMULATED',
+              },
+            ],
+          };
+        },
+      };
+
+      let apiProviderCalls = 0;
+      const apiProvider: AlternativesProvider = {
+        label: 'SIMULATED',
+        async fetchCandidates() {
+          apiProviderCalls += 1;
+          return {
+            fetchedAt: c.checkNowIso,
+            upstreamRequests: 0,
+            candidates: [
+              {
+                trainNumber: '12309',
+                departureAt: '2026-12-18T20:00:00+05:30',
+                departureProvenance: 'predicted',
+                fromStation: 'PNBE',
+                toStation: 'NDLS',
+                boardingDate: '2026-12-18',
+                dataLabel: 'SIMULATED',
+              },
+            ],
+          };
+        },
+      };
+
+      const storedJourney = (await repos.journeys.getById(created.journeyId))!;
+      const apiRes = await getJourneyAlternatives(storedJourney, repos, {
+        nowIso: c.checkNowIso,
+        alternativesProviders: { SIMULATED: apiProvider },
+      });
+
+      const tg = new MockTelegramBotClient();
+      tg.updatesToReturn = [
+        {
+          update_id: 9500 + idx,
+          callback_query: {
+            id: `cbq_parity_${idx}`,
+            from: { id: Number(chatId) },
+            data: buildAlternativesCallbackData({
+              journeyId: created.journeyId,
+              episode: 'ep_parity',
+              level: c.alertLevel,
+            }),
+            message: { message_id: 500 + idx, chat: { id: Number(chatId), type: 'private' } },
+          },
+        },
+      ];
+
+      await pollTelegramOnce({
+        repos,
+        telegram: tg,
+        nowIso: () => c.checkNowIso,
+        alternativesDeps: { alternativesProviders: { SIMULATED: tgProvider } },
+      });
+
+      const apiEligible = apiRes.availability !== 'NOT_ELIGIBLE';
+      const tgProceeded = tgProviderCalls > 0;
+      expect(apiEligible, c.name).toBe(c.expectProceed);
+      expect(tgProceeded, c.name).toBe(apiEligible);
+      expect(apiProviderCalls > 0, c.name).toBe(c.expectProceed);
+      expect(tg.sentMessages.length > 0, c.name).toBe(c.expectProceed);
+    }
   });
 });

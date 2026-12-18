@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { SEAT_DISCLAIMER } from '../../shared/engine';
-import type { DataLabel, Journey, TrainSnapshot } from '../../shared/types';
+import type { DataLabel, Journey, JourneyStatus, TrainSnapshot } from '../../shared/types';
 import { createInMemoryRepos } from '../repositories/inMemoryRepo';
 import {
   AlternativesBudgetProtectedError,
@@ -122,7 +122,96 @@ describe('backend/services/alternativesService', () => {
     const missedSimple = makeJourney({ status: 'RESOLVED_MISSED', lastCheckedAt: closedAt });
     expect(
       evaluateAlternativesEligibility(missedSimple, '2026-12-18T17:59:00+05:30', 'demo')
-    ).toEqual({ eligible: true });
+    ).toEqual({ eligible: false, reasonCode: 'UNSUPPORTED_LEGACY_STATUS' });
+
+    const unknownStatus = makeJourney({
+      status: 'UNKNOWN_FUTURE_STATUS' as JourneyStatus,
+      lastCheckedAt: closedAt,
+    });
+    expect(
+      evaluateAlternativesEligibility(unknownStatus, '2026-12-18T17:59:00+05:30', 'demo')
+    ).toEqual({ eligible: false, reasonCode: 'UNSUPPORTED_LEGACY_STATUS' });
+  });
+
+  it('returns NOT_ELIGIBLE (UNSUPPORTED_LEGACY_STATUS) with generic message and zero provider calls for legacy RESOLVED_MISSED', async () => {
+    const repos = createInMemoryRepos();
+    const journey = makeJourney({ status: 'RESOLVED_MISSED', lastCheckedAt: NOW_ISO });
+    await repos.journeys.create(journey);
+
+    const fetchSpy = vi.fn();
+    const res = await getJourneyAlternatives(journey, repos, {
+      nowIso: NOW_ISO,
+      alternativesProviders: {
+        SIMULATED: { label: 'SIMULATED', fetchCandidates: fetchSpy },
+      },
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(res.availability).toBe('NOT_ELIGIBLE');
+    expect(res.reasonCode).toBe('UNSUPPORTED_LEGACY_STATUS');
+    expect(res.message.en).toBe(
+      'Alternative train recommendations are not available for this journey right now.'
+    );
+    expect(res.message.hinglish).toBe(
+      'Abhi is journey ke liye alternative train sujhav uplabdh nahi hain.'
+    );
+  });
+
+  it('rejects commitTickEvaluation on RESOLVED_MISSED_CONFIRMED journeys in InMemoryRepo without modifying lastCheckedAt', async () => {
+    const repos = createInMemoryRepos();
+    const closedAt = '2026-12-18T15:00:00+05:30';
+    const closedJourney = makeJourney({
+      status: 'RESOLVED_MISSED_CONFIRMED',
+      lastCheckedAt: closedAt,
+      updatedAt: closedAt,
+      leaseOwner: 'worker-1',
+      leaseToken: 'stale-or-active-token',
+      leaseExpiresAt: '2026-12-18T15:05:00.000Z',
+    });
+    await repos.journeys.create(closedJourney);
+
+    const commitRes = await repos.journeys.commitTickEvaluation({
+      journeyId: closedJourney.journeyId,
+      leaseToken: 'stale-or-active-token',
+      commitNowIso: '2026-12-18T15:01:00+05:30',
+      updates: {
+        alertState: closedJourney.alertState,
+        lastRisk: {
+          level: 'MISSED',
+          missedCertainty: 'CONFIRMED',
+          reasons: ['MISSED_CONFIRMED'],
+          dataLabel: 'SIMULATED',
+          evaluatedAt: '2026-12-18T15:01:00+05:30',
+          stale: false,
+        },
+        lastCheckedAt: '2026-12-18T15:01:00+05:30',
+        lastProcessedTickId: 'tick_2026-12-18T09:31',
+        lastTickScheduledAt: '2026-12-18T09:31:00.000Z',
+        nextCheckAt: '2026-12-18T15:06:00+05:30',
+        updatedAt: '2026-12-18T15:01:00+05:30',
+      },
+      riskEntry: {
+        journeyId: closedJourney.journeyId,
+        evaluatedAt: '2026-12-18T15:01:00+05:30',
+        evaluation: {
+          level: 'MISSED',
+          missedCertainty: 'CONFIRMED',
+          reasons: ['MISSED_CONFIRMED'],
+          dataLabel: 'SIMULATED',
+          evaluatedAt: '2026-12-18T15:01:00+05:30',
+          stale: false,
+        },
+        decisionReason: 'TEST',
+        notified: false,
+      },
+      riskTtlEpochSeconds: Math.floor(Date.parse('2026-12-18T15:01:00+05:30') / 1000) + 3600,
+      tickId: 'tick_2026-12-18T09:31',
+      tickScheduledAtIso: '2026-12-18T09:31:00.000Z',
+      tickTtlEpochSeconds: Math.floor(Date.parse('2026-12-18T15:01:00+05:30') / 1000) + 3600,
+    });
+
+    expect(commitRes.committed).toBe(false);
+    const reloaded = await repos.journeys.getById(closedJourney.journeyId);
+    expect(reloaded?.lastCheckedAt).toBe(closedAt);
   });
 
   it('returns UPSTREAM_UNAVAILABLE with zero provider calls when risk snapshot is stale', async () => {

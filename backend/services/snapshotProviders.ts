@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { ENGINE_CONFIG } from '../../shared/engine/config';
 import {
@@ -11,6 +11,7 @@ import {
 } from '../../shared/types';
 import { resolveBudgetCycleKey } from '../repositories/timeUtils';
 import { normaliseRailRadarResponse, toIstIso } from './normaliser';
+import { resolveContainedPrivateSamplePath } from './privateSamplePath';
 
 export interface SnapshotProvider {
   readonly label: DataLabel;
@@ -66,8 +67,8 @@ export class RecordedProvider implements SnapshotProvider {
   ): Promise<TrainSnapshot | null> {
     const cleanTrain = trainNumber.trim();
     const cleanDate = startDate.trim();
-    const candidate = path.join(this.samplesDir, `${cleanTrain}_${cleanDate}.json`);
-    if (!existsSync(candidate)) return null;
+    const candidate = resolveContainedPrivateSamplePath(this.samplesDir, cleanTrain, cleanDate);
+    if (!candidate) return null;
 
     const raw = JSON.parse(readFileSync(candidate, 'utf8')) as unknown;
     return normaliseRailRadarResponse(raw, {

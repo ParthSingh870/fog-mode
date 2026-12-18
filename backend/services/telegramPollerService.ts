@@ -651,6 +651,12 @@ async function handleAlternativesCallback(params: {
       });
       return;
     }
+  } else {
+    await telegram.answerCallbackQuery({
+      callbackQueryId: cb.id,
+      text: 'Alternative train recommendations are not available for this journey right now.',
+    });
+    return;
   }
 
   // Answer callback promptly BEFORE potentially slow provider work
