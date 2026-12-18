@@ -75,7 +75,9 @@ Duplicate update preserves the source timestamps. Stale feed skips new receipts 
 
 ## Offline benchmark and historical inputs
 
-From the repository root run `npm.cmd run backtest --prefix frontend` or `npm.cmd run backtest`. Both regenerate [Markdown](./backtest/results.md) and [JSON](./backtest/results.json) for the original eight synthetic cases through the same [runner](../backtest/run.ts).
+From the repository root run `npm.cmd run backtest --prefix frontend` or `npm.cmd run backtest`. Both regenerate [Markdown](./backtest/results.md) and [JSON](./backtest/results.json) for the original eight synthetic cases using the same [frontend runner](./dev/backtest/run.ts). The root command delegates through a [wrapper](../backtest/run.ts).
+
+Read the [benchmark guide](../docs/backtesting.md) for the cutoffs, excluded runs and the trade-off between immediate warnings and confirmed notification decisions. The featured Patna journey is not part of the scored benchmark.
 
 See [Replay methodology](../docs/replay.md) for the station fixture contract, as-of rules, outcome scoring and permissions.
 
