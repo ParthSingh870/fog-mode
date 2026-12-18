@@ -21,7 +21,7 @@ async function setup(t: TestContext) {
     paths.push(pathname);
     const headers = new Headers(init.headers);
     if (token) assert.ok(!url.includes(token) && !String(init.body).includes(token));
-    if (pathname === '/journeys' || pathname.endsWith('/risk') || pathname === '/health')
+    if (pathname === '/journeys' || /^\/journeys\/[^/]+(\/(risk|history))?$/.test(pathname) || pathname === '/health')
       assert.ok(!headers.has('authorization'));
     else assert.ok(headers.get('authorization') === 'Bearer ' + token);
     const result = await handle({ path: pathname, httpMethod: init.method,

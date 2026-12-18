@@ -4,7 +4,7 @@ import {
   MapPin, PersonStanding, RotateCcw, Route, TrainFront, UsersRound, type LucideIcon,
 } from 'lucide-react';
 import { PROFILE_MINUTES, type DataLabel, type ProfilePreset } from '../../shared/types';
-import { demo, prepare, stationName, type Errors, type FormValues } from './journey';
+import { continuousDemo, demo, prepare, stationName, type Errors, type FormValues } from './journey';
 import type { CreateJourneyInput } from '../../backend/services/journeyService';
 
 const options: [ProfilePreset, string, LucideIcon][] = [
@@ -77,7 +77,7 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
         <div className="section-title">
           <Route aria-hidden /><h2 id="trains">Journey details</h2>
           {simulated && <button type="button" disabled={pending} className="text-action ml-auto"
-            onClick={() => { update(demo); setErrors({}); }}>
+            onClick={() => { update(continuous ? continuousDemo() : demo); setErrors({}); }}>
             <RotateCcw size={15} aria-hidden /> Reset demo
           </button>}
         </div>
@@ -121,7 +121,7 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
       </section>
     </form>
     <p className="mode-note">
-      {simulated && continuous ? 'SIMULATED · Continuous checks need a running simulation worker. No live railway data.' :
+      {simulated && continuous ? 'SIMULATED · Follow both trains through six accelerated checks. No live railway data.' :
         simulated ? 'SIMULATED · Fixed demo for 99201 → 99202 at PNBE on 17 Dec 2026. Other journeys may have no data.' :
         mode === 'RECORDED' ? 'RECORDED · Historical observations only, not live predictions.' :
         'LIVE · Results depend on available railway updates.'}

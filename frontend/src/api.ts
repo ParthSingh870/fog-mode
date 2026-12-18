@@ -1,5 +1,6 @@
 import type {
   CreateJourneyInput, JourneyRiskResult, PublicJourneySummary,
+  PublicJourneyDetailResult, PublicJourneyHistoryResult,
   createJourney, createTelegramBindingLink, listJourneyNotifications, acknowledgeJourney, stopJourney,
 } from '../../backend/services/journeyService';
 import type { DataLabel, JourneyStatus, RiskEvaluation, TimePoint } from '../../shared/types';
@@ -8,8 +9,8 @@ export type { PublicJourneySummary, JourneyRiskResult };
 
 export class ApiError extends Error {}
 export type HistoryPage = Awaited<ReturnType<typeof listJourneyNotifications>>;
-type Created = Awaited<ReturnType<typeof createJourney>> & { mock?: boolean };
-type Binding = Awaited<ReturnType<typeof createTelegramBindingLink>> & { mock?: boolean };
+type Created = Awaited<ReturnType<typeof createJourney>>;
+type Binding = Awaited<ReturnType<typeof createTelegramBindingLink>>;
 
 export const lifecycle: Record<JourneyStatus, string> = {
   ACTIVE: 'Active', STOPPED: 'Stopped', STOPPED_BY_USER: 'Stopped by you',
@@ -103,7 +104,12 @@ export function journeyApi(base: string, timeout = 10_000) {
       });
       if (!response.ok) {
         if (response.status === 401) throw new ApiError('Journey access expired or invalid. Check your session.');
-        if (response.status === 400) throw new ApiError(token ? 'Action unavailable. Refresh the journey and try again.' : 'Check your train details, dates and transfer time.');
+        if (response.status === 400) {
+          const body = await response.json().catch(() => null);
+          if (token) throw new ApiError('Action unavailable. Refresh the journey and try again.');
+          if (body?.error?.code === 'INVALID_ACTION') throw new ApiError('The service does not support this journey mode. Check the selected API.');
+          throw new ApiError('Check both train numbers, origin dates, interchange code and transfer time (1–240 minutes).');
+        }
         if (response.status === 404) throw new ApiError('Journey or service not found. Check your connection to the service.');
         throw new ApiError('The journey service is unavailable. Please try again shortly.');
       }
@@ -159,6 +165,38 @@ export function journeyApi(base: string, timeout = 10_000) {
         } : undefined });
       return j;
     },
+    isMock(j: PublicJourneySummary) { return sessions.get(j)?.mock === true; },
+    async summary(j: PublicJourneySummary, signal: AbortSignal) {
+      const detail = await request<PublicJourneyDetailResult>('/journeys/' + encodeURIComponent(j.journeyId), signal);
+      const current = detail?.journey;
+      if (!current || current.journeyId !== j.journeyId || current.dataMode !== j.dataMode ||
+          current.profilePreset !== j.profilePreset || current.requiredTransferMinutes !== j.requiredTransferMinutes ||
+          current.interchangeStation !== j.interchangeStation || typeof current.telegramLinked !== 'boolean' ||
+          current.trainANumber !== j.trainANumber || current.trainBNumber !== j.trainBNumber ||
+          current.trainADate !== j.trainADate || current.trainBDate !== j.trainBDate ||
+          !Object.hasOwn(lifecycle, current.status) || detail.lifecycle?.status !== current.status ||
+          !levels.includes(detail.lifecycle.confirmedLevel) ||
+          [detail.trainASummary, detail.trainBSummary].some((train, i) =>
+            train?.label !== j.dataMode || train.trainNumber !== (i ? j.trainBNumber : j.trainANumber) ||
+            train.startDate !== (i ? j.trainBDate : j.trainADate) ||
+            (train.interchangeCall && train.interchangeCall.stationCode !== j.interchangeStation)))
+        throw new ApiError(invalid);
+      verifyRisk({ ...detail.currentRisk, journeyId: current.journeyId }, j);
+      return detail;
+    },
+    async transitions(j: PublicJourneySummary, signal: AbortSignal) {
+      const page = await request<PublicJourneyHistoryResult>(
+        '/journeys/' + encodeURIComponent(j.journeyId) + '/history?limit=100', signal);
+      if (page?.journeyId !== j.journeyId || page.dataMode !== j.dataMode ||
+          !Object.hasOwn(lifecycle, page.status) || !Array.isArray(page.history) ||
+          page.history.some(row => !row || !timestamp(row.evaluatedAt) || row.dataLabel !== j.dataMode ||
+            !levels.includes(row.level) || typeof row.stale !== 'boolean' || typeof row.decisionReason !== 'string' ||
+            !['NONE', 'INTENT_TRIGGERED'].includes(row.alertDecision) ||
+            !['NONE','FAILED','PERSISTED_CLAIMED','ALREADY_EXISTS'].includes(row.notificationIntentStatus)))
+        throw new ApiError(invalid);
+      page.history.sort((a,b) => Date.parse(a.evaluatedAt) - Date.parse(b.evaluatedAt));
+      return page;
+    },
     async history(j: PublicJourneySummary, signal: AbortSignal, cursor?: string) {
       const page = await protectedRequest<HistoryPage>(j, 'notifications' +
         (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''), signal);
@@ -167,9 +205,11 @@ export function journeyApi(base: string, timeout = 10_000) {
           page.notifications.some(n => !n || !levels.includes(n.level) || !timestamp(n.createdAt) ||
             !['DASHBOARD','TELEGRAM'].includes(n.channel) ||
             !['SENT','ACKED','CLAIMED','PENDING','FAILED','SUPPRESSED','PERMANENT_FAILED'].includes(n.status)) ||
-          page.dashboardNotifications.some(n => !n || n.journeyId !== j.journeyId ||
+          page.dashboardNotifications.some(n => !n || n.journeyId !== j.journeyId || n.channel !== 'DASHBOARD' ||
+            typeof n.messageText !== 'string' || n.messageText.includes(session(j).token) ||
+            /Bearer\s|\?start=|\?token=/i.test(n.messageText) ||
             !levels.includes(n.level) || !timestamp(n.availableAt)) ||
-          (page.ack && (page.ack.journeyId !== j.journeyId || !timestamp(page.ack.ackedAt))) ||
+          (page.ack && (page.ack.journeyId !== j.journeyId || !levels.includes(page.ack.ackedLevel) || !timestamp(page.ack.ackedAt))) ||
           (page.nextCursor !== undefined && typeof page.nextCursor !== 'string')) throw new ApiError(invalid);
       return page;
     },
@@ -182,14 +222,15 @@ export function journeyApi(base: string, timeout = 10_000) {
     },
     async stop(j: PublicJourneySummary, signal: AbortSignal) {
       const result = await protectedRequest<Awaited<ReturnType<typeof stopJourney>>>(j, 'stop', signal, {});
-      if (!Object.hasOwn(lifecycle, result.status) || result.status === 'ACTIVE') throw new ApiError(invalid);
+      if (!Object.hasOwn(lifecycle, result.status) || result.status === 'ACTIVE' ||
+          result.stopped !== ['STOPPED','STOPPED_BY_USER'].includes(result.status)) throw new ApiError(invalid);
       return result.status;
     },
     async telegram(j: PublicJourneySummary, signal: AbortSignal) {
       const privateData = session(j);
       const initial = privateData.binding;
       privateData.binding = undefined;
-      const binding = initial && Date.parse(initial.expiresAt) > Date.now() ? initial :
+      const binding = initial && (privateData.mock || Date.parse(initial.expiresAt) > Date.now()) ? initial :
         await protectedRequest<Binding>(j, 'telegram/link', signal, {});
       const { telegramDeepLink, expiresAt, expiresInSeconds } = binding;
       const mock = privateData.mock || binding.mock === true;
@@ -197,9 +238,9 @@ export function journeyApi(base: string, timeout = 10_000) {
           typeof telegramDeepLink !== 'string' || telegramDeepLink.includes(privateData.token) ||
           (!mock && !/^https:\/\/t\.me\/[a-zA-Z0-9_]+\?start=[a-zA-Z0-9_-]+$/.test(telegramDeepLink)))
         throw new ApiError(invalid);
-      const deadline = Math.min(Date.parse(expiresAt), Date.now() + expiresInSeconds * 1000);
-      if (deadline <= Date.now()) throw new ApiError('Link expired. Request a new one.');
-      return { mock, deadline, open() {
+      const deadline = mock ? Date.parse(expiresAt) : Math.min(Date.parse(expiresAt), Date.now() + expiresInSeconds * 1000);
+      if (!mock && deadline <= Date.now()) throw new ApiError('Link expired. Request a new one.');
+      return { mock, deadline, expiresAt, expiresInSeconds, open() {
         if (!mock && !signal.aborted && Date.now() < deadline)
           window.open(telegramDeepLink, '_blank', 'noopener,noreferrer');
       } };

@@ -78,6 +78,11 @@ input[aria-invalid=true] { border-color: #b33122; }
 .empty h1, .monitor h1 { font-size: 30px; }
 .empty p, .details p { color: var(--muted); margin-top: 9px; }
 .monitor { max-width: 800px; display: grid; gap: 18px; }
+.monitor > * { min-width: 0; overflow-wrap: anywhere; }
+.risk-log li { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 14px; }
+.risk-log strong { display: inline-flex; align-items: center; gap: 6px; border-radius: 8px; padding: 5px 10px; font-size: 14px; }
+.risk-log time { display: block; font-size: 13px; color: var(--muted); margin-bottom: 5px; }
+.risk-log p { margin-top: 5px; }
 .monitor .small, .details h2 span { font-size: 14px; font-weight: 550; letter-spacing: 0; }
 .verdict { background: #edf3fa; color: #234868; border-color: #c6d9ed; }
 .SAFE { color: #07574b; background: #e1f4ec; border-color: #b4e0d2; }

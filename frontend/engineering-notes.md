@@ -1,6 +1,13 @@
 # Frontend engineering notes
 
-## M5 — integration (supersedes M1 request and token notes)
+## M5B — B1 continuous integration (supersedes earlier monitoring notes)
+
+- [Startup](./README.md#continuous-simulated-monitoring-m5b) uses the real loopback B1 service. Continuous SIMULATED reads run four seconds after each completed batch. Fixed simulation never polls. The demo clock comes from server evaluations; browser time is used for the initial IST date, not train freshness. The internal pause flag is not public. Six checks are explanatory copy, never a client termination condition.
+- [Monitor reads](./src/monitoring.ts) keep the complete risk response together. If summary and risk refer to different assessments the policy label is withheld. Older risk reads cannot override newer evaluations. History is the latest 100 public evaluations; intent is not delivery. Only protected records supply dashboard text and acknowledgments. The stop action pauses polling and requires a terminal response. One final read refreshes both histories.
+- Privacy coordination for Parth: summary, risk and transition history (including routing, lifecycle, linkage and decision metadata) are readable by journey ID without a token. Review authorization and CORS before public deployment. Avoid seeded CLI output in recordings because the backend can print a seed token. The UI retains credentials only in memory; no reload recovery endpoint exists. Mock bindings preserve simulated expiry and never launch a bot.
+- No alternatives route in B1. No live railway or actual Telegram delivery verification.
+
+## M5A (historical)
 
 - The current [router](../backend/handlers/api.ts) implements health, creation, risk, notifications, acknowledgment, stop and Telegram link renewal. The latter four require header authentication. No journey-detail, risk-history, alternatives, station or train search route exists yet. PNBE is named from the documented example. No station search is implied.
 - [Client](./src/api.ts): the one-time token stays in a private in-memory map keyed by the original summary. No storage, query credentials, raw error text or automatic POST retries. The server has no session recovery route. A lost response can leave a created journey; coordinate idempotency with Parth. Only a passenger click can open a validated Telegram link, with a separate expiring binding code, not journey credentials. Creation uses telegramLinkExpiresAt; renewal uses expiresAt and expiresInSeconds. No polling endpoint confirms binding. Mock links never open.

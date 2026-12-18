@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, FlaskConical, History, Radio, Route, TrainFront } from 'lucide-react';
 import { ApiError, continuousMode, describeError, journeyApi, readMode, type PublicJourneySummary } from './api';
-import { blank, demo } from './journey';
+import { blank, continuousDemo, demo } from './journey';
 import { Setup } from './Setup';
 import { Monitor } from './Monitor';
 import { Replay } from './replay/Replay';
@@ -20,7 +20,7 @@ const currentPage = () => pages.find(([id]) => location.hash === '#' + id)?.[0] 
 function App({ mode, continuous }: { mode: PublicJourneySummary['dataMode']; continuous: boolean }) {
   const [active, setActive] = useState(false);
   const [page, setPage] = useState(currentPage);
-  const [values, setValues] = useState(mode === 'SIMULATED' ? demo : blank);
+  const [values, setValues] = useState(() => mode === 'SIMULATED' ? continuous ? continuousDemo() : demo : blank);
   const [journey, setJourney] = useState<PublicJourneySummary>();
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState('');
@@ -81,6 +81,7 @@ function App({ mode, continuous }: { mode: PublicJourneySummary['dataMode']; con
         journey ? <Monitor key={journey.journeyId} journey={journey} api={api} continuous={continuous} onActive={setActive} /> :
           <div className="panel empty">
             <TrainFront aria-hidden /><h1>No journey selected</h1><p>Set up your two trains to check the connection.</p>
+            {continuous && <p>Reloading clears this tab’s controls. It does not stop an existing journey on the server.</p>}
             <a className="primary" href="#setup">Go to setup</a>
           </div>}
     </main>

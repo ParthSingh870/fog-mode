@@ -23,6 +23,11 @@ export const demo: FormValues = {
 
 export type Errors = Partial<Record<keyof FormValues, string>>;
 
+export function continuousDemo(now = new Date()): FormValues {
+  const today = new Date(now.getTime() + 330 * 60_000).toISOString().slice(0, 10);
+  return { ...demo, trainADate: today, trainBDate: today };
+}
+
 export const stationName = (code: string) => code === 'PNBE' ? 'Patna Junction (PNBE)' : code;
 
 function validDate(value: string) {

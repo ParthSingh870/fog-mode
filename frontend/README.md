@@ -30,18 +30,32 @@ Open [Fog Mode](http://127.0.0.1:5173/). Vite proxies `/api/` to the local demo 
 
 Setup validates numbers, origin dates and station codes. Monitor displays the assessment, suggested action, timing provenance, update ages and explanation.
 
-## Continuous API mode (M5)
+## Continuous SIMULATED monitoring (M5B)
 
-Port 3001 has an API but no integrated simulation worker in this checkout. In a separate terminal at the root, use `npm.cmd run api:dev` with the default in-memory demo configuration. In a **new** PowerShell window at the root:
+Use two PowerShell windows. Stop other servers occupying ports 3001 and 5173 first. No Docker, credentials, private data, seed or environment file required.
+
+Terminal 1 — B1 backend with its own simulation worker:
 
 ```powershell
+Set-Location C:\Users\niles\fog-mode
+npm.cmd run dev:stack
+```
+
+Terminal 2 — continuous frontend:
+
+```powershell
+Set-Location C:\Users\niles\fog-mode
 $env:VITE_API_URL='http://127.0.0.1:3001'
 $env:VITE_DATA_MODE='SIMULATED'
 $env:VITE_MONITORING='continuous'
 npm.cmd --prefix frontend run dev
 ```
 
-Use **Start monitoring**. An empty API should show uncertainty, not synthetic progress. Check history, refresh and confirm **Stop monitoring**. **Got it** requires an eligible alert. Creating a Telegram link is not proof that the bot is running. Do not open real links in offline tests. Mock links never launch Telegram. Reloading loses the in-memory controls; stop before closing. Use a fresh shell to return to the fixed demo.
+Open [Setup](http://127.0.0.1:5173/#setup). Keep the current IST demo dates and Luggage, then select **Start monitoring**. Before the first worker tick the connection may be unknown. Over roughly 25 seconds, look for SAFE → WATCH → WATCH → AT_RISK → AT_RISK → CRITICAL in Risk history. The UI checks every four seconds after a completed batch; intermediate checks are read from backend history. Compare evaluated risk with confirmed alert level.
+
+Expect three dashboard alerts (WATCH, AT_RISK, CRITICAL). Check the mock Telegram notice; no bot opens. Select **Got it** on CRITICAL. The six-check demo holds its last evaluation but remains ACTIVE. Acknowledgment does not establish safety. Confirm **Stop monitoring**, inspect both histories, and return to Setup for a new journey.
+
+Reloading loses memory-only controls and does **not** stop the server journey. Stop before closing. Use Ctrl+C in both terminals and a fresh shell for the fixed demo on 3002. The API-only server is not the B1 worker; do not run both on 3001.
 
 LIVE uses continuous checks; RECORDED is a single retrospective assessment. Neither provisions data. Use HTTPS outside loopback and serve production over HTTPS.
 
@@ -59,7 +73,7 @@ Duplicate update preserves the source timestamps. Stale feed skips new receipts 
 
 ## Offline benchmark and historical inputs
 
-From the repository root run `npm.cmd run backtest --prefix frontend`. This regenerates [Markdown](./backtest/results.md) and [JSON](./backtest/results.json) for the original eight synthetic cases only. The optional [B1 entry point](../backtest/run.ts) delegates to that same runner. The root npm wrapper is not present in this checkout.
+From the repository root run `npm.cmd run backtest --prefix frontend` or `npm.cmd run backtest`. Both regenerate [Markdown](./backtest/results.md) and [JSON](./backtest/results.json) for the original eight synthetic cases through the same [runner](../backtest/run.ts).
 
 See [Replay methodology](../docs/replay.md) for the station fixture contract, as-of rules, outcome scoring and permissions.
 
