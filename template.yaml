@@ -62,6 +62,11 @@ Parameters:
     Description: Optional Telegram bot token injected securely at deploy time via SSM/Secrets Manager (never hardcoded)
 
 Globals:
+  Api:
+    Cors:
+      AllowMethods: "'GET,POST,OPTIONS'"
+      AllowHeaders: "'Content-Type,Authorization,X-Journey-Token'"
+      AllowOrigin: "'*'"
   Function:
     Runtime: nodejs22.x
     Timeout: 15
@@ -162,6 +167,16 @@ Resources:
           Properties:
             Path: /journeys
             Method: post
+        GetJourneySummary:
+          Type: Api
+          Properties:
+            Path: /journeys/{id}
+            Method: get
+        GetJourneyHistory:
+          Type: Api
+          Properties:
+            Path: /journeys/{id}/history
+            Method: get
         GetJourneyRisk:
           Type: Api
           Properties:

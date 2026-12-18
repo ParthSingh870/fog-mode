@@ -245,6 +245,7 @@ export function decide(input: DecideInput): PolicyDecision {
   const deadlineMs = computeMonitoringDeadlineMs(input, cfg);
   if (deadlineMs !== undefined && nowMs >= deadlineMs) {
     clearPendingCounts(next);
+    next.episodeActive = false;
     return {
       action: 'CLOSE_BY_DATA',
       shouldNotify: false,

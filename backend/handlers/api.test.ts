@@ -459,4 +459,234 @@ describe('backend/handlers/api (InMemoryRepo)', () => {
     expect(linkBody.expiresInSeconds).toBe(900);
     expect(linkBody.telegramDeepLink).not.toBe(created.telegramDeepLink);
   });
+
+  it('serves allowlisted summary and chronological history without leaking secrets, supports mock Telegram mode, and handles CORS preflight', async () => {
+    const repos = createInMemoryRepos();
+    const simNow = '2026-12-18T12:15:00+05:30';
+    const ttl = Math.floor(Date.now() / 1000) + 3600;
+
+    await repos.snapshots.put(
+      {
+        trainNumber: '12367',
+        startDate: '2026-12-18',
+        calls: [
+          {
+            stationCode: 'PNBE',
+            scheduledArrival: '2026-12-18T13:00:00+05:30',
+            arrival: { at: '2026-12-18T13:20:00+05:30', provenance: 'predicted' },
+          },
+        ],
+        sourceUpdatedAt: '2026-12-18T12:14:00+05:30',
+        fetchedAt: simNow,
+        label: 'SIMULATED',
+        source: 'simulated',
+      },
+      ttl
+    );
+    await repos.snapshots.put(
+      {
+        trainNumber: '20801',
+        startDate: '2026-12-18',
+        calls: [
+          {
+            stationCode: 'PNBE',
+            scheduledDeparture: '2026-12-18T14:00:00+05:30',
+            departure: { at: '2026-12-18T14:15:00+05:30', provenance: 'predicted' },
+          },
+        ],
+        sourceUpdatedAt: '2026-12-18T12:14:00+05:30',
+        fetchedAt: simNow,
+        label: 'SIMULATED',
+        source: 'simulated',
+      },
+      ttl
+    );
+
+    const handler = createApiHandler({
+      repos,
+      nowIso: () => simNow,
+      defaultDataMode: 'SIMULATED',
+      mockTelegramLink: true,
+    });
+
+    // 1. CORS OPTIONS preflight from Vite dev server
+    const corsRes = await handler({
+      httpMethod: 'OPTIONS',
+      path: '/journeys',
+      headers: {
+        origin: 'http://localhost:5173',
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'Authorization, X-Journey-Token, Content-Type',
+      },
+    });
+    expect(corsRes.statusCode).toBe(204);
+    expect(corsRes.headers['access-control-allow-origin']).toBe('*');
+    expect(corsRes.headers['access-control-allow-methods']).toContain('OPTIONS');
+    expect(corsRes.headers['access-control-allow-headers']).toContain('authorization');
+    expect(corsRes.headers['access-control-allow-headers']).toContain('x-journey-token');
+
+    // 2. Mock Telegram mode on POST /journeys and POST /journeys/:id/telegram/link
+    const createRes = await handler({
+      httpMethod: 'POST',
+      path: '/journeys',
+      body: JSON.stringify({
+        trainANumber: '12367',
+        trainADate: '2026-12-18',
+        trainBNumber: '20801',
+        trainBDate: '2026-12-18',
+        interchangeStation: 'PNBE',
+        profilePreset: 'luggage',
+      }),
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = JSON.parse(createRes.body) as {
+      journeyId: string;
+      token: string;
+      telegramDeepLink: string;
+      mock?: boolean;
+      journey: { dataMode: string };
+    };
+    expect(created.mock).toBe(true);
+    expect(created.journey.dataMode).toBe('SIMULATED');
+    expect(created.telegramDeepLink).toContain('mock_dev_link_not_active');
+
+    const linkRes = await handler({
+      httpMethod: 'POST',
+      path: `/journeys/${created.journeyId}/telegram/link`,
+      headers: { 'x-journey-token': created.token },
+    });
+    expect(linkRes.statusCode).toBe(200);
+    const linkBody = JSON.parse(linkRes.body) as {
+      journeyId: string;
+      telegramDeepLink: string;
+      expiresAt: string;
+      expiresInSeconds: number;
+      mock?: boolean;
+    };
+    expect(linkBody.mock).toBe(true);
+    expect(linkBody.expiresInSeconds).toBe(900);
+    expect(linkBody.telegramDeepLink).toContain('mock_dev_link_not_active');
+
+    // Attach sensitive internal fields in repos to verify public endpoints exclude ALL of them
+    await repos.journeys.bindTelegram(created.journeyId, '99887766', simNow);
+    await repos.risks.append(
+      {
+        journeyId: created.journeyId,
+        evaluatedAt: '2026-12-18T12:12:00+05:30',
+        tickId: 'secret-tick-2',
+        evaluation: {
+          level: 'WATCH',
+          marginMinutes: 15,
+          totalBufferMinutes: 7,
+          pessimisticMarginMinutes: 8,
+          reasons: ['WATCH_BUFFER_TIGHT'],
+          dataLabel: 'SIMULATED',
+          evaluatedAt: '2026-12-18T12:12:00+05:30',
+          stale: false,
+        },
+        decisionReason: 'WATCH_TWO_FRESH_CONFIRMATIONS',
+        alertDecision: 'INTENT_TRIGGERED',
+        notificationIntentStatus: 'PERSISTED_CLAIMED',
+        notified: false,
+      },
+      ttl
+    );
+    await repos.risks.append(
+      {
+        journeyId: created.journeyId,
+        evaluatedAt: '2026-12-18T12:10:00+05:30',
+        tickId: 'secret-tick-1',
+        evaluation: {
+          level: 'SAFE',
+          marginMinutes: 40,
+          totalBufferMinutes: 7,
+          pessimisticMarginMinutes: 33,
+          reasons: [],
+          dataLabel: 'SIMULATED',
+          evaluatedAt: '2026-12-18T12:10:00+05:30',
+          stale: false,
+        },
+        decisionReason: 'INITIAL_BASELINE_SAFE',
+        alertDecision: 'NONE',
+        notificationIntentStatus: 'NONE',
+        notified: false,
+      },
+      ttl
+    );
+    await repos.notifications.claim({
+      journeyId: created.journeyId,
+      level: 'WATCH',
+      episode: 'ep_1',
+      notificationKey: 'ESCALATION:ep_1:WATCH:1',
+      schemaVersion: 2,
+      alertKind: 'ESCALATION',
+      status: 'CLAIMED',
+      channel: 'DASHBOARD',
+      messageText: 'SECRET_PROTECTED_MESSAGE_TEXT',
+      claimToken: 'SECRET_CLAIM_TOKEN',
+      telegramMessageId: 771122,
+      lastError: 'SECRET_INTERNAL_ERROR',
+      createdAt: '2026-12-18T12:12:00+05:30',
+      retryCount: 1,
+    });
+    await repos.ack.putAck({
+      journeyId: created.journeyId,
+      ackedLevel: 'WATCH',
+      ackedEpisodeId: 'ep_1',
+      ackedNotificationKey: 'ESCALATION:ep_1:WATCH:1',
+      ackedAtIso: simNow,
+    });
+
+    // 3. GET /journeys/:id public summary + privacy checks
+    const summaryRes = await handler({
+      httpMethod: 'GET',
+      path: `/journeys/${created.journeyId}`,
+    });
+    expect(summaryRes.statusCode).toBe(200);
+    expect(summaryRes.body).not.toContain('99887766');
+    expect(summaryRes.body).not.toContain('tokenHash');
+    expect(summaryRes.body).not.toContain(created.token);
+    expect(summaryRes.body).not.toContain('SECRET_');
+    const summaryBody = JSON.parse(summaryRes.body) as {
+      journey: { journeyId: string; telegramLinked: boolean; dataMode: string };
+      lifecycle: { status: string };
+      currentRisk: { evaluation: { level: string } };
+      trainASummary: { label: string; ageMinutes: number; interchangeCall: { stationCode: string } };
+      trainBSummary: { label: string; ageMinutes: number; interchangeCall: { stationCode: string } };
+    };
+    expect(summaryBody.journey.journeyId).toBe(created.journeyId);
+    expect(summaryBody.journey.telegramLinked).toBe(true);
+    expect(summaryBody.lifecycle.status).toBe('ACTIVE');
+    expect(summaryBody.currentRisk.evaluation.level).toBe('WATCH');
+    expect(summaryBody.trainASummary.label).toBe('SIMULATED');
+    expect(summaryBody.trainASummary.ageMinutes).toBe(1);
+    expect(summaryBody.trainASummary.interchangeCall.stationCode).toBe('PNBE');
+
+    // 4. GET /journeys/:id/history chronological sorting + strict privacy
+    const histRes = await handler({
+      httpMethod: 'GET',
+      path: `/journeys/${created.journeyId}/history`,
+    });
+    expect(histRes.statusCode).toBe(200);
+    expect(histRes.body).not.toContain('SECRET_PROTECTED_MESSAGE_TEXT');
+    expect(histRes.body).not.toContain('SECRET_CLAIM_TOKEN');
+    expect(histRes.body).not.toContain('SECRET_INTERNAL_ERROR');
+    expect(histRes.body).not.toContain('771122');
+    expect(histRes.body).not.toContain('99887766');
+    expect(histRes.body).not.toContain('ackedAt');
+    expect(histRes.body).not.toContain('secret-tick');
+    const histBody = JSON.parse(histRes.body) as {
+      journeyId: string;
+      history: Array<{ evaluatedAt: string; level: string; decisionReason: string }>;
+      notifications: Array<{ level: string; status: string; channel: string }>;
+    };
+    expect(histBody.history.map((h) => h.level)).toEqual(['SAFE', 'WATCH']);
+    expect(histBody.history[0]!.decisionReason).toBe('INITIAL_BASELINE_SAFE');
+    expect(histBody.notifications).toHaveLength(1);
+    expect(histBody.notifications[0]!.status).toBe('CLAIMED');
+
+    // 5. Missing journey 404 on both endpoints
+    expect((await handler({ httpMethod: 'GET', path: '/journeys/jrn_none' })).statusCode).toBe(404);
+    expect((await handler({ httpMethod: 'GET', path: '/journeys/jrn_none/history' })).statusCode).toBe(404);
+  });
 });
