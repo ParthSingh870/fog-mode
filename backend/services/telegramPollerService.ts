@@ -654,7 +654,7 @@ async function handleAlternativesCallback(params: {
   } else {
     await telegram.answerCallbackQuery({
       callbackQueryId: cb.id,
-      text: `Unauthorized or unsupported journey status (${journey.status}) for alternatives.`,
+      text: 'Alternative train recommendations are not available for this journey right now.',
       showAlert: true,
     });
     return;

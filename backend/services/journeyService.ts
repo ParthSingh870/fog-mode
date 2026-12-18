@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -24,16 +24,23 @@ import {
 import type { RepoBundle } from '../repositories/inMemoryRepo';
 import { hashJourneyToken } from './authService';
 import { normaliseRailRadarResponse, toIstIso } from './normaliser';
+import { resolveContainedPrivateSamplePath } from './privateSamplePath';
 import { loadTelegramConfig } from './telegramConfig';
 
 export const CreateJourneyInputSchema = z
   .object({
-    trainANumber: z.string().trim().min(3).max(10),
+    trainANumber: z
+      .string()
+      .trim()
+      .regex(/^\d{3,10}$/, 'Train number must be 3 to 10 ASCII digits'),
     trainADate: z
       .string()
       .trim()
       .regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD date'),
-    trainBNumber: z.string().trim().min(3).max(10),
+    trainBNumber: z
+      .string()
+      .trim()
+      .regex(/^\d{3,10}$/, 'Train number must be 3 to 10 ASCII digits'),
     trainBDate: z
       .string()
       .trim()
@@ -304,8 +311,12 @@ function tryLoadLocalRecordedSample(
   privateSamplesDir?: string
 ): TrainSnapshot | null {
   const baseDir = privateSamplesDir ?? path.resolve(process.cwd(), 'backend/samples/private');
-  const candidate = path.join(baseDir, `${trainNumber}_${startDate}.json`);
-  if (!existsSync(candidate)) return null;
+  const candidate = resolveContainedPrivateSamplePath(
+    baseDir,
+    trainNumber.trim(),
+    startDate.trim()
+  );
+  if (!candidate) return null;
 
   const raw = JSON.parse(readFileSync(candidate, 'utf8')) as unknown;
   return normaliseRailRadarResponse(raw, {

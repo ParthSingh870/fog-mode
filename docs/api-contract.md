@@ -21,6 +21,30 @@ All handlers share identical Zod schemas, CORS headers (`GET,POST,OPTIONS`, `Con
 
 ---
 
+## Authorization model
+
+- **Unauthenticated creation (`POST /journeys`):** Documented separately from read endpoints — any caller who can reach the API can create a new journey without prior credentials, receiving a newly minted `journeyId` and a one-time secret `token` (stored server-side only as SHA-256 `tokenHash`). Journey creation never calls RailRadar or consumes RailRadar API budget.
+- **Identifiers vs. secrets:** `journeyId` (`"jrn_"` + 12 hex chars from `randomUUID()`, ~48 random bits) appears in URLs, client state, and Telegram callback data (`ack:` / `alt:`), so it is an identifier, not a secret.
+- **Header-only auth & CORS:** Protected endpoints require `Authorization: Bearer <token>` or `X-Journey-Token: <token>` (query-string `?token=` is rejected with `401`). CORS sets `Access-Control-Allow-Origin: *`; authentication is strictly header-only with no cookies.
+- **Allowlisted read DTOs & zero upstream reads:** `GET /journeys/:id`, `GET /journeys/:id/risk`, and `GET /journeys/:id/history` read stored state/snapshots only (plus optional non-`prod` local `RECORDED` fallback when explicitly enabled) and never call RailRadar or consume budget.
+
+Read endpoints are accessible to anyone who knows the journey ID; they expose itinerary and risk state but no credentials, chat identifiers or message text. Token-protected endpoints cover every mutation, notifications and alternatives.
+
+| Endpoint | Auth | What it exposes |
+|---|---|---|
+| `POST /journeys` | None (unauthenticated creation) | Mints `journeyId`, one-time secret `token`, 15m single-use `telegramDeepLink` (or dev mock link), and public `journey` summary; zero RailRadar calls or budget use. |
+| `GET /health` | None | Profile, storage mode, watchdog status, optional queue depth, and API budget counters. |
+| `GET /journeys/:id` | None (`journeyId` only) | Allowlisted `PublicJourneyDetailResult`: itinerary, `telegramLinked` boolean, lifecycle summary, `currentRisk`, and `trainASummary`/`trainBSummary` from stored snapshots. Excludes tokens, `tokenHash`, `telegramChatId`, `telegramMessageId`, binding codes, lease/claim tokens, `ack`, and `messageText`. |
+| `GET /journeys/:id/risk` | None (`journeyId` only) | `RiskEvaluation`, `TemplatedExplanation` (`en`/`hinglish`), and optional `retrospectiveNote` from stored snapshots only (no RailRadar calls or budget use). |
+| `GET /journeys/:id/history` | None (`journeyId` only) | Allowlisted chronological `history` and `notifications` decision summaries (`episode`, `level`, `alertKind`, `channel`, `status`, timestamps, `suppressedReason`). Excludes tokens, `tokenHash`, `telegramChatId`, `telegramMessageId`, `claimToken`, `tickId`, `lastError`, `ack`, and `messageText`. |
+| `GET /journeys/:id/alternatives` | Journey token (header-only) | Strictly read-only (`Cache-Control: private, no-store`). Ranked feasible backup trains, search `basis`, `counts`, and `seatDisclaimer` (`SIMULATED`/`RECORDED`/`LIVE` when enabled and budget-guarded). |
+| `POST /journeys/:id/acknowledge` | Journey token (header-only) | Records passenger acknowledgement in `SK=ACK` and returns updated `ack` state. |
+| `POST /journeys/:id/stop` | Journey token (header-only) | Idempotently transitions an `ACTIVE` journey to `STOPPED_BY_USER` and returns updated status. |
+| `GET /journeys/:id/notifications` | Journey token (header-only) | Paginated redacted outbox notifications (including `messageText`), `ack` state, and `dashboardNotifications`; strips `claimToken`, `tokenHash`, `telegramChatId`, `telegramMessageId`, and `lastError`. |
+| `POST /journeys/:id/telegram/link` | Journey token (header-only) | Generates a fresh 15-minute single-use Telegram binding deep link (or dev mock link) for an `ACTIVE` journey. |
+
+---
+
 ## Endpoints
 
 ### 1. `POST /journeys`
@@ -220,7 +244,7 @@ Return validated, ranked, explainable alternative trains departing `interchangeS
 |---|---|
 | `OK` | Validated options returned (`alternatives` sorted `SAFE > WATCH > AT_RISK`, then earliest arrival, max `5`). |
 | `NO_DESTINATION` | `destinationStation` omitted (`DESTINATION_MISSING`) or matches `interchangeStation` (`DESTINATION_EQUALS_INTERCHANGE`). Makes zero provider calls. |
-| `NOT_ELIGIBLE` | Stopped, `COMPLETED_OUTCOME_UNKNOWN`, `RESOLVED_MADE`, `prod` non-`LIVE` (`DATA_MODE_NOT_ALLOWED`), or `RESOLVED_MISSED*` past `180` min window (`TERMINAL_WINDOW_EXPIRED`). Zero provider calls. |
+| `NOT_ELIGIBLE` | Stopped, `COMPLETED_OUTCOME_UNKNOWN`, `RESOLVED_MADE`, `prod` non-`LIVE` (`DATA_MODE_NOT_ALLOWED`), `RESOLVED_MISSED_CONFIRMED` past `180` min window (`TERMINAL_WINDOW_EXPIRED`), or legacy `RESOLVED_MISSED` / unexpected status (`UNSUPPORTED_LEGACY_STATUS`, fail closed). Zero provider calls. |
 | `NO_TRAINS_FOUND` | Covered route search returned zero raw candidate trains (`counts.candidates === 0`). |
 | `NO_FEASIBLE_OPTIONS` | Provider returned candidates (`counts.candidates > 0`), but all were invalid, departed/cancelled, excluded, or negative raw margin (`listed === 0`). |
 | `BUDGET_PROTECTED` | Live quota reserve floor (`>= 150`) or unsynchronized budget blocks upstream lookup (`BUDGET_PROTECTED`). |
@@ -485,7 +509,7 @@ In credential-free `dev:stack` (`SIMULATED`) mode, preserves all response fields
 - `/stop` or `/stop <journeyId>` — stops monitoring the owned active journey (`STOPPED_BY_USER`), prompting for `<journeyId>` if multiple active journeys exist.
 - `/help` — lists available commands.
 - Inline `"Got it"` (`ack:<journeyId>:<episode>:<level>`) — verifies chat ownership, records `SK = ACK` via `acknowledgeJourney`, suppresses equal/lower repeats & CRITICAL reminders while keeping higher-severity alerts (`MISSED_CONFIRMED`) active.
-- Inline `"View Alternatives"` / `"Alternatives dekhein"` (`alt:<journeyId>:<episode>:<level>`) — verified against private chat ID, bound `telegramChatId`, `SENT` notification + matching `telegramMessageId`, active episode (or `RESOLVED_MISSED_CONFIRMED` within the 180-minute terminal window); invokes the shared cached `getJourneyAlternatives()` pipeline without changing ACK, alert state, or monitoring lifecycle, and replies with up to 3 ranked trains (with explicit IST date across midnight, transfer margin, provenance, data label, and seat disclaimer).
+- Inline `"View Alternatives"` / `"Alternatives dekhein"` (`alt:<journeyId>:<episode>:<level>`) — verified against private chat ID, bound `telegramChatId`, `SENT` notification + matching positive integer `telegramMessageId`, active episode (or `RESOLVED_MISSED_CONFIRMED` within the 180-minute terminal window with a confirmed `MISSED` alert; legacy `RESOLVED_MISSED` and all other statuses fail closed as `NOT_ELIGIBLE` (`UNSUPPORTED_LEGACY_STATUS`) before provider creation or lookup); invokes the shared cached `getJourneyAlternatives()` pipeline without changing ACK, alert state, or monitoring lifecycle, and replies with up to 3 ranked trains (with explicit IST date across midnight, transfer margin, provenance, data label, and seat disclaimer).
 
 ---
 

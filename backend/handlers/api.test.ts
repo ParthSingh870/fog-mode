@@ -1,5 +1,8 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { TrainSnapshot } from '../../shared/types';
+import type { Journey, TrainSnapshot } from '../../shared/types';
 import { createInMemoryRepos } from '../repositories/inMemoryRepo';
 import { createApiHandler } from './api';
 
@@ -1136,5 +1139,199 @@ describe('backend/handlers/api (InMemoryRepo)', () => {
       headers: { authorization: `Bearer ${created.token}` },
     });
     expect(riskRes.statusCode).toBe(200);
+  });
+
+  it('validates trainANumber and trainBNumber strictly as 3..10 ASCII digits while preserving trim and leading zeros', async () => {
+    const handler = createApiHandler({ repos: createInMemoryRepos() });
+    const invalidTrainNumbers = [
+      '../x12',
+      '..\\x12',
+      '12/34',
+      'C:123',
+      '12 34',
+      'abc12',
+      '１２３６７',
+      '',
+    ];
+
+    for (const bad of invalidTrainNumbers) {
+      const badARes = await handler({
+        httpMethod: 'POST',
+        path: '/journeys',
+        body: JSON.stringify({
+          trainANumber: bad,
+          trainADate: '2026-12-10',
+          trainBNumber: '20801',
+          trainBDate: '2026-12-10',
+          interchangeStation: 'PNBE',
+        }),
+      });
+      expect(badARes.statusCode, `trainANumber=${bad}`).toBe(400);
+      expect((JSON.parse(badARes.body) as { error: { code: string } }).error.code).toBe(
+        'VALIDATION_ERROR'
+      );
+
+      const badBRes = await handler({
+        httpMethod: 'POST',
+        path: '/journeys',
+        body: JSON.stringify({
+          trainANumber: '12367',
+          trainADate: '2026-12-10',
+          trainBNumber: bad,
+          trainBDate: '2026-12-10',
+          interchangeStation: 'PNBE',
+        }),
+      });
+      expect(badBRes.statusCode, `trainBNumber=${bad}`).toBe(400);
+      expect((JSON.parse(badBRes.body) as { error: { code: string } }).error.code).toBe(
+        'VALIDATION_ERROR'
+      );
+    }
+
+    for (const validCase of [
+      { rawA: '12367', expectedA: '12367', rawB: '20801', expectedB: '20801' },
+      { rawA: ' 12367\t', expectedA: '12367', rawB: ' 01234\t', expectedB: '01234' },
+    ]) {
+      const okRes = await handler({
+        httpMethod: 'POST',
+        path: '/journeys',
+        body: JSON.stringify({
+          trainANumber: validCase.rawA,
+          trainADate: '2026-12-10',
+          trainBNumber: validCase.rawB,
+          trainBDate: '2026-12-10',
+          interchangeStation: 'PNBE',
+        }),
+      });
+      expect(okRes.statusCode).toBe(201);
+      const parsed = JSON.parse(okRes.body) as {
+        journey: { trainANumber: string; trainBNumber: string };
+      };
+      expect(parsed.journey.trainANumber).toBe(validCase.expectedA);
+      expect(parsed.journey.trainBNumber).toBe(validCase.expectedB);
+    }
+  });
+
+  it('blocks legacy path-traversal train numbers in local recorded risk fallback while loading contained valid samples', async () => {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'fog-mode-risk-loader-'));
+    try {
+      const privateDir = path.join(tmpRoot, 'private');
+      mkdirSync(privateDir, { recursive: true });
+
+      const samplePayload = (trainNumber: string, arrTime: string, depTime?: string) => ({
+        success: true,
+        data: {
+          trainNumber,
+          startDate: '2026-12-10',
+          lastUpdatedAt: '2026-12-10T18:10:00+05:30',
+          route: [
+            {
+              stationCode: 'PNBE',
+              isHalt: true,
+              scheduledArrival: '2026-12-10T16:48:00+05:30',
+              actualArrival: arrTime,
+              ...(depTime
+                ? {
+                    scheduledDeparture: '2026-12-10T17:30:00+05:30',
+                    actualDeparture: depTime,
+                  }
+                : {}),
+              provenance: 'observed',
+            },
+          ],
+        },
+      });
+
+      // Valid JSON placed OUTSIDE <tmp>/private to test traversal blocking
+      writeFileSync(
+        path.join(tmpRoot, 'x_2026-12-10.json'),
+        JSON.stringify(samplePayload('../x', '2026-12-10T17:00:00+05:30')),
+        'utf8'
+      );
+      writeFileSync(
+        path.join(privateDir, '12367_2026-12-10.json'),
+        JSON.stringify(samplePayload('12367', '2026-12-10T17:27:48+05:30')),
+        'utf8'
+      );
+      writeFileSync(
+        path.join(privateDir, '20801_2026-12-10.json'),
+        JSON.stringify(
+          samplePayload('20801', '2026-12-10T17:49:35+05:30', '2026-12-10T18:08:43+05:30')
+        ),
+        'utf8'
+      );
+
+      const repos = createInMemoryRepos();
+      const legacyJourney: Journey = {
+        journeyId: 'jrn_legacy_trav',
+        tokenHash: 'hash_legacy',
+        trainANumber: '../x',
+        trainADate: '2026-12-10',
+        trainBNumber: '20801',
+        trainBDate: '2026-12-10',
+        interchangeStation: 'PNBE',
+        requiredTransferMinutes: 25,
+        profilePreset: 'luggage',
+        language: 'en',
+        dataMode: 'RECORDED',
+        status: 'ACTIVE',
+        nextCheckAt: '2026-12-10T17:00:00+05:30',
+        alertState: {
+          confirmedLevel: 'UNKNOWN',
+          pendingCount: 0,
+          lastFreshKey: '',
+          reminders: 0,
+        },
+        createdAt: '2026-12-10T16:00:00+05:30',
+        updatedAt: '2026-12-10T16:00:00+05:30',
+      };
+      await repos.journeys.create(legacyJourney);
+
+      const handler = createApiHandler({
+        repos,
+        nowIso: () => '2026-12-10T18:10:00+05:30',
+        allowLocalRecordedFallback: true,
+        privateSamplesDir: privateDir,
+      });
+
+      const legacyRisk = await handler({
+        httpMethod: 'GET',
+        path: `/journeys/${legacyJourney.journeyId}/risk`,
+      });
+      expect(legacyRisk.statusCode).toBe(200);
+      const legacyBody = JSON.parse(legacyRisk.body) as {
+        evaluation: { level: string; reasons: string[] };
+      };
+      expect(legacyBody.evaluation.level).toBe('UNKNOWN');
+      expect(legacyBody.evaluation.reasons).toContain('MISSING_ARRIVAL_A');
+
+      // Valid contained RECORDED journey loads cleanly
+      const validCreate = await handler({
+        httpMethod: 'POST',
+        path: '/journeys',
+        body: JSON.stringify({
+          trainANumber: '12367',
+          trainADate: '2026-12-10',
+          trainBNumber: '20801',
+          trainBDate: '2026-12-10',
+          interchangeStation: 'PNBE',
+          dataMode: 'RECORDED',
+        }),
+      });
+      expect(validCreate.statusCode).toBe(201);
+      const { journeyId: validId } = JSON.parse(validCreate.body) as { journeyId: string };
+      const validRisk = await handler({
+        httpMethod: 'GET',
+        path: `/journeys/${validId}/risk`,
+      });
+      expect(validRisk.statusCode).toBe(200);
+      const validBody = JSON.parse(validRisk.body) as {
+        evaluation: { level: string; dataLabel: string };
+      };
+      expect(validBody.evaluation.level).toBe('WATCH');
+      expect(validBody.evaluation.dataLabel).toBe('RECORDED');
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

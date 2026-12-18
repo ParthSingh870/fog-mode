@@ -58,8 +58,7 @@ export function evaluateAlternativesEligibility(
   switch (journey.status) {
     case 'ACTIVE':
       return { eligible: true };
-    case 'RESOLVED_MISSED_CONFIRMED':
-    case 'RESOLVED_MISSED': {
+    case 'RESOLVED_MISSED_CONFIRMED': {
       const parsedNow = parseStrictIso(toIstIso(nowIso));
       const closureIso = journey.closedAt ?? journey.lastCheckedAt ?? journey.updatedAt;
       const parsedClosure = parseStrictIso(toIstIso(closureIso));
@@ -72,6 +71,8 @@ export function evaluateAlternativesEligibility(
       }
       return { eligible: true };
     }
+    case 'RESOLVED_MISSED':
+      return { eligible: false, reasonCode: 'UNSUPPORTED_LEGACY_STATUS' };
     case 'COMPLETED_OUTCOME_UNKNOWN':
       return { eligible: false, reasonCode: 'COMPLETED_OUTCOME_UNKNOWN' };
     case 'STOPPED':
@@ -79,6 +80,8 @@ export function evaluateAlternativesEligibility(
       return { eligible: false, reasonCode: 'STOPPED_BY_USER' };
     case 'RESOLVED_MADE':
       return { eligible: false, reasonCode: 'CONNECTION_ALREADY_MADE' };
+    default:
+      return { eligible: false, reasonCode: 'UNSUPPORTED_LEGACY_STATUS' };
   }
 }
 

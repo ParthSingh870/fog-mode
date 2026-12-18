@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { TrainSnapshot } from '../../shared/types';
 import { createInMemoryRepos } from '../repositories/inMemoryRepo';
@@ -5,6 +8,7 @@ import { normaliseRailRadarResponse } from './normaliser';
 import {
   BudgetProtectedError,
   LiveRailRadarProvider,
+  RecordedProvider,
   ScenarioProvider,
   SimulatedProvider,
   SnapshotCoordinator,
@@ -647,5 +651,67 @@ describe('SnapshotProviders & SnapshotCoordinator', () => {
     await expect(secondPromise).rejects.toThrow(/aborted/i);
     // Only the first of the second pair actually consumed a slot (12 -> 13, never 14!)
     expect((await repos.budget.get('2026-12-14')).used).toBe(13);
+  });
+
+  it('RecordedProvider blocks traversal outside private directory while loading valid contained samples (including leading zeros)', async () => {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'fog-mode-rec-prov-'));
+    try {
+      const privateDir = path.join(tmpRoot, 'private');
+      mkdirSync(privateDir, { recursive: true });
+
+      writeFileSync(
+        path.join(tmpRoot, 'x_2026-12-10.json'),
+        JSON.stringify({
+          success: true,
+          data: {
+            trainNumber: '../x',
+            startDate: '2026-12-10',
+            lastUpdatedAt: '2026-12-10T18:10:00+05:30',
+            route: [
+              {
+                stationCode: 'PNBE',
+                isHalt: true,
+                scheduledArrival: '2026-12-10T16:48:00+05:30',
+                actualArrival: '2026-12-10T17:27:48+05:30',
+              },
+            ],
+          },
+        }),
+        'utf8'
+      );
+
+      writeFileSync(
+        path.join(privateDir, '01234_2026-12-10.json'),
+        JSON.stringify({
+          success: true,
+          data: {
+            trainNumber: '01234',
+            startDate: '2026-12-10',
+            lastUpdatedAt: '2026-12-10T18:10:00+05:30',
+            route: [
+              {
+                stationCode: 'PNBE',
+                isHalt: true,
+                scheduledArrival: '2026-12-10T16:48:00+05:30',
+                actualArrival: '2026-12-10T17:27:48+05:30',
+              },
+            ],
+          },
+        }),
+        'utf8'
+      );
+
+      const provider = new RecordedProvider(privateDir);
+      expect(await provider.getSnapshot('../x', '2026-12-10', nowIso)).toBeNull();
+      expect(await provider.getSnapshot('..\\x', '2026-12-10', nowIso)).toBeNull();
+
+      const validSnap = await provider.getSnapshot('01234', '2026-12-10', nowIso);
+      expect(validSnap).not.toBeNull();
+      expect(validSnap?.trainNumber).toBe('01234');
+      expect(validSnap?.label).toBe('RECORDED');
+      expect(validSnap?.fetchedAt).toBe(nowIso);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
