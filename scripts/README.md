@@ -1,2 +1,44 @@
-// Placeholder for Phase 6 fixture collection & backtest scripts.
-export {};
+# Fog Mode Operational & B3 CLI Scripts
+
+All scripts target local resources (`127.0.0.1`) or read-only operations by default, enforce DynamoDB `BudgetRepo` atomic reservations protecting the mandatory `150`-request reserve floor, and never print secrets or raw upstream payloads.
+
+## 1. Real Historical Fixture Collector (`npm run collect:fixtures`)
+Implemented in `backend/services/fixtureCollector.ts` + `scripts/collect-fixtures.ts`.
+
+- **Default Dry-Run (0 HTTP calls, 0 file writes, 0 budget consumption):**
+  ```cmd
+  npm run collect:fixtures -- --target-pairs 20 --max-requests 40
+  ```
+- **Controlled Pilot Run (max 2 HTTP requests — verify historical endpoint support first):**
+  ```cmd
+  set FOGMODE_ENABLE_LIVE_RAILRADAR=true
+  npm run collect:fixtures -- --max-requests 2 --confirm
+  ```
+- **Remaining Campaign Collection (capped at 40 cumulative campaign HTTP attempts):**
+  - If pilot used 2 HTTP attempts, remaining cumulative campaign allowance under `campaignCap=40` is `38`:
+  ```cmd
+  npm run collect:fixtures -- --target-pairs 20 --max-requests 38 --campaign-cap 40 --confirm
+  set FOGMODE_ENABLE_LIVE_RAILRADAR=false
+  ```
+
+### Failure Handling & Resume Guarantees
+- **Rate limit pacing:** Enforces `>= 2200 ms` minimum spacing between upstream HTTP requests (`<= 27 req/min`, under RailRadar's `30/min` limit).
+- **Immediate stop conditions (0 auto-retries):** Aborts cleanly on HTTP `401`, `403`, `429`, `5xx`, network timeout, or `BUDGET_PROTECTED`, persisting `backend/samples/private/fixtures-manifest.json` and `backend/samples/private/fixtures-ledger.jsonl`.
+- **Safe resume & reuse:** Never overwrites existing valid `<train>_<startDate>.json` files (`0` HTTP cost on reuse). Tracks mid-pair partial state (`PARTIAL_A_ONLY`) and failed single-train keys (`failedTrainKeys`) so resumed runs fetch only missing train halves and skip previously failed/not-running runs.
+
+## 2. Private Real Hero Export (`npm run export:hero`)
+Implemented in `backend/services/heroExporter.ts` + `scripts/export-real-hero.ts`.
+
+```cmd
+npm run export:hero
+```
+- Normalises the gitignored 10 Dec 2026 private fixtures (`12367_2026-12-10.json`, `20801_2026-12-10.json`, optional `12309_2026-12-10.json`), verifies the exact `2455s` PNBE interchange gap and `WATCH`/`AT_RISK`/`CRITICAL` outcomes (`25`/`35`/`45` min), and writes normalized local-only replay data to `backend/samples/private/hero-10dec-recorded.private.json` (refuses any public directory under `frontend/`, `fixtures/`, `shared/`, or `docs/`).
+
+## 3. Live Alternatives Smoke (`npm run alternatives:smoke`)
+```cmd
+:: Dry-run (0 HTTP calls)
+npm run alternatives:smoke -- --from PNBE --to NDLS --max-requests 2
+
+:: Controlled LIVE check (requires FOGMODE_ENABLE_LIVE_RAILRADAR=true)
+npm run alternatives:smoke -- --from PNBE --to NDLS --max-requests 2 --confirm
+```
