@@ -70,3 +70,39 @@ A change in `evaluate().level` does **not** automatically emit a notification. `
   - Legacy Phase 3 `NOTIF#` records without `schemaVersion: 2` are strictly ignored by Phase 4A outbox queries and conditional claims.
   - Before delivering (`DashboardSink`), re-checks authoritative journey status, `SK = ACK`, supersession, and closed episodes; retries transient errors with bounded backoff (`15s`, `60s`, `300s`) up to `maxAttempts` (`3`).
 - **Channel Scope:** Phase 4A delivers exclusively to `DashboardSink` (`DASH#<notificationKey>`). External Telegram delivery is explicitly deferred to Phase 4B.
+
+---
+
+## 4. Backup Alternatives Ranking (`shared/engine/alternatives.ts`, `shared/engine/alternativesConfig.ts`, `backend/services/alternativesService.ts`)
+
+1. **Anchor & Horizon:**
+   - Future or equal `etaA` (`>= now`, excluding unreliable future observed arrivals in live mode) anchors at `ETA_A` with `tierBuffer = ENGINE_CONFIG.tierBufferMinutes[provenance]` and `horizonBuffer = clamp(0, 10, 0.05 * minutes(anchorAt - now))`.
+   - Past `observed` `etaA` anchors at `NOW` (`TRAIN_A_ALREADY_ARRIVED`, anchor buffer `0`); missing/invalid or past predicted `etaA` anchors at `NOW` (`TRAIN_A_ARRIVAL_UNKNOWN`, `'derived'` anchor buffer `8` min).
+   - Search horizon cuts off strictly at `now + 12 h` (`horizonHours = 12`).
+2. **Margin & Finite Scheduled Buffer Formula:**
+   - `rawMargin = (departure - anchorAt) / 60s - requiredTransferMinutes` (candidates with `rawMargin < 0` are excluded as `infeasible`).
+   - `buffer = anchorTierBuffer + candidateTierBuffer + horizonBuffer`.
+   - `candidateTierBuffer`: `0` (`observed`), `3` (`predicted`), `8` (`derived`), **`15` (`scheduledOnlyBufferMinutes`, "our heuristic")**. Notice we intentionally do **not** reuse `ENGINE_CONFIG.tierBufferMinutes.scheduled = Infinity` here: primary connection monitoring classifies scheduled-only legs as `UNKNOWN`, whereas backup timetable ranking must compare schedule-only trains against live trains using a stiff finite `15`-minute penalty rather than yielding `NaN` or `-Infinity`.
+   - `pessimisticMargin = rawMargin - buffer` (classified on unrounded values; numeric fields rounded to `<= 2` decimals, prose rounded to whole minutes):
+     - `pessimisticMargin >= 30` -> `SAFE` (`MARGIN_SAFE`)
+     - `pessimisticMargin >= 10` -> `WATCH` (`MARGIN_WATCH`)
+     - `pessimisticMargin < 10` -> `AT_RISK` (`MARGIN_TIGHT`, plus `MARGIN_ONLY_WITHOUT_BUFFER` whenever `rawMargin >= 0 && pessimisticMargin < 0` with explicit buffer-uncovered warning in English and Hinglish).
+3. **Validation, Exclusions & Sorting:**
+   - Invalid station pairs, wrong `dataLabel`, invalid/calendar-bad/timezone-missing timestamps, wrong IST boarding date, bad destination arrival chronology, observed departures in live mode (even inside skew), and future observed values in live mode count toward `counts.invalid` (never treated as zero trains).
+   - Excludes `trainANumber`/`trainBNumber`, cancelled/departed/`<= now` (`departedOrCancelled`), beyond `+12h`, and duplicate `(trainNumber, departureInstant)`.
+   - Sorts by tier (`SAFE > WATCH > AT_RISK`), then earlier `arrivalAtDestination` (missing arrival last in tier), earlier `departureAt`, and `trainNumber` ascending; keeps top `5` (`maxListed`).
+4. **Eligibility Matrix & Retrospective `RECORDED` Mode:**
+
+| `journey.status` | Eligibility |
+|---|---|
+| `ACTIVE` | Eligible (blocked in `prod` if `dataMode !== 'LIVE'`) |
+| `RESOLVED_MISSED_CONFIRMED`, `RESOLVED_MISSED` | Eligible within `0..180` min of closure (`lastCheckedAt ?? updatedAt`; unresettable by metadata edits); then `TERMINAL_WINDOW_EXPIRED` |
+| `STOPPED`, `STOPPED_BY_USER` | `NOT_ELIGIBLE` (`STOPPED_BY_USER`) |
+| `COMPLETED_OUTCOME_UNKNOWN` | `NOT_ELIGIBLE` (`COMPLETED_OUTCOME_UNKNOWN`) |
+| `RESOLVED_MADE` | `NOT_ELIGIBLE` (`CONNECTION_ALREADY_MADE`) |
+
+- **Retrospective `RECORDED` note:** Activated **only** when trusted local `RECORDED` evaluation produces `retrospectiveNote` (never by a user parameter). Anchors `now` to `evaluation.evaluatedAt` (Train A's observed arrival on archival replay) and allows `observed` future departures/arrivals from the historical sample while labelling every response `retrospective: true` (`RETROSPECTIVE_RECORDED`).
+5. **B2b Live `/v1/trains/between` Normalisation, Cache, Cooldown & Midnight Coverage:**
+   - **Normaliser (`backend/services/trainsBetweenNormaliser.ts`):** Converts `from.departure` (`HH:mm` IST on `boardingDate`) and `to.arrival` (`boardingDate + (to.day - from.day)`) into explicit `+05:30` ISO instants. Classifies `departed` (`departed: true`, excluded), `at-station` (predicted `expectedDepartureTime` or non-overdue scheduled), `upcoming` (predicted `expectedDepartureTime` or consistent lower-bound scheduled; **never** promotes `expectedArrivalTime` to departure and drops rows whose predicted arrival already exceeds scheduled departure), `not-running` (omitted without marking cancelled), `cancelled`/`terminated`, and unknown/missing live statuses.
+   - **DynamoDB Cache & Cooldown (`backend/repositories/dynamoRepo.ts`):** Route cache `PK = ALTS#<LIVE#from#to#YYYY-MM-DD#livetrue>, SK = LATEST` uses 10-minute logical `expiresAtEpochSeconds = 600s`, monotonic `fetchedAt`, single-flight coalescing per process, and `PK = ALTS_CLAIM#<journeyId#from#to#date>, SK = STATE` enforcing a 60s per-journey refresh cooldown and 30s lease recovery for abandoned claims.
+   - **Midnight & Quota Cap:** `primaryDate` resolves to the IST calendar date of `earliestFeasibleDepartureAt`. API/Telegram lookups cap live calls to `maxUpstreamRequests = 1` by default (optional `2` only when the 12h search horizon crosses into `D+1` and `D` yielded zero feasible trains; otherwise returns `partialCoverage: true`, `unsearchedDates: [D+1]`). Reserve floor (`150`) + `requireSynced: true` protect live RailRadar budget before every HTTP attempt.

@@ -689,4 +689,452 @@ describe('backend/handlers/api (InMemoryRepo)', () => {
     expect((await handler({ httpMethod: 'GET', path: '/journeys/jrn_none' })).statusCode).toBe(404);
     expect((await handler({ httpMethod: 'GET', path: '/journeys/jrn_none/history' })).statusCode).toBe(404);
   });
+
+  // --- Destination Validation Additions (4 tests) ---
+  it('destination validation: trims and uppercases lowercase destinationStation', async () => {
+    const repos = createInMemoryRepos();
+    const handler = createApiHandler({ repos, nowIso: () => '2026-12-18T12:00:00+05:30' });
+    const res = await handler({
+      httpMethod: 'POST',
+      path: '/journeys',
+      body: JSON.stringify({
+        trainANumber: '99201',
+        trainADate: '2026-12-18',
+        trainBNumber: '99202',
+        trainBDate: '2026-12-18',
+        interchangeStation: 'PNBE',
+        destinationStation: '  ndls ',
+        dataMode: 'SIMULATED',
+      }),
+    });
+    expect(res.statusCode).toBe(201);
+    expect(
+      (JSON.parse(res.body) as { journey: { destinationStation?: string } }).journey
+        .destinationStation
+    ).toBe('NDLS');
+  });
+
+  it('destination validation: rejects inner spaces, tabs, and %09 with 400 VALIDATION_ERROR', async () => {
+    const repos = createInMemoryRepos();
+    const handler = createApiHandler({ repos, nowIso: () => '2026-12-18T12:00:00+05:30' });
+    for (const badDest of ['ND LS', 'ND\tLS', 'ND%09LS']) {
+      const badRes = await handler({
+        httpMethod: 'POST',
+        path: '/journeys',
+        body: JSON.stringify({
+          trainANumber: '99201',
+          trainADate: '2026-12-18',
+          trainBNumber: '99202',
+          trainBDate: '2026-12-18',
+          interchangeStation: 'PNBE',
+          destinationStation: badDest,
+          dataMode: 'SIMULATED',
+        }),
+      });
+      expect(badRes.statusCode).toBe(400);
+      expect((JSON.parse(badRes.body) as { error: { code: string } }).error.code).toBe(
+        'VALIDATION_ERROR'
+      );
+    }
+  });
+
+  it('destination validation: rejects destinationStation equal to interchangeStation with 400', async () => {
+    const repos = createInMemoryRepos();
+    const handler = createApiHandler({ repos, nowIso: () => '2026-12-18T12:00:00+05:30' });
+    const eqRes = await handler({
+      httpMethod: 'POST',
+      path: '/journeys',
+      body: JSON.stringify({
+        trainANumber: '99201',
+        trainADate: '2026-12-18',
+        trainBNumber: '99202',
+        trainBDate: '2026-12-18',
+        interchangeStation: 'pnbe',
+        destinationStation: 'PNBE',
+        dataMode: 'SIMULATED',
+      }),
+    });
+    expect(eqRes.statusCode).toBe(400);
+  });
+
+  it('destination validation: keeps omitted destinationStation backward-compatible with 201', async () => {
+    const repos = createInMemoryRepos();
+    const handler = createApiHandler({ repos, nowIso: () => '2026-12-18T12:00:00+05:30' });
+    const omitRes = await handler({
+      httpMethod: 'POST',
+      path: '/journeys',
+      body: JSON.stringify({
+        trainANumber: '99201',
+        trainADate: '2026-12-18',
+        trainBNumber: '99202',
+        trainBDate: '2026-12-18',
+        interchangeStation: 'PNBE',
+        dataMode: 'SIMULATED',
+      }),
+    });
+    expect(omitRes.statusCode).toBe(201);
+    expect(
+      (JSON.parse(omitRes.body) as { journey: { destinationStation?: string } }).journey
+        .destinationStation
+    ).toBeUndefined();
+  });
+
+  // --- GET /journeys/:id/alternatives Route Additions (9 tests) ---
+  async function setupAlternativesHandler() {
+    const repos = createInMemoryRepos();
+    const simNow = '2026-12-18T15:15:00+05:30';
+    const handler = createApiHandler({ repos, nowIso: () => simNow });
+    const cWith = await handler({
+      httpMethod: 'POST',
+      path: '/journeys',
+      body: JSON.stringify({
+        trainANumber: '99201',
+        trainADate: '2026-12-18',
+        trainBNumber: '99202',
+        trainBDate: '2026-12-18',
+        interchangeStation: 'PNBE',
+        destinationStation: 'NDLS',
+        dataMode: 'SIMULATED',
+      }),
+    });
+    const jWith = JSON.parse(cWith.body) as { journeyId: string; token: string };
+    const cNoDest = await handler({
+      httpMethod: 'POST',
+      path: '/journeys',
+      body: JSON.stringify({
+        trainANumber: '99201',
+        trainADate: '2026-12-18',
+        trainBNumber: '99202',
+        trainBDate: '2026-12-18',
+        interchangeStation: 'PNBE',
+        dataMode: 'SIMULATED',
+      }),
+    });
+    const jNoDest = JSON.parse(cNoDest.body) as { journeyId: string; token: string };
+
+    const epoch = Math.floor(Date.parse(simNow) / 1000);
+    await repos.snapshots.put(
+      {
+        trainNumber: '99201',
+        startDate: '2026-12-18',
+        sourceUpdatedAt: simNow,
+        fetchedAt: simNow,
+        label: 'SIMULATED',
+        source: 'simulated',
+        calls: [
+          {
+            stationCode: 'PNBE',
+            scheduledArrival: '2026-12-18T14:45:00+05:30',
+            arrival: { at: '2026-12-18T15:32:00+05:30', provenance: 'predicted' },
+          },
+        ],
+      },
+      epoch + 3600,
+      epoch
+    );
+    await repos.snapshots.put(
+      {
+        trainNumber: '99202',
+        startDate: '2026-12-18',
+        sourceUpdatedAt: simNow,
+        fetchedAt: simNow,
+        label: 'SIMULATED',
+        source: 'simulated',
+        calls: [
+          {
+            stationCode: 'PNBE',
+            scheduledDeparture: '2026-12-18T15:55:00+05:30',
+            departure: { at: '2026-12-18T15:55:00+05:30', provenance: 'predicted' },
+          },
+        ],
+      },
+      epoch + 3600,
+      epoch
+    );
+    return { handler, jWith, jNoDest };
+  }
+
+  it('alternatives: returns 401 when token is missing', async () => {
+    const { handler, jWith } = await setupAlternativesHandler();
+    expect(
+      (await handler({ httpMethod: 'GET', path: `/journeys/${jWith.journeyId}/alternatives` }))
+        .statusCode
+    ).toBe(401);
+  });
+
+  it('alternatives: returns 401 when token header is wrong', async () => {
+    const { handler, jWith } = await setupAlternativesHandler();
+    expect(
+      (
+        await handler({
+          httpMethod: 'GET',
+          path: `/journeys/${jWith.journeyId}/alternatives`,
+          headers: { 'x-journey-token': 'wrong-token' },
+        })
+      ).statusCode
+    ).toBe(401);
+  });
+
+  it('alternatives: rejects ?token= query string with 401', async () => {
+    const { handler, jWith } = await setupAlternativesHandler();
+    expect(
+      (
+        await handler({
+          httpMethod: 'GET',
+          path: `/journeys/${jWith.journeyId}/alternatives`,
+          queryStringParameters: { token: jWith.token },
+        })
+      ).statusCode
+    ).toBe(401);
+  });
+
+  it('alternatives: returns 404 for unknown journey id', async () => {
+    const { handler, jWith } = await setupAlternativesHandler();
+    expect(
+      (
+        await handler({
+          httpMethod: 'GET',
+          path: '/journeys/jrn_does_not_exist/alternatives',
+          headers: { authorization: `Bearer ${jWith.token}` },
+        })
+      ).statusCode
+    ).toBe(404);
+  });
+
+  it('alternatives: responds 204 to OPTIONS preflight with CORS headers', async () => {
+    const { handler, jWith } = await setupAlternativesHandler();
+    const preflight = await handler({
+      httpMethod: 'OPTIONS',
+      path: `/journeys/${jWith.journeyId}/alternatives`,
+    });
+    expect(preflight.statusCode).toBe(204);
+    expect(preflight.headers['access-control-allow-origin']).toBe('*');
+  });
+
+  it('alternatives: returns 200 OK with SIMULATED alternatives, cachedAt alias, and exact seatDisclaimer', async () => {
+    const { handler, jWith } = await setupAlternativesHandler();
+    const okRes = await handler({
+      httpMethod: 'GET',
+      path: `/journeys/${jWith.journeyId}/alternatives`,
+      headers: { 'x-journey-token': jWith.token },
+    });
+    expect(okRes.statusCode).toBe(200);
+    const okBody = JSON.parse(okRes.body) as {
+      availability: string;
+      dataLabel: string;
+      cachedAt: string | null;
+      fetchedAt: string | null;
+      seatDisclaimer: string;
+      alternatives: Array<{ trainNumber: string }>;
+    };
+    expect(okBody.availability).toBe('OK');
+    expect(okBody.dataLabel).toBe('SIMULATED');
+    expect(okBody.cachedAt).toBe(okBody.fetchedAt);
+    expect(okBody.seatDisclaimer).toBe(
+      'Seat availability not verified. Book on the official railway platform.'
+    );
+    expect(okBody.alternatives.length).toBeGreaterThan(0);
+    expect(okRes.headers['cache-control']).toBe('private, no-store');
+    // Confirm shared /health headers remain unmutated
+    const healthRes = await handler({ httpMethod: 'GET', path: '/health' });
+    expect(healthRes.headers['cache-control']).toBeUndefined();
+  });
+
+  it('alternatives: returns 200 NO_DESTINATION when destinationStation omitted', async () => {
+    const { handler, jNoDest } = await setupAlternativesHandler();
+    const noDestRes = await handler({
+      httpMethod: 'GET',
+      path: `/journeys/${jNoDest.journeyId}/alternatives`,
+      headers: { authorization: `Bearer ${jNoDest.token}` },
+    });
+    expect(noDestRes.statusCode).toBe(200);
+    expect((JSON.parse(noDestRes.body) as { availability: string }).availability).toBe(
+      'NO_DESTINATION'
+    );
+  });
+
+  it('alternatives: returns 200 NOT_ELIGIBLE after journey is stopped', async () => {
+    const { handler, jWith } = await setupAlternativesHandler();
+    await handler({
+      httpMethod: 'POST',
+      path: `/journeys/${jWith.journeyId}/stop`,
+      headers: { authorization: `Bearer ${jWith.token}` },
+    });
+    const stoppedRes = await handler({
+      httpMethod: 'GET',
+      path: `/journeys/${jWith.journeyId}/alternatives`,
+      headers: { 'x-journey-token': jWith.token },
+    });
+    expect(stoppedRes.statusCode).toBe(200);
+    expect((JSON.parse(stoppedRes.body) as { availability: string }).availability).toBe(
+      'NOT_ELIGIBLE'
+    );
+    expect((JSON.parse(stoppedRes.body) as { reasonCode: string }).reasonCode).toBe(
+      'STOPPED_BY_USER'
+    );
+  });
+
+  it('alternatives: refuses LIVE fallback when disabled, serves cached LIVE results via HTTP without double-charging budget, and isolates provider failures from /risk', async () => {
+    const { createDefaultAlternativesProviders } = await import(
+      '../services/alternativesProviders'
+    );
+    const repos = createInMemoryRepos();
+    const nowIso = '2026-12-18T17:00:00+05:30';
+    const ttl = Math.floor(Date.parse(nowIso) / 1000) + 3600;
+
+    await repos.snapshots.put(
+      {
+        trainNumber: '12367',
+        startDate: '2026-12-18',
+        calls: [
+          {
+            stationCode: 'PNBE',
+            scheduledArrival: '2026-12-18T16:50:00+05:30',
+            arrival: { at: '2026-12-18T17:10:00+05:30', provenance: 'predicted' },
+          },
+        ],
+        sourceUpdatedAt: '2026-12-18T16:55:00+05:30',
+        fetchedAt: nowIso,
+        label: 'LIVE',
+        source: 'railradar',
+      },
+      ttl
+    );
+    await repos.snapshots.put(
+      {
+        trainNumber: '20801',
+        startDate: '2026-12-18',
+        calls: [
+          {
+            stationCode: 'PNBE',
+            scheduledDeparture: '2026-12-18T17:20:00+05:30',
+            departure: { at: '2026-12-18T17:25:00+05:30', provenance: 'predicted' },
+          },
+        ],
+        sourceUpdatedAt: '2026-12-18T16:55:00+05:30',
+        fetchedAt: nowIso,
+        label: 'LIVE',
+        source: 'railradar',
+      },
+      ttl
+    );
+
+    // Sync budget & seed fresh LIVE risk snapshots so /risk works cleanly
+    await repos.budget.syncFromProvider({
+      cycleKey: '2026-12-14',
+      used: 18,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: nowIso,
+    });
+
+    const disabledHandler = createApiHandler({
+      repos,
+      nowIso: () => nowIso,
+      alternativesProviders: createDefaultAlternativesProviders({
+        profile: 'demo',
+        enableLiveRailRadar: false,
+        budgetRepo: repos.budget,
+      }),
+    });
+
+    const createdRes = await disabledHandler({
+      httpMethod: 'POST',
+      path: '/journeys',
+      body: JSON.stringify({
+        trainANumber: '12367',
+        trainADate: '2026-12-18',
+        trainBNumber: '20801',
+        trainBDate: '2026-12-18',
+        interchangeStation: 'PNBE',
+        destinationStation: 'NDLS',
+        dataMode: 'LIVE',
+      }),
+    });
+    expect(createdRes.statusCode).toBe(201);
+    const created = JSON.parse(createdRes.body) as { journeyId: string; token: string };
+
+    // 1. Disabled LIVE does NOT fall back to SIMULATED
+    const disAlt = await disabledHandler({
+      httpMethod: 'GET',
+      path: `/journeys/${created.journeyId}/alternatives`,
+      headers: { authorization: `Bearer ${created.token}` },
+    });
+    expect(disAlt.statusCode).toBe(200);
+    const disBody = JSON.parse(disAlt.body) as { availability: string; reasonCode: string };
+    expect(disBody.availability).toBe('UPSTREAM_UNAVAILABLE');
+    expect(disBody.reasonCode).toBe('LIVE_ALTERNATIVES_NOT_ENABLED');
+
+    // 2. Enabled LIVE with mocked fetch succeeds, caches, and second call consumes 0 budget
+    let fetchCalls = 0;
+    const enabledHandler = createApiHandler({
+      repos,
+      nowIso: () => nowIso,
+      alternativesProviders: createDefaultAlternativesProviders({
+        profile: 'prod',
+        enableLiveRailRadar: true,
+        apiKey: 'fake_live_key_for_test_only',
+        budgetRepo: repos.budget,
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          return new Response(
+            JSON.stringify({
+              success: true,
+              data: {
+                from: { code: 'PNBE' },
+                to: { code: 'NDLS' },
+                trains: [
+                  {
+                    train: { number: '12309', name: 'Rajdhani Exp' },
+                    from: { code: 'PNBE', departure: '19:10', day: 1, sequence: 1 },
+                    to: { code: 'NDLS', arrival: '07:40', day: 2, sequence: 6 },
+                    live: {
+                      type: 'upcoming',
+                      startDate: '2026-12-18',
+                      expectedDepartureTime: '2026-12-18T19:20:00+05:30',
+                    },
+                  },
+                ],
+              },
+            }),
+            { status: 200 }
+          );
+        },
+      }),
+    });
+
+    const firstLive = await enabledHandler({
+      httpMethod: 'GET',
+      path: `/journeys/${created.journeyId}/alternatives`,
+      headers: { authorization: `Bearer ${created.token}` },
+    });
+    expect(firstLive.statusCode).toBe(200);
+    const firstBody = JSON.parse(firstLive.body) as {
+      availability: string;
+      dataLabel: string;
+      alternatives: Array<{ trainNumber: string }>;
+    };
+    expect(firstBody.availability).toBe('OK');
+    expect(firstBody.dataLabel).toBe('LIVE');
+    expect(firstBody.alternatives[0]!.trainNumber).toBe('12309');
+    expect(fetchCalls).toBe(1);
+    expect((await repos.budget.get('2026-12-14')).used).toBe(19);
+
+    const secondLive = await enabledHandler({
+      httpMethod: 'GET',
+      path: `/journeys/${created.journeyId}/alternatives`,
+      headers: { authorization: `Bearer ${created.token}` },
+    });
+    expect(secondLive.statusCode).toBe(200);
+    expect(fetchCalls).toBe(1);
+    expect((await repos.budget.get('2026-12-14')).used).toBe(19);
+
+    // 3. Risk endpoint remains intact regardless
+    const riskRes = await disabledHandler({
+      httpMethod: 'GET',
+      path: `/journeys/${created.journeyId}/risk`,
+      headers: { authorization: `Bearer ${created.token}` },
+    });
+    expect(riskRes.statusCode).toBe(200);
+  });
 });

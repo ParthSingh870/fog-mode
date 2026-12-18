@@ -1,12 +1,16 @@
 import { createServer, type Server } from 'node:http';
 import { pathToFileURL } from 'node:url';
-import type { Journey, TrainSnapshot } from '../../shared/types';
+import type { DataLabel, Journey, TrainSnapshot } from '../../shared/types';
 import { createApiHandler, type ApiGatewayEventLike } from '../handlers/api';
 import {
   createInMemoryRepos,
   InMemorySnapshotRepo,
   type RepoBundle,
 } from '../repositories/inMemoryRepo';
+import {
+  SimulatedAlternativesProvider,
+  type AlternativesProvider,
+} from '../services/alternativesProviders';
 import { createJourney } from '../services/journeyService';
 import { runMonitorTick, type MonitorTickSummary } from '../services/monitorService';
 import { toIstIso } from '../services/normaliser';
@@ -235,6 +239,18 @@ export async function startDevStack(options: DevStackOptions = {}): Promise<DevS
     snapshots: getSnapshotRepoForJourney(journeyId),
   });
 
+  const journeyAltProviders = new Map<string, Partial<Record<DataLabel, AlternativesProvider>>>();
+
+  const ensureJourneyAltProviders = (journey: Journey): void => {
+    if (!journeyAltProviders.has(journey.journeyId)) {
+      journeyAltProviders.set(journey.journeyId, {
+        SIMULATED: new SimulatedAlternativesProvider({
+          anchorBaseIso: journey.createdAt,
+        }),
+      });
+    }
+  };
+
   const getWallAlignedMinuteMs = (): number => {
     const elapsedMinMs = Math.floor(Math.max(0, nowMsFn() - realStartMs) / 60_000) * 60_000;
     return startWallMinuteMs + elapsedMinMs;
@@ -250,6 +266,12 @@ export async function startDevStack(options: DevStackOptions = {}): Promise<DevS
       return st ? toIstIso(new Date(st.simNowMs).toISOString()) : undefined;
     },
     resolveReposForJourney: getReposForJourney,
+    alternativesProviders: {
+      SIMULATED: new SimulatedAlternativesProvider({
+        anchorBaseIso: toIstIso(new Date(startWallMinuteMs).toISOString()),
+      }),
+    },
+    resolveAlternativesProvidersForJourney: (journeyId) => journeyAltProviders.get(journeyId),
     allowLocalRecordedFallback: false,
     allowSimulatedFallback: false,
     defaultDataMode: 'SIMULATED',
@@ -279,6 +301,7 @@ export async function startDevStack(options: DevStackOptions = {}): Promise<DevS
         }
         let st = simStates.get(journey.journeyId);
         if (!st) {
+          ensureJourneyAltProviders(journey);
           const existingHist = await repos.risks.listByJourney(journey.journeyId, 100);
           const completedSteps = existingHist.length;
           st = {
@@ -435,6 +458,7 @@ export async function startDevStack(options: DevStackOptions = {}): Promise<DevS
         trainBNumber: '99202',
         trainBDate: todayIst,
         interchangeStation: 'PNBE',
+        destinationStation: 'NDLS',
         profilePreset: 'luggage',
         language: 'en',
         dataMode: 'SIMULATED',

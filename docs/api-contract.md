@@ -211,27 +211,165 @@ Return chronological (`oldest -> newest`) public risk transitions (`history`) an
 
 ---
 
-### 5. `GET /journeys/:id/alternatives`
-Return validated alternative trains departing the interchange toward `destinationStation` (cached for 10 min; live enrichment capped at top 2-3 candidates).
+### 5. `GET /journeys/:id/alternatives` (Token-Protected, Strictly Read-Only)
+Return validated, ranked, explainable alternative trains departing `interchangeStation` toward `destinationStation`.
+- **Auth, Cache & Safety:** Requires `Authorization: Bearer <token>` or `X-Journey-Token: <token>` header (query-string `?token=` returns `401 UNAUTHORIZED`; unknown journey returns `404 NOT_FOUND`). Returns `Cache-Control: private, no-store`. Strictly read-only: never writes journey, risk, ack, notification, or budget state.
+- **Availability outcomes (ALL return HTTP `200 OK`):**
 
-**Response (`200 OK`):**
+| `availability` | Meaning & Behaviour |
+|---|---|
+| `OK` | Validated options returned (`alternatives` sorted `SAFE > WATCH > AT_RISK`, then earliest arrival, max `5`). |
+| `NO_DESTINATION` | `destinationStation` omitted (`DESTINATION_MISSING`) or matches `interchangeStation` (`DESTINATION_EQUALS_INTERCHANGE`). Makes zero provider calls. |
+| `NOT_ELIGIBLE` | Stopped, `COMPLETED_OUTCOME_UNKNOWN`, `RESOLVED_MADE`, `prod` non-`LIVE` (`DATA_MODE_NOT_ALLOWED`), or `RESOLVED_MISSED*` past `180` min window (`TERMINAL_WINDOW_EXPIRED`). Zero provider calls. |
+| `NO_TRAINS_FOUND` | Covered route search returned zero raw candidate trains (`counts.candidates === 0`). |
+| `NO_FEASIBLE_OPTIONS` | Provider returned candidates (`counts.candidates > 0`), but all were invalid, departed/cancelled, excluded, or negative raw margin (`listed === 0`). |
+| `BUDGET_PROTECTED` | Live quota reserve floor (`>= 150`) or unsynchronized budget blocks upstream lookup (`BUDGET_PROTECTED`). |
+| `UPSTREAM_UNAVAILABLE` | Upstream/recorded data unavailable, malformed provider data (`INVALID_PROVIDER_DATA`), 60s journey refresh cooldown (`REFRESH_COOLDOWN_ACTIVE`, `refreshCooldownActive: true`), label mismatch (`DATA_MODE_MISMATCH`), unknown/stale incoming arrival (`STALE_DATA`, `MISSING_ARRIVAL_A`, etc.), or live alternatives not enabled (`LIVE_ALTERNATIVES_NOT_ENABLED`); never falls back silently to `SIMULATED`/`RECORDED`. |
+
+**Example 1 — `200 OK` (`SIMULATED`):**
 ```json
 {
   "journeyId": "jrn_01...",
-  "cachedAt": "2026-12-10T17:10:00+05:30",
-  "seatDisclaimer": "Seat availability not verified. Book on the official railway platform.",
+  "availability": "OK",
+  "reasonCode": null,
+  "message": {
+    "en": "[SIMULATED] Found 4 feasible alternative trains from PNBE to NDLS. Check platform updates before boarding.",
+    "hinglish": "[SIMULATED] PNBE se NDLS ke liye 4 alternative trains uplabdh hain. Board karne se pehle platform update zaroor check karein."
+  },
+  "dataLabel": "SIMULATED",
+  "retrospective": false,
+  "evaluatedAt": "2026-12-18T15:15:00+05:30",
+  "fetchedAt": "2026-12-18T15:15:00+05:30",
+  "cachedAt": "2026-12-18T15:15:00+05:30",
+  "cacheAgeSeconds": 0,
+  "partialCoverage": false,
+  "unsearchedDates": [],
+  "refreshCooldownActive": false,
+  "basis": {
+    "fromStation": "PNBE",
+    "toStation": "NDLS",
+    "boardingDate": "2026-12-18",
+    "anchor": "ETA_A",
+    "anchorAt": "2026-12-18T15:32:00+05:30",
+    "anchorProvenance": "predicted",
+    "requiredTransferMinutes": 25,
+    "anchorBufferMinutes": 3,
+    "horizonBufferMinutes": 0.85,
+    "earliestFeasibleDepartureAt": "2026-12-18T15:57:00+05:30",
+    "horizonUntil": "2026-12-19T03:15:00+05:30",
+    "warnings": []
+  },
+  "counts": {
+    "candidates": 8,
+    "listed": 5,
+    "truncated": 1,
+    "departedOrCancelled": 2,
+    "infeasible": 0,
+    "invalid": 0,
+    "excluded": 0
+  },
   "alternatives": [
     {
-      "trainNumber": "12309",
-      "trainName": "RJPB TEJAS RAJ",
-      "departureAt": "2026-12-10T19:37:50+05:30",
-      "provenance": "observed",
-      "marginMinutes": 105,
-      "marginTier": "SAFE",
-      "dataLabel": "RECORDED",
+      "rank": 1,
+      "trainNumber": "99301",
+      "trainName": "SIM Rajdhani Backup",
+      "departureAt": "2026-12-18T16:20:00+05:30",
+      "arrivalAtDestination": "2026-12-18T23:50:00+05:30",
+      "arrivalProvenance": "predicted",
+      "provenance": "predicted",
+      "marginMinutes": 23,
+      "bufferMinutes": 6.85,
+      "pessimisticMarginMinutes": 16.15,
+      "marginTier": "WATCH",
+      "dataLabel": "SIMULATED",
+      "reasons": ["MARGIN_WATCH", "DEPARTURE_PREDICTED"],
+      "explanation": {
+        "en": "Train 99301 departs PNBE at 16:20 IST (predicted departure), giving about 23 min margin after your 25 min transfer.",
+        "hinglish": "Train 99301 PNBE se 16:20 IST par niklegi (expected departure), jisse 25 min transfer ke baad lagbhag 23 min margin milta hai."
+      },
       "seatDisclaimer": "Seat availability not verified. Book on the official railway platform."
     }
-  ]
+  ],
+  "seatDisclaimer": "Seat availability not verified. Book on the official railway platform."
+}
+```
+
+**Example 2 — `200 OK` (`NO_DESTINATION`):**
+```json
+{
+  "journeyId": "jrn_01...",
+  "availability": "NO_DESTINATION",
+  "reasonCode": "DESTINATION_MISSING",
+  "message": {
+    "en": "No destination station was set for this journey. Add your final destination after PNBE to search alternative trains.",
+    "hinglish": "Is journey mein destination station set nahi hai. Alternative trains dekhne ke liye PNBE ke baad ka apna aakhiri station daalein."
+  },
+  "dataLabel": "SIMULATED",
+  "retrospective": false,
+  "evaluatedAt": "2026-12-18T15:15:00+05:30",
+  "fetchedAt": null,
+  "cachedAt": null,
+  "cacheAgeSeconds": null,
+  "basis": null,
+  "counts": null,
+  "alternatives": [],
+  "seatDisclaimer": "Seat availability not verified. Book on the official railway platform."
+}
+```
+
+**Example 3 — `200 OK` (`NOT_ELIGIBLE`):**
+```json
+{
+  "journeyId": "jrn_01...",
+  "availability": "NOT_ELIGIBLE",
+  "reasonCode": "STOPPED_BY_USER",
+  "message": {
+    "en": "Monitoring for this journey was stopped, so alternatives are not active.",
+    "hinglish": "Is journey ki monitoring band kar di gayi hai, isliye alternatives active nahi hain."
+  },
+  "dataLabel": "SIMULATED",
+  "retrospective": false,
+  "evaluatedAt": "2026-12-18T15:15:00+05:30",
+  "fetchedAt": null,
+  "cachedAt": null,
+  "cacheAgeSeconds": null,
+  "basis": null,
+  "counts": null,
+  "alternatives": [],
+  "seatDisclaimer": "Seat availability not verified. Book on the official railway platform."
+}
+```
+
+**Example 4 — `200 OK` (`NO_FEASIBLE_OPTIONS`):**
+```json
+{
+  "journeyId": "jrn_01...",
+  "availability": "NO_FEASIBLE_OPTIONS",
+  "reasonCode": "NO_FEASIBLE_OPTIONS",
+  "message": {
+    "en": "Trains were found from PNBE, but none depart late enough to meet your required transfer time within the 12-hour window.",
+    "hinglish": "PNBE se trains mili hain, lekin 12 ghante ke andar aapke transfer samay ke hisaab se koi feasible option nahi hai."
+  },
+  "dataLabel": "SIMULATED",
+  "retrospective": false,
+  "evaluatedAt": "2026-12-18T15:15:00+05:30",
+  "fetchedAt": "2026-12-18T15:15:00+05:30",
+  "cachedAt": "2026-12-18T15:15:00+05:30",
+  "cacheAgeSeconds": 0,
+  "partialCoverage": false,
+  "unsearchedDates": [],
+  "refreshCooldownActive": false,
+  "basis": { "...": "valid AlternativesBasis" },
+  "counts": {
+    "candidates": 3,
+    "listed": 0,
+    "departedOrCancelled": 1,
+    "infeasible": 2,
+    "invalid": 0,
+    "excluded": 0
+  },
+  "alternatives": [],
+  "seatDisclaimer": "Seat availability not verified. Book on the official railway platform."
 }
 ```
 
@@ -347,6 +485,7 @@ In credential-free `dev:stack` (`SIMULATED`) mode, preserves all response fields
 - `/stop` or `/stop <journeyId>` — stops monitoring the owned active journey (`STOPPED_BY_USER`), prompting for `<journeyId>` if multiple active journeys exist.
 - `/help` — lists available commands.
 - Inline `"Got it"` (`ack:<journeyId>:<episode>:<level>`) — verifies chat ownership, records `SK = ACK` via `acknowledgeJourney`, suppresses equal/lower repeats & CRITICAL reminders while keeping higher-severity alerts (`MISSED_CONFIRMED`) active.
+- Inline `"View Alternatives"` / `"Alternatives dekhein"` (`alt:<journeyId>:<episode>:<level>`) — verified against private chat ID, bound `telegramChatId`, `SENT` notification + matching `telegramMessageId`, active episode (or `RESOLVED_MISSED_CONFIRMED` within the 180-minute terminal window); invokes the shared cached `getJourneyAlternatives()` pipeline without changing ACK, alert state, or monitoring lifecycle, and replies with up to 3 ranked trains (with explicit IST date across midnight, transfer margin, provenance, data label, and seat disclaimer).
 
 ---
 
