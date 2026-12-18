@@ -1,0 +1,1218 @@
+{
+  "label": "SIMULATED",
+  "warningLevels": [
+    "AT_RISK",
+    "CRITICAL",
+    "MISSED"
+  ],
+  "scenarios": 8,
+  "profiles": 5,
+  "combinations": 40,
+  "excludedScenarios": [
+    "stale"
+  ],
+  "excluded": 5,
+  "feasible": 19,
+  "infeasible": 16,
+  "framesPerMethod": 90,
+  "adjacentPairs": 50,
+  "policy": {
+    "available": false,
+    "notifications": null,
+    "alertChurn": null
+  },
+  "metrics": [
+    {
+      "method": "naive",
+      "missed": 4,
+      "unnecessary": 12,
+      "stillWarningFeasible": 12,
+      "transitions": 8,
+      "unknown": 0,
+      "leadSamples": 12,
+      "meanLeadMinutes": 47
+    },
+    {
+      "method": "marginOnly",
+      "missed": 1,
+      "unnecessary": 12,
+      "stillWarningFeasible": 6,
+      "transitions": 20,
+      "unknown": 0,
+      "leadSamples": 15,
+      "meanLeadMinutes": 37.6
+    },
+    {
+      "method": "fogMode",
+      "missed": 0,
+      "unnecessary": 14,
+      "stillWarningFeasible": 8,
+      "transitions": 23,
+      "unknown": 5,
+      "leadSamples": 16,
+      "meanLeadMinutes": 39.375
+    }
+  ],
+  "rows": [
+    {
+      "scenario": "both-delayed",
+      "passenger": {
+        "profilePreset": "normal"
+      },
+      "required": 15,
+      "cutoff": "2026-12-17T16:35:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:06:00+05:30",
+        "departure": "2026-12-17T17:55:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "SAFE",
+          "fogMode": "WATCH"
+        }
+      ]
+    },
+    {
+      "scenario": "both-delayed",
+      "passenger": {
+        "profilePreset": "luggage"
+      },
+      "required": 25,
+      "cutoff": "2026-12-17T16:35:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:06:00+05:30",
+        "departure": "2026-12-17T17:55:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        }
+      ]
+    },
+    {
+      "scenario": "both-delayed",
+      "passenger": {
+        "profilePreset": "family"
+      },
+      "required": 30,
+      "cutoff": "2026-12-17T16:35:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:06:00+05:30",
+        "departure": "2026-12-17T17:55:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        }
+      ]
+    },
+    {
+      "scenario": "both-delayed",
+      "passenger": {
+        "profilePreset": "senior"
+      },
+      "required": 35,
+      "cutoff": "2026-12-17T16:35:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:06:00+05:30",
+        "departure": "2026-12-17T17:55:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "WATCH",
+          "fogMode": "AT_RISK"
+        }
+      ]
+    },
+    {
+      "scenario": "both-delayed",
+      "passenger": {
+        "profilePreset": "extra_mobility"
+      },
+      "required": 45,
+      "cutoff": "2026-12-17T16:35:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:06:00+05:30",
+        "departure": "2026-12-17T17:55:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "AT_RISK",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "first-delayed",
+      "passenger": {
+        "profilePreset": "normal"
+      },
+      "required": 15,
+      "cutoff": "2026-12-17T16:35:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:14:00+05:30",
+        "departure": "2026-12-17T17:31:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "AT_RISK",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "first-delayed",
+      "passenger": {
+        "profilePreset": "luggage"
+      },
+      "required": 25,
+      "cutoff": "2026-12-17T16:35:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:14:00+05:30",
+        "departure": "2026-12-17T17:31:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "first-delayed",
+      "passenger": {
+        "profilePreset": "family"
+      },
+      "required": 30,
+      "cutoff": "2026-12-17T16:35:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:14:00+05:30",
+        "departure": "2026-12-17T17:31:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "first-delayed",
+      "passenger": {
+        "profilePreset": "senior"
+      },
+      "required": 35,
+      "cutoff": "2026-12-17T16:35:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:14:00+05:30",
+        "departure": "2026-12-17T17:31:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "first-delayed",
+      "passenger": {
+        "profilePreset": "extra_mobility"
+      },
+      "required": 45,
+      "cutoff": "2026-12-17T16:35:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:14:00+05:30",
+        "departure": "2026-12-17T17:31:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "recovery",
+      "passenger": {
+        "profilePreset": "normal"
+      },
+      "required": 15,
+      "cutoff": "2026-12-17T16:40:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:14:00+05:30",
+        "departure": "2026-12-17T18:15:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "AT_RISK",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:10:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "SAFE",
+          "fogMode": "SAFE"
+        }
+      ]
+    },
+    {
+      "scenario": "recovery",
+      "passenger": {
+        "profilePreset": "luggage"
+      },
+      "required": 25,
+      "cutoff": "2026-12-17T16:40:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:14:00+05:30",
+        "departure": "2026-12-17T18:15:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:10:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "SAFE",
+          "fogMode": "SAFE"
+        }
+      ]
+    },
+    {
+      "scenario": "recovery",
+      "passenger": {
+        "profilePreset": "family"
+      },
+      "required": 30,
+      "cutoff": "2026-12-17T16:40:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:14:00+05:30",
+        "departure": "2026-12-17T18:15:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:10:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "SAFE",
+          "fogMode": "SAFE"
+        }
+      ]
+    },
+    {
+      "scenario": "recovery",
+      "passenger": {
+        "profilePreset": "senior"
+      },
+      "required": 35,
+      "cutoff": "2026-12-17T16:40:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:14:00+05:30",
+        "departure": "2026-12-17T18:15:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:10:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "SAFE",
+          "fogMode": "WATCH"
+        }
+      ]
+    },
+    {
+      "scenario": "recovery",
+      "passenger": {
+        "profilePreset": "extra_mobility"
+      },
+      "required": 45,
+      "cutoff": "2026-12-17T16:40:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:14:00+05:30",
+        "departure": "2026-12-17T18:15:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:10:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        }
+      ]
+    },
+    {
+      "scenario": "profiles",
+      "passenger": {
+        "profilePreset": "normal"
+      },
+      "required": 15,
+      "cutoff": "2026-12-17T17:05:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T16:50:00+05:30",
+        "departure": "2026-12-17T17:19:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:30:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "SAFE",
+          "fogMode": "SAFE"
+        },
+        {
+          "at": "2026-12-17T11:35:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        }
+      ]
+    },
+    {
+      "scenario": "profiles",
+      "passenger": {
+        "profilePreset": "luggage"
+      },
+      "required": 25,
+      "cutoff": "2026-12-17T17:05:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T16:50:00+05:30",
+        "departure": "2026-12-17T17:19:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:30:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:35:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
+        }
+      ]
+    },
+    {
+      "scenario": "profiles",
+      "passenger": {
+        "profilePreset": "family"
+      },
+      "required": 30,
+      "cutoff": "2026-12-17T17:05:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T16:50:00+05:30",
+        "departure": "2026-12-17T17:19:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:30:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:35:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "AT_RISK",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "profiles",
+      "passenger": {
+        "profilePreset": "senior"
+      },
+      "required": 35,
+      "cutoff": "2026-12-17T17:05:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T16:50:00+05:30",
+        "departure": "2026-12-17T17:19:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:30:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:35:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "profiles",
+      "passenger": {
+        "profilePreset": "extra_mobility"
+      },
+      "required": 45,
+      "cutoff": "2026-12-17T17:05:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T16:50:00+05:30",
+        "departure": "2026-12-17T17:19:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:30:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:35:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "stale",
+      "passenger": {
+        "profilePreset": "normal"
+      },
+      "required": 15,
+      "cutoff": "2026-12-17T16:46:00+05:30",
+      "outcome": null,
+      "feasible": null,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:15:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:16:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "UNKNOWN"
+        }
+      ]
+    },
+    {
+      "scenario": "stale",
+      "passenger": {
+        "profilePreset": "luggage"
+      },
+      "required": 25,
+      "cutoff": "2026-12-17T16:46:00+05:30",
+      "outcome": null,
+      "feasible": null,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:15:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:16:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "UNKNOWN"
+        }
+      ]
+    },
+    {
+      "scenario": "stale",
+      "passenger": {
+        "profilePreset": "family"
+      },
+      "required": 30,
+      "cutoff": "2026-12-17T16:46:00+05:30",
+      "outcome": null,
+      "feasible": null,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:15:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:16:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "UNKNOWN"
+        }
+      ]
+    },
+    {
+      "scenario": "stale",
+      "passenger": {
+        "profilePreset": "senior"
+      },
+      "required": 35,
+      "cutoff": "2026-12-17T16:46:00+05:30",
+      "outcome": null,
+      "feasible": null,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:15:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:16:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "AT_RISK",
+          "fogMode": "UNKNOWN"
+        }
+      ]
+    },
+    {
+      "scenario": "stale",
+      "passenger": {
+        "profilePreset": "extra_mobility"
+      },
+      "required": 45,
+      "cutoff": "2026-12-17T16:46:00+05:30",
+      "outcome": null,
+      "feasible": null,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:15:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:16:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "UNKNOWN"
+        }
+      ]
+    },
+    {
+      "scenario": "infeasible",
+      "passenger": {
+        "profilePreset": "normal"
+      },
+      "required": 15,
+      "cutoff": "2026-12-17T17:10:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T16:50:00+05:30",
+        "departure": "2026-12-17T17:13:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:20:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "SAFE",
+          "fogMode": "SAFE"
+        },
+        {
+          "at": "2026-12-17T11:30:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "SAFE",
+          "fogMode": "SAFE"
+        },
+        {
+          "at": "2026-12-17T11:35:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:40:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "AT_RISK",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "infeasible",
+      "passenger": {
+        "profilePreset": "luggage"
+      },
+      "required": 25,
+      "cutoff": "2026-12-17T17:10:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T16:50:00+05:30",
+        "departure": "2026-12-17T17:13:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:20:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "SAFE",
+          "fogMode": "SAFE"
+        },
+        {
+          "at": "2026-12-17T11:30:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:35:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:40:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "infeasible",
+      "passenger": {
+        "profilePreset": "family"
+      },
+      "required": 30,
+      "cutoff": "2026-12-17T17:10:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T16:50:00+05:30",
+        "departure": "2026-12-17T17:13:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:20:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "SAFE",
+          "fogMode": "SAFE"
+        },
+        {
+          "at": "2026-12-17T11:30:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:35:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "AT_RISK",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:40:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "infeasible",
+      "passenger": {
+        "profilePreset": "senior"
+      },
+      "required": 35,
+      "cutoff": "2026-12-17T17:10:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T16:50:00+05:30",
+        "departure": "2026-12-17T17:13:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:20:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:30:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:35:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:40:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "infeasible",
+      "passenger": {
+        "profilePreset": "extra_mobility"
+      },
+      "required": 45,
+      "cutoff": "2026-12-17T17:10:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T16:50:00+05:30",
+        "departure": "2026-12-17T17:13:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:20:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        },
+        {
+          "at": "2026-12-17T11:30:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "AT_RISK",
+          "fogMode": "AT_RISK"
+        },
+        {
+          "at": "2026-12-17T11:35:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        },
+        {
+          "at": "2026-12-17T11:40:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "twin-late",
+      "passenger": {
+        "profilePreset": "normal"
+      },
+      "required": 15,
+      "cutoff": "2026-12-17T16:30:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:10:00+05:30",
+        "departure": "2026-12-17T17:31:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        }
+      ]
+    },
+    {
+      "scenario": "twin-late",
+      "passenger": {
+        "profilePreset": "luggage"
+      },
+      "required": 25,
+      "cutoff": "2026-12-17T16:30:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:10:00+05:30",
+        "departure": "2026-12-17T17:31:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "AT_RISK"
+        }
+      ]
+    },
+    {
+      "scenario": "twin-late",
+      "passenger": {
+        "profilePreset": "family"
+      },
+      "required": 30,
+      "cutoff": "2026-12-17T16:30:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:10:00+05:30",
+        "departure": "2026-12-17T17:31:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "AT_RISK",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "twin-late",
+      "passenger": {
+        "profilePreset": "senior"
+      },
+      "required": 35,
+      "cutoff": "2026-12-17T16:30:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:10:00+05:30",
+        "departure": "2026-12-17T17:31:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "AT_RISK",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "twin-late",
+      "passenger": {
+        "profilePreset": "extra_mobility"
+      },
+      "required": 45,
+      "cutoff": "2026-12-17T16:30:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T17:10:00+05:30",
+        "departure": "2026-12-17T17:31:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "twin-on-time",
+      "passenger": {
+        "profilePreset": "normal"
+      },
+      "required": 15,
+      "cutoff": "2026-12-17T16:30:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T16:56:00+05:30",
+        "departure": "2026-12-17T17:33:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "WATCH"
+        }
+      ]
+    },
+    {
+      "scenario": "twin-on-time",
+      "passenger": {
+        "profilePreset": "luggage"
+      },
+      "required": 25,
+      "cutoff": "2026-12-17T16:30:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T16:56:00+05:30",
+        "departure": "2026-12-17T17:33:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "WATCH",
+          "marginOnly": "WATCH",
+          "fogMode": "AT_RISK"
+        }
+      ]
+    },
+    {
+      "scenario": "twin-on-time",
+      "passenger": {
+        "profilePreset": "family"
+      },
+      "required": 30,
+      "cutoff": "2026-12-17T16:30:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T16:56:00+05:30",
+        "departure": "2026-12-17T17:33:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "AT_RISK",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "twin-on-time",
+      "passenger": {
+        "profilePreset": "senior"
+      },
+      "required": 35,
+      "cutoff": "2026-12-17T16:30:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T16:56:00+05:30",
+        "departure": "2026-12-17T17:33:00+05:30"
+      },
+      "feasible": true,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "AT_RISK",
+          "marginOnly": "AT_RISK",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    },
+    {
+      "scenario": "twin-on-time",
+      "passenger": {
+        "profilePreset": "extra_mobility"
+      },
+      "required": 45,
+      "cutoff": "2026-12-17T16:30:00+05:30",
+      "outcome": {
+        "kind": "SIMULATED",
+        "arrival": "2026-12-17T16:56:00+05:30",
+        "departure": "2026-12-17T17:33:00+05:30"
+      },
+      "feasible": false,
+      "timeline": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "naive": "CRITICAL",
+          "marginOnly": "CRITICAL",
+          "fogMode": "CRITICAL"
+        }
+      ]
+    }
+  ]
+}
