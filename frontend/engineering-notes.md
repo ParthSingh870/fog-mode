@@ -20,3 +20,14 @@ The [offline tests](./tests/frontend.test.ts) substitute HTTP transport for in-p
 - Only health, creation and risk routes were implemented at M0. Journey retrieval, search, alternatives, history, replay and notification controls are not integrated. Advice to check backups is not an in-app train recommendation. RECORDED refers to reconstruction, not historical live predictions. LIVE and RECORDED were not verified end to end.
 - The simulated setup hint describes the bundled fixed scenario, not arbitrary external simulation servers. Do not use this local harness as a public service. Keep credentials and private railway files out of browser assets and Vite variables.
 - M1 owns only frontend files. Coordinate changes to service types, scenario exports, data contracts or replay module ownership with the backend developer.
+
+## M2 — deterministic assessment replay
+
+[Replay](./src/replay/engine.ts) accepts a scenario, a passenger profile and a clock with `now(): string` (ISO timestamp with offset). It samples the clock once, then rebuilds the timeline through that instant, including a final evaluation there. Seeking backwards retains no state. [Scenario data](./dev/replayScenarios.ts) uses the existing Node-only demo factory; pass its plain output to the browser-safe engine, not the factory itself. No historical data is included.
+
+- Inputs are complete SIMULATED snapshots, not patches. The producer must supply only information actually available at receipt (`fetchedAt`). Future predictions and schedules are legitimate; observed events and source updates after receipt are rejected. A delayed older source revision cannot replace a newer known one. Equal-time updates are batched, with input order breaking revision ties.
+- Each train advances independently. Ticks reuse the last snapshots without refreshing their timestamps. The shared evaluator runs in live **freshness** mode with simulated time, not live acquisition. Its risk evaluation carries provenance, ages, margins and reasons. A missing train is null in the frame.
+- The evaluator also computes the naive comparison using the same visible A estimate and B schedule. It is null without those inputs. This comparator ignores B updates and freshness by design; it is not passenger guidance. Run the profiles scenario once per passenger setting.
+- No standalone teammate alert policy was available. Frames contain assessments, not notification decisions or delivery claims. The shared ReplayFrame requires a policy decision, so M2 uses a frontend-only AssessmentFrame until integration is agreed. UI and backtesting are out of scope.
+
+Focused checks from the frontend directory: `node --import tsx --test --test-timeout=10000 tests/replay.test.ts` and `npm.cmd run typecheck`.
