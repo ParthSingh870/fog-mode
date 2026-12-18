@@ -6,10 +6,11 @@ import {
 import { PROFILE_MINUTES, type ProfilePreset, type RiskLevel, type TimePoint } from '../../../shared/types';
 import { formatMinutesAndSeconds } from '../../../shared/engine';
 import type { AssessmentFrame, Passenger, Scenario } from './engine';
-import { playback, start, visibleFrames } from './playback';
+import { playback, start, visibleFrames, visibleOutcome } from './playback';
 import { Reliability } from './Reliability';
 
 const stories: Record<string, [string, string]> = {
+  patna: ['Featured · Patna Junction', 'The incoming train is late. Should you change plans? Watch what the connecting train reports.'],
   recovery: ['The connecting train', 'Does the timetable tell the whole story? Follow both trains and compare.'],
   'both-delayed': ['Two moving estimates', 'See how the gap changes when both trains report new times.'],
   'first-delayed': ['Incoming train delay', 'Watch the transfer window as your arrival estimate changes.'],
@@ -116,7 +117,36 @@ export function Comparison({ frames, station, seek }: {
   </>;
 }
 
+export function Outcome({ ending, passenger, custom, back }: {
+  ending: NonNullable<ReturnType<typeof visibleOutcome>>; passenger: Passenger; custom: string; back: () => void;
+}) {
+  const { gap, arrival, departure } = ending;
+  const required = passenger.profilePreset === 'custom' ? passenger.requiredTransferMinutes : PROFILE_MINUTES[passenger.profilePreset];
+  const rows: [ProfilePreset, string, number][] = (Object.keys(profiles) as (keyof typeof profiles)[])
+    .map(id => [id, id === 'extra_mobility' ? 'Extra mobility' : profiles[id], PROFILE_MINUTES[id]]);
+  if (/^\d+$/.test(custom) && Number(custom) >= 1 && Number(custom) <= 240)
+    rows.push(['custom', 'Custom', Number(custom)]);
+  return <section className="panel rp-outcome">
+    <strong>SIMULATED · Retrospective outcome · Not a prediction</strong>
+    <h2 role="status">{gap >= required ? 'Enough time on paper' : 'Not enough transfer time'} · {duration(gap - required)} margin</h2>
+    <p>Patna Junction · Observed arrival {hm(arrival)} → observed departure {hm(departure)} IST.</p>
+    <p>Transfer gap: <b>{duration(gap)}</b> · You need <b>{duration(required)}</b>.</p>
+    <table>
+      <caption>Same trains, different transfer needs</caption>
+      <thead><tr><th>Profile</th><th>Needs</th><th>Margin</th><th>Feasible?</th></tr></thead>
+      <tbody>{rows.map(([id, name, minutes]) => <tr key={id} aria-current={id === passenger.profilePreset}>
+        <th scope="row">{name}</th><td>{duration(minutes)}</td>
+        <td>{gap > minutes ? '+' : ''}{duration(gap - minutes)}</td><td>{gap >= minutes ? 'Yes' : 'No'}</td>
+      </tr>)}</tbody>
+    </table>
+    <p>The gap is fixed. A longer transfer leaves less time to spare. Select Custom above to try your own time.</p>
+    <p>Temporal feasibility does not establish whether a passenger actually boarded the train.</p>
+    <button className="text-action" onClick={back}>← Last decision before the outcome</button>
+  </section>;
+}
+
 export function Replay({ scenarios }: { scenarios: Scenario[] }) {
+  if (scenarios.some(s => s.label !== 'SIMULATED')) throw new Error('Public Replay accepts only simulations.');
   const [state, dispatch] = useReducer(playback, scenarios.find(s => s.id === 'recovery') ?? scenarios[0]!, start);
   const [profile, setProfile] = useState<ProfilePreset>('luggage');
   const [custom, setCustom] = useState('25');
@@ -129,6 +159,8 @@ export function Replay({ scenarios }: { scenarios: Scenario[] }) {
       ? { profilePreset: 'custom', requiredTransferMinutes: Number(custom) } : null;
   const seek = (index: number) => dispatch({ type: 'seek', index });
   const frames = passenger && visibleFrames(state, passenger);
+  const ending = visibleOutcome(state);
+  const featured = scenarios.find(s => s.id === 'patna');
 
   useEffect(() => {
     if (!playing) return;
@@ -142,6 +174,8 @@ export function Replay({ scenarios }: { scenarios: Scenario[] }) {
       <span><FlaskConical size={16} aria-hidden />SIMULATED · Not live</span>
     </div>
     <section className="panel rp-player" aria-label="Replay controls">
+      {featured && scenario !== featured && <button className="text-action" onClick={() =>
+        dispatch({ type: 'switch', scenario: featured })}>Try the featured Patna Junction journey →</button>}
       <div className="rp-fields">
         <div>
           <label htmlFor="rp-story">Scenario</label>
@@ -167,11 +201,12 @@ export function Replay({ scenarios }: { scenarios: Scenario[] }) {
             onChange={e => { dispatch({ type: 'profile' }); setCustom(e.target.value); }} />
         </div>}
       </div>
-      <p>{stories[scenario.id]?.[1]} <a className="rp-jump" href="#rp-lab" onClick={e => {
+      <p>{stories[scenario.id]?.[1]} {!ending && passenger && <a className="rp-jump" href="#rp-lab" onClick={e => {
         e.preventDefault();
         document.getElementById('rp-lab')?.focus();
-      }}>Try alert decisions ↓</a></p>
-      <p>Reconstructed from simulated updates. Not recorded live predictions.</p>
+      }}>Try alert decisions ↓</a>}</p>
+      <p>{scenario.ending ? 'SIMULATED · Reconstructed from observed timestamps.' :
+        'Reconstructed from simulated updates.'} Not recorded live predictions.</p>
       <div className="rp-controls">
         <div className="rp-clock"><span>Replay clock · {date.format(Date.parse(at))}</span>
           <time dateTime={at}>{hm(at)} IST</time></div>
@@ -194,7 +229,8 @@ export function Replay({ scenarios }: { scenarios: Scenario[] }) {
         </div>
       </div>
     </section>
-    {frames ? <>
+    {ending && passenger ? <Outcome ending={ending} passenger={passenger} custom={custom} back={() => seek(index - 1)} /> :
+      frames ? <>
       <Comparison frames={frames} station={scenario.interchangeStation} seek={seek} />
       <Reliability frames={frames} state={state} dispatch={dispatch} />
     </>

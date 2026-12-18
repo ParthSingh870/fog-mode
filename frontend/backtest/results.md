@@ -21,6 +21,17 @@ Phase 4 versus immediate Fog Mode: actionable decisions +1 (2.8%); all decisions
 | Fog Mode immediate | 39 | 36 | 0 | 0 | 0 | 3 | 3 | 2/16 | 13/19 | 18 |
 | Phase 4 policy | 50 | 37 | 11 | 8 | 5 | 0 | 0 | 4/16 | 11/19 | 17 |
 
+### Warning burden
+
+35 runs scored against endings; 5 excluded. Needless in hindsight means at least one actionable warning with ≥10 minutes of final spare time. This is a subset of feasible warned runs. All decisions per journey includes non-warning notices and all 40 runs. Railway request volume was not measured.
+
+| Strategy | Needless / ≥10 min spare | All decisions / journey |
+|---|---:|---:|
+| First train only immediate | 8/12 | 0.725 |
+| Both, raw margin immediate | 6/12 | 0.875 |
+| Fog Mode immediate | 8/12 | 0.975 |
+| Phase 4 policy | 6/12 | 1.250 |
+
 ### Timing in minutes · mean (sample count)
 
 | Strategy | Runs detecting risk | Delay to decision | A arrival lead | B departure lead | Matched A lead | Matched B lead |

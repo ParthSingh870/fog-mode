@@ -9,6 +9,7 @@ const average = ({ minutes, n }: { minutes: number | null; n: number }) =>
 
 export function markdown(result: Results) {
   const r = result;
+  if (r.label !== 'SIMULATED') throw new Error('This public report is for simulations only');
   const names = { naive: 'First train only', marginOnly: 'Both, raw margin', fogMode: 'Fog Mode', policy: 'Phase 4 policy' };
   const label = (key: keyof typeof names) => names[key] + (key === 'policy' ? '' : ' immediate');
   const control = r.policy.metrics.find(m => m.strategy === 'fogMode')!;
@@ -48,6 +49,15 @@ export function markdown(result: Results) {
     ...r.policy.metrics.map(m => '| ' + [label(m.strategy), m.total, m.actionable, m.repeated, m.watch,
       m.unknown, m.recoveries, m.churn, m.missed + '/' + r.infeasible,
       m.feasibleWarned + '/' + r.feasible, m.feasibleDecisions].join(' | ') + ' |'),
+    '',
+    '### Warning burden',
+    '',
+    r.evaluated + ' runs scored against endings; ' + r.excluded + ' excluded. Needless in hindsight means at least one actionable warning with ≥10 minutes of final spare time. This is a subset of feasible warned runs. All decisions per journey includes non-warning notices and all ' + r.combinations + ' runs. Railway request volume was not measured.',
+    '',
+    '| Strategy | Needless / ≥10 min spare | All decisions / journey |',
+    '|---|---:|---:|',
+    ...r.policy.metrics.map(m => '| ' + label(m.strategy) + ' | ' + m.needlessWarned + '/' + m.ampleRuns +
+      ' | ' + m.decisionsPerJourney.toFixed(3) + ' |'),
     '',
     '### Timing in minutes · mean (sample count)',
     '',

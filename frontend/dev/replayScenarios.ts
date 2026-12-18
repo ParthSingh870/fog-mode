@@ -1,4 +1,5 @@
 import { createDemoScenarioFrames } from '../../backend/workers/demoScenario';
+import { patnaScenario } from './patna';
 import type { TrainSnapshot } from '../../shared/types';
 import type { Scenario } from '../src/replay/engine';
 
@@ -52,5 +53,6 @@ export function simulatedScenarios(): Scenario[] {
     ]),
     scenario('stale', 'Railway updates stop', [first, second], ['16:45', '16:46']),
     scenario('infeasible', 'Changing transfer window', existing.flatMap(item => Object.values(item.snapshots))),
+    patnaScenario(),
   ];
 }

@@ -72,7 +72,9 @@ export function Reliability({ frames, state, dispatch }: {
   const current = rows.at(-1)!;
   const closed = current.status !== 'ACTIVE';
   const next = state.steps[state.index + 1];
-  const canDuplicate = !closed && !state.frozenAt && !state.duplicates.includes(current.at) &&
+  const remaining = state.scenario.decisionCutoff ?
+    Date.parse(state.scenario.decisionCutoff) - Date.parse(current.at) : Infinity;
+  const canDuplicate = remaining > 0 && !closed && !state.frozenAt && !state.duplicates.includes(current.at) &&
     (!next || Date.parse(next) - Date.parse(current.at) > 60_000);
   return <section className="panel rp-lab" aria-labelledby="rp-lab">
     <h2 id="rp-lab" tabIndex={-1}>When should Fog Mode notify you?</h2>
@@ -81,7 +83,7 @@ export function Reliability({ frames, state, dispatch }: {
     <div className="rp-reason" role="status"><Decision row={current} /></div>
     <div className="rp-lab-actions">
       <button className="rp-reset" disabled={!canDuplicate} onClick={() => dispatch({ type: 'duplicate' })}>Duplicate update</button>
-      <button className="rp-reset" disabled={closed || !!state.frozenAt || frames.at(-1)?.fogMode.stale}
+      <button className="rp-reset" disabled={remaining < 16 * 60_000 || closed || !!state.frozenAt || frames.at(-1)?.fogMode.stale}
         onClick={() => dispatch({ type: 'freeze' })}>Stale feed</button>
       <button className="rp-reset" disabled={closed || !current.event || !eligible(current.event) || current.acknowledged}
         onClick={() => dispatch({ type: 'ack' })}>Got it</button>

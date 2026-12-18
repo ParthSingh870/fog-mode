@@ -11,7 +11,9 @@ type Train = Pick<TrainSnapshot, 'trainNumber' | 'startDate'>;
 export interface Scenario {
   id: string;
   title: string;
-  label: 'SIMULATED';
+  label: 'SIMULATED' | 'RECORDED';
+  decisionCutoff?: string;
+  ending?: { arrival: string; departure: string };
   interchangeStation: string;
   trainA: Train;
   trainB: Train;
@@ -27,7 +29,7 @@ export interface ReplayClock {
 // The shared ReplayFrame requires a policy decision that the risk evaluator does not supply.
 export interface AssessmentFrame {
   at: string;
-  label: 'SIMULATED';
+  label: Scenario['label'];
   trainA: TrainSnapshot | null;
   trainB: TrainSnapshot | null;
   requiredTransferMinutes: number;
@@ -48,9 +50,9 @@ function sameTrain(a: Train, b: Train) {
   return a.trainNumber === b.trainNumber && a.startDate === b.startDate;
 }
 
-function accept(previous: TrainSnapshot | null, next: TrainSnapshot, received: number) {
-  if (next.label !== 'SIMULATED' || next.source !== 'simulated') {
-    throw new Error('Only SIMULATED snapshots are supported.');
+function accept(previous: TrainSnapshot | null, next: TrainSnapshot, received: number, label: Scenario['label']) {
+  if (next.label !== label || next.source !== label.toLowerCase()) {
+    throw new Error('Expected ' + label + ' snapshots.');
   }
   if (next.sourceUpdatedAt !== undefined && instant(next.sourceUpdatedAt) > received) {
     throw new Error('Future source update in replay snapshot.');
@@ -68,22 +70,22 @@ function accept(previous: TrainSnapshot | null, next: TrainSnapshot, received: n
   return next;
 }
 
-function missing(train: Train, at: string): TrainSnapshot {
+function missing(train: Train, at: string, label: Scenario['label']): TrainSnapshot {
   return { trainNumber: train.trainNumber, startDate: train.startDate, calls: [],
-    fetchedAt: at, label: 'SIMULATED', source: 'simulated' };
+    fetchedAt: at, label, source: label === 'RECORDED' ? 'recorded' : 'simulated' };
 }
 
 /** Rebuild the visible prefix on every call, including when seeking backwards. */
 export function replay(scenario: Scenario, passenger: Passenger, clock: ReplayClock): AssessmentFrame[] {
-  const end = instant(clock.now());
+  const end = Math.min(instant(clock.now()), scenario.decisionCutoff ? instant(scenario.decisionCutoff) : Infinity);
   const requiredTransferMinutes = passenger.profilePreset === 'custom'
     ? passenger.requiredTransferMinutes : PROFILE_MINUTES[passenger.profilePreset];
   if (!Number.isInteger(requiredTransferMinutes) || requiredTransferMinutes < 1 || requiredTransferMinutes > 240) {
     throw new RangeError('Transfer time must be 1–240 whole minutes.');
   }
   const { trainA, trainB, interchangeStation } = scenario;
-  if (scenario.label !== 'SIMULATED' || sameTrain(trainA, trainB)) {
-    throw new Error('Expected two distinct simulated train runs.');
+  if (!['SIMULATED', 'RECORDED'].includes(scenario.label) || sameTrain(trainA, trainB)) {
+    throw new Error('Expected two distinct offline train runs.');
   }
 
   // At equal instants apply all receipts before evaluating once. Input order breaks ties.
@@ -106,13 +108,13 @@ export function replay(scenario: Scenario, passenger: Passenger, clock: ReplayCl
   const frames: AssessmentFrame[] = [];
   for (const [time, batch] of [...events].sort(([left], [right]) => left - right)) {
     for (const snapshot of batch) {
-      if (sameTrain(snapshot, trainA)) a = accept(a, snapshot, time);
-      else if (sameTrain(snapshot, trainB)) b = accept(b, snapshot, time);
+      if (sameTrain(snapshot, trainA)) a = accept(a, snapshot, time, scenario.label);
+      else if (sameTrain(snapshot, trainB)) b = accept(b, snapshot, time, scenario.label);
       else throw new Error('Observation does not belong to this connection.');
     }
     const at = new Date(time).toISOString();
     const fogMode = evaluate({
-      trainA: a ?? missing(trainA, at), trainB: b ?? missing(trainB, at),
+      trainA: a ?? missing(trainA, at, scenario.label), trainB: b ?? missing(trainB, at, scenario.label),
       interchangeStation, requiredTransferMinutes, now: at, mode: 'live',
     });
     // evaluate calls evaluateNaiveAOnly with the same A estimate and B schedule.

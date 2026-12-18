@@ -7,7 +7,7 @@ import { decisionMetrics } from './decisionMetrics';
 export interface Experiment {
   scenario: Scenario;
   cutoff: string;
-  outcome: { kind: 'SIMULATED'; arrival: string; departure: string } | null;
+  outcome: { kind: Scenario['label']; arrival: string; departure: string } | null;
 }
 
 const methods = ['naive', 'marginOnly', 'fogMode'] as const;
@@ -44,7 +44,7 @@ function score({ scenario, cutoff, outcome }: Experiment, passenger: Passenger) 
   if (outcome) {
     const arrival = Date.parse(outcome.arrival);
     const departure = Date.parse(outcome.departure);
-    if (outcome.kind !== 'SIMULATED' || ![outcome.arrival, outcome.departure].every(t =>
+    if (outcome.kind !== scenario.label || ![outcome.arrival, outcome.departure].every(t =>
       /T.*(Z|[+-]\d\d:\d\d)$/.test(t) && Number.isFinite(Date.parse(t))) ||
       departure <= Date.parse(cutoff)) throw new Error('Invalid ending or cutoff: ' + scenario.id);
     if (frames.some(({ fogMode: ev }) => ev.etdB?.provenance === 'observed' ||
@@ -79,10 +79,13 @@ function summarize(rows: ReturnType<typeof score>[], method: Method) {
 }
 
 export function backtest(experiments: Experiment[], passengers: Passenger[] = presets) {
+  const label = experiments[0]?.scenario.label;
+  if (!label || !passengers.length || experiments.some(item => item.scenario.label !== label))
+    throw new Error('Expected a non-empty benchmark with one data mode');
   const rows = experiments.flatMap(item => passengers.map(p => score(item, p)));
   const frames = rows.reduce((sum, row) => sum + row.timeline.length, 0);
   return {
-    label: 'SIMULATED', warningLevels,
+    label, warningLevels, evaluated: rows.filter(row => row.feasible !== null).length,
     scenarios: experiments.length, profiles: passengers.length, combinations: rows.length,
     excludedScenarios: experiments.filter(item => !item.outcome).map(item => item.scenario.id),
     excluded: rows.filter(row => row.feasible === null).length,

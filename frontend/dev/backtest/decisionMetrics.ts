@@ -38,6 +38,8 @@ function measure(run: Run, strategy: Strategy) {
 }
 
 export function decisionMetrics(rows: Run[]) {
+  const ample = rows.map(row => row.outcome !== null &&
+    minutes(row.outcome.departure, row.outcome.arrival) - row.required >= 10);
   const matched = rows.filter(row => row.feasible === false &&
     strategies.every(s => row.decisions[s].some(e => category(e) === 'actionable')));
   const metrics = strategies.map(strategy => {
@@ -47,6 +49,9 @@ export function decisionMetrics(rows: Run[]) {
       runs.reduce((acc, run) => acc + run[key], 0);
     return {
       strategy, total: sum('total'), actionable: sum('actionable'), repeated: sum('repeated'),
+      decisionsPerJourney: sum('total') / rows.length,
+      ampleRuns: ample.filter(Boolean).length,
+      needlessWarned: runs.filter((r, i) => ample[i] && r.first).length,
       watch: sum('watch'), unknown: sum('unknown'), recoveries: sum('recoveries'), churn: sum('churn'),
       missed: runs.filter((r, i) => rows[i]!.feasible === false && !r.first).length,
       feasibleWarned: runs.filter((r, i) => rows[i]!.feasible === true && r.first).length,

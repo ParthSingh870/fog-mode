@@ -1,4 +1,11 @@
 .replay { display: grid; gap: 20px; font-size: 15px; }
+.rp-outcome { border-top: 4px solid var(--teal); line-height: 1.6; }
+.rp-outcome > strong { color: var(--teal); font-size: 14px; }
+.rp-outcome :is(h2,p) { margin-top: 10px; }
+.rp-outcome table { width: 100%; margin-block: 18px; text-align: left; font-size: clamp(12px, 3.3vw, 15px); }
+.rp-outcome caption { text-align: left; font-weight: 700; margin-bottom: 8px; }
+.rp-outcome :is(td,th) { border-top: 1px solid var(--line); padding: 10px 3px; }
+.rp-outcome tr[aria-current=true] { background: #e4f1f0; font-weight: 750; }
 .rp-jump { color: var(--teal); font-weight: 750; text-decoration: underline; }
 #rp-lab { scroll-margin-top: 20px; }
 .rp-lab { overflow-wrap: anywhere; line-height: 1.55; }

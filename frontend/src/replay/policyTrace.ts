@@ -73,4 +73,3 @@ export function policyTrace(frames: AssessmentFrame[], options: Options = {}) {
 export function eligible(event: Notice) {
   return ['ESCALATION', 'REMINDER', 'MISSED_ESTIMATED'].includes(event.kind);
 }
-

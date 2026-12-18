@@ -49,7 +49,19 @@ LIVE uses continuous checks; RECORDED is a single retrospective assessment. Neit
 
 For Replay alone, only the frontend terminal is needed. Open [Replay](http://127.0.0.1:5173/#replay), keep **The connecting train** and **Luggage**, then press **Play**. Compare the scheduled departure with the latest estimate at each step. Use the slider or a previous timeline row to seek and pause. Changes to the transfer profile recalculate the visible history at the same clock time.
 
-The six simulations use receipt and clock steps, not real-time intervals. At 1× each step lasts four seconds. The browser evaluates synthetic inputs locally; Replay does not fetch live data or simulate notification delivery.
+The six original simulations and the featured journey use receipt and clock steps, not real-time intervals. At 1× each step lasts four seconds. Replay assumes immediate dashboard receipt for policy feedback, but never contacts a provider or sends messages.
+
+## Featured Patna Junction journey (M7A)
+
+Choose **Try the featured Patna Junction journey**, keep Luggage and play. This is a fictional SIMULATED interchange, not a published railway record. Compare the two trackers at 09:17 and 09:33 IST. The connecting train's delay changes the estimate; the timetable alone does not. The final step switches to the observed outcome instead of issuing another warning. Try Senior or set Custom to 33 minutes. Use the back button on the card to return to the last assessment.
+
+Duplicate update preserves the source timestamps. Stale feed skips new receipts and moves forward 16 minutes where the decision window allows it. Reset restores the original journey. Got it applies to the selected alert after its decision; it does not resolve the risk.
+
+## Offline benchmark and historical inputs
+
+From the repository root run `npm.cmd run backtest --prefix frontend`. This regenerates [Markdown](./backtest/results.md) and [JSON](./backtest/results.json) for the original eight synthetic cases only. The optional [B1 entry point](../backtest/run.ts) delegates to that same runner. The root npm wrapper is not present in this checkout.
+
+See [Replay methodology](../docs/replay.md) for the station fixture contract, as-of rules, outcome scoring and permissions.
 
 ## Configuration and checks
 
