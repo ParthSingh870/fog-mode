@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, FlaskConical, History, Radio, Route, TrainFront } from 'lucide-react';
-import { describeError, journeyApi, readMode, type PublicJourneySummary } from './api';
+import { ApiError, continuousMode, describeError, journeyApi, readMode, type PublicJourneySummary } from './api';
 import { blank, demo } from './journey';
 import { Setup } from './Setup';
 import { Monitor } from './Monitor';
@@ -17,7 +17,8 @@ const scenarios = __REPLAY_SCENARIOS__;
 const pages = [['setup', 'Setup', Route], ['monitor', 'Monitor', Activity], ['replay', 'Replay', History]] as const;
 const currentPage = () => pages.find(([id]) => location.hash === '#' + id)?.[0] ?? 'setup';
 
-function App({ mode }: { mode: PublicJourneySummary['dataMode'] }) {
+function App({ mode, continuous }: { mode: PublicJourneySummary['dataMode']; continuous: boolean }) {
+  const [active, setActive] = useState(false);
   const [page, setPage] = useState(currentPage);
   const [values, setValues] = useState(mode === 'SIMULATED' ? demo : blank);
   const [journey, setJourney] = useState<PublicJourneySummary>();
@@ -30,8 +31,6 @@ function App({ mode }: { mode: PublicJourneySummary['dataMode'] }) {
 
   useEffect(() => {
     function navigate() {
-      request.current?.abort();
-      setPending(false);
       setPage(currentPage());
       window.scrollTo(0, 0);
       main.current?.focus({ preventScroll: true });
@@ -44,20 +43,21 @@ function App({ mode }: { mode: PublicJourneySummary['dataMode'] }) {
   }, []);
 
   async function start(input: Parameters<typeof api.create>[0]) {
-    if (pending) return;
+    if (request.current || active) return;
     const controller = new AbortController();
     request.current = controller;
     setPending(true);
     setFailure('');
-    setJourney(undefined);
     try {
       const created = await api.create(input, controller.signal);
       if (controller.signal.aborted) return;
       setJourney(created);
-      location.hash = 'monitor';
+      setActive(continuous);
+      if (currentPage() === 'setup') location.hash = 'monitor';
     } catch (error) {
       if (!controller.signal.aborted) setFailure(describeError(error));
     } finally {
+      request.current = null;
       if (!controller.signal.aborted) setPending(false);
     }
   }
@@ -75,10 +75,10 @@ function App({ mode }: { mode: PublicJourneySummary['dataMode'] }) {
       {page === 'setup' ? <Setup values={values} update={next => {
         setValues(next);
         setFailure('');
-        if (pending) { request.current?.abort(); setPending(false); }
-      }} mode={mode} pending={pending} failure={failure} submit={start} /> :
+      }} mode={mode} active={active} continuous={continuous} pending={pending} failure={failure} submit={start} /> :
         page === 'replay' ? <Replay scenarios={scenarios} /> :
-        journey ? <Monitor journey={journey} api={api} /> :
+        pending ? <p role="status">Creating journey…</p> :
+        journey ? <Monitor key={journey.journeyId} journey={journey} api={api} continuous={continuous} onActive={setActive} /> :
           <div className="panel empty">
             <TrainFront aria-hidden /><h1>No journey selected</h1><p>Set up your two trains to check the connection.</p>
             <a className="primary" href="#setup">Go to setup</a>
@@ -90,7 +90,13 @@ function App({ mode }: { mode: PublicJourneySummary['dataMode'] }) {
 const api = journeyApi(import.meta.env.VITE_API_URL ?? '/api');
 const root = createRoot(document.getElementById('root')!);
 try {
-  root.render(<App mode={readMode(import.meta.env.VITE_DATA_MODE)} />);
+  const mode = readMode(import.meta.env.VITE_DATA_MODE);
+  const continuous = continuousMode(mode, import.meta.env.VITE_MONITORING);
+  const endpoint = new URL(import.meta.env.VITE_API_URL ?? '/api', location.origin);
+  if ((continuous || mode !== 'SIMULATED') && (endpoint.port === '3002' ||
+      (import.meta.env.DEV && endpoint.origin === location.origin && endpoint.pathname.replace(/\/+$/, '') === '/api')))
+    throw new ApiError('The local /api proxy is a fixed simulation. Configure a separate API URL.');
+  root.render(<App mode={mode} continuous={continuous} />);
 } catch (error) {
   root.render(<p role="alert">{describeError(error)}</p>);
 }

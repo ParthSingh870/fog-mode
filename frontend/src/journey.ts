@@ -23,6 +23,8 @@ export const demo: FormValues = {
 
 export type Errors = Partial<Record<keyof FormValues, string>>;
 
+export const stationName = (code: string) => code === 'PNBE' ? 'Patna Junction (PNBE)' : code;
+
 function validDate(value: string) {
   const date = new Date(value + 'T00:00:00Z');
   return /^\d{4}-\d{2}-\d{2}$/.test(value) && !value.startsWith('0000') &&
@@ -41,6 +43,8 @@ export function prepare(values: FormValues, dataMode: DataLabel):
   if (!/^\d{3,10}$/.test(trainBNumber)) errors.trainBNumber = trainHint;
   if (!validDate(trainADate)) errors.trainADate = 'Choose a valid start date.';
   if (!validDate(trainBDate)) errors.trainBDate = 'Choose a valid start date.';
+  if (!errors.trainANumber && trainANumber === trainBNumber && trainADate === trainBDate && !errors.trainBDate)
+    errors.trainBNumber = 'Choose a different service for the connection.';
   if (!/^[A-Z0-9]{2,10}$/.test(interchangeStation)) {
     errors.interchangeStation = 'Enter the station code (2–10 letters or digits).';
   }

@@ -24,11 +24,26 @@ Open [Fog Mode](http://127.0.0.1:5173/). Vite proxies `/api/` to the local demo 
 
 ## Try the connection
 
-1. Select **Reset demo** and **Start monitoring**. This checks 99201 → 99202 at PNBE on 17 December 2026, with the luggage profile.
+1. Select **Reset demo** and **Check connection**. This checks 99201 → 99202 at PNBE on 17 December 2026, with the luggage profile.
 2. The simulated clock is fixed at 16:59 IST. Arrival was observed at 16:50 and departure is predicted for 17:21. The original gap is 31 minutes, but only 22 minutes remain. Transfer progress is unknown.
 3. Return to Setup and try a different profile or enter 1–240 whole minutes under Custom. Submitting creates a new journey and runs the same backend evaluation. Other train/date/station combinations may have incomplete data.
 
 Setup validates numbers, origin dates and station codes. Monitor displays the assessment, suggested action, timing provenance, update ages and explanation.
+
+## Continuous API mode (M5)
+
+Port 3001 has an API but no integrated simulation worker in this checkout. In a separate terminal at the root, use `npm.cmd run api:dev` with the default in-memory demo configuration. In a **new** PowerShell window at the root:
+
+```powershell
+$env:VITE_API_URL='http://127.0.0.1:3001'
+$env:VITE_DATA_MODE='SIMULATED'
+$env:VITE_MONITORING='continuous'
+npm.cmd --prefix frontend run dev
+```
+
+Use **Start monitoring**. An empty API should show uncertainty, not synthetic progress. Check history, refresh and confirm **Stop monitoring**. **Got it** requires an eligible alert. Creating a Telegram link is not proof that the bot is running. Do not open real links in offline tests. Mock links never launch Telegram. Reloading loses the in-memory controls; stop before closing. Use a fresh shell to return to the fixed demo.
+
+LIVE uses continuous checks; RECORDED is a single retrospective assessment. Neither provisions data. Use HTTPS outside loopback and serve production over HTTPS.
 
 ## Interactive Replay (M3)
 

@@ -1,4 +1,13 @@
-# M1 engineering notes
+# Frontend engineering notes
+
+## M5 — integration (supersedes M1 request and token notes)
+
+- The current [router](../backend/handlers/api.ts) implements health, creation, risk, notifications, acknowledgment, stop and Telegram link renewal. The latter four require header authentication. No journey-detail, risk-history, alternatives, station or train search route exists yet. PNBE is named from the documented example. No station search is implied.
+- [Client](./src/api.ts): the one-time token stays in a private in-memory map keyed by the original summary. No storage, query credentials, raw error text or automatic POST retries. The server has no session recovery route. A lost response can leave a created journey; coordinate idempotency with Parth. Only a passenger click can open a validated Telegram link, with a separate expiring binding code, not journey credentials. Creation uses telegramLinkExpiresAt; renewal uses expiresAt and expiresInSeconds. No polling endpoint confirms binding. Mock links never open.
+- [Continuous checks](./src/monitoring.ts): risk and health are public reads. The protected notifications page supplies lifecycle status, dashboard records and ACK state. No client interval is returned; wait 60 seconds after a completed batch, not the worker's nextCheckAt. Pause when hidden or acting; abort on exit. An estimated miss is not terminal. Worker health is not proof of fresh observations. Got it targets an existing notification key, not a dashboard risk estimate.
+- No B1 dev:stack, team roadmap or frontend handoff is present in this checkout. Port 3001 alone cannot advance the simulation. Verify the worker clock, mock flag and alert progression with Parth when available. Fixed port 3002 is a separate single check. No live provider or Telegram delivery was tested.
+
+## M1 (historical)
 
 ## Request path
 

@@ -1,11 +1,29 @@
 import type {
   CreateJourneyInput, JourneyRiskResult, PublicJourneySummary,
+  createJourney, createTelegramBindingLink, listJourneyNotifications, acknowledgeJourney, stopJourney,
 } from '../../backend/services/journeyService';
-import type { DataLabel, RiskEvaluation, TimePoint } from '../../shared/types';
+import type { DataLabel, JourneyStatus, RiskEvaluation, TimePoint } from '../../shared/types';
 
 export type { PublicJourneySummary, JourneyRiskResult };
 
 export class ApiError extends Error {}
+export type HistoryPage = Awaited<ReturnType<typeof listJourneyNotifications>>;
+type Created = Awaited<ReturnType<typeof createJourney>> & { mock?: boolean };
+type Binding = Awaited<ReturnType<typeof createTelegramBindingLink>> & { mock?: boolean };
+
+export const lifecycle: Record<JourneyStatus, string> = {
+  ACTIVE: 'Active', STOPPED: 'Stopped', STOPPED_BY_USER: 'Stopped by you',
+  RESOLVED_MISSED: 'Closed · connection missed',
+  RESOLVED_MISSED_CONFIRMED: 'Closed · missed connection confirmed by train times',
+  COMPLETED_OUTCOME_UNKNOWN: 'Completed · outcome unknown', RESOLVED_MADE: 'Connection made',
+};
+
+export function continuousMode(mode: DataLabel, setting?: string) {
+  if (setting && setting !== 'fixed' && setting !== 'continuous' ||
+      mode === 'LIVE' && setting === 'fixed' || mode === 'RECORDED' && setting === 'continuous')
+    throw new ApiError('Check the monitoring mode for this data source.');
+  return mode === 'LIVE' || setting === 'continuous';
+}
 
 export function describeError(error: unknown) {
   return error instanceof ApiError ? error.message :
@@ -45,7 +63,10 @@ function verifyRisk(result: JourneyRiskResult, journey: PublicJourneySummary) {
       (ev.transferState !== undefined && !['BEFORE_ARRIVAL', 'ARRIVED_PROGRESS_UNKNOWN',
         'TRANSFER_CONFIRMED', 'CONNECTING_DEPARTED'].includes(ev.transferState)) ||
       (ev.ageMinutesA ?? 0) < 0 || (ev.ageMinutesB ?? 0) < 0 ||
-      [ev.ageMinutesA, ev.ageMinutesB, ev.availableMinutes, ev.timeUntilDepartureMinutes]
+      [ev.sourceUpdatedAtA, ev.sourceUpdatedAtB, ev.scheduledArrivalA, ev.scheduledDepartureB]
+        .some(value => value !== undefined && !timestamp(value)) ||
+      [ev.ageMinutesA, ev.ageMinutesB, ev.availableMinutes, ev.timeUntilDepartureMinutes,
+        ev.totalBufferMinutes, ev.pessimisticMarginMinutes]
         .some(value => value !== undefined && !Number.isFinite(value))) {
     throw new ApiError(invalid);
   }
@@ -65,18 +86,25 @@ function verifyRisk(result: JourneyRiskResult, journey: PublicJourneySummary) {
 }
 
 export function journeyApi(base: string, timeout = 10_000) {
-  async function request<T>(path: string, signal: AbortSignal, input?: CreateJourneyInput): Promise<T> {
+  const sessions = new WeakMap<PublicJourneySummary, { token: string; binding?: Binding; mock: boolean }>();
+  async function request<T>(path: string, signal: AbortSignal, input?: object, token?: string): Promise<T> {
+    if (!/^\/(?!\/)/.test(base) && !/^https:\/\//i.test(base) &&
+        !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(base))
+      throw new ApiError('Use a secure API address or a local development server.');
     const deadline = AbortSignal.timeout(timeout);
     try {
       const response = await fetch(base.replace(/\/+$/, '') + path, {
         method: input ? 'POST' : 'GET',
-        ...(input && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }),
+        headers: { ...(input && { 'Content-Type': 'application/json' }),
+          ...(token && { Authorization: 'Bearer ' + token }) },
+        body: input ? JSON.stringify(input) : undefined,
         cache: 'no-store', credentials: 'omit', redirect: 'error',
         signal: AbortSignal.any([deadline, signal]),
       });
       if (!response.ok) {
-        if (response.status === 400) throw new ApiError('Check your train details, dates and transfer time.');
-        if (response.status === 404 && !input) throw new ApiError('Journey not found. Start again from Setup.');
+        if (response.status === 401) throw new ApiError('Journey access expired or invalid. Check your session.');
+        if (response.status === 400) throw new ApiError(token ? 'Action unavailable. Refresh the journey and try again.' : 'Check your train details, dates and transfer time.');
+        if (response.status === 404) throw new ApiError('Journey or service not found. Check your connection to the service.');
         throw new ApiError('The journey service is unavailable. Please try again shortly.');
       }
       return await response.json() as T;
@@ -87,10 +115,28 @@ export function journeyApi(base: string, timeout = 10_000) {
     }
   }
 
+  function session(j: PublicJourneySummary) {
+    const value = sessions.get(j);
+    if (!value) throw new ApiError('Journey access unavailable. Return to Setup.');
+    return value;
+  }
+  async function protectedRequest<T extends { journeyId: string }>(
+    j: PublicJourneySummary, path: string, signal: AbortSignal, body?: object,
+  ) {
+    const result = await request<T>('/journeys/' + encodeURIComponent(j.journeyId) + '/' + path,
+      signal, body, session(j).token);
+    if (result?.journeyId !== j.journeyId) throw new ApiError(invalid);
+    return result;
+  }
+
   return {
+    async stalled(signal: AbortSignal) {
+      const health = await request<{ monitorStalled: boolean }>('/health', signal);
+      if (typeof health?.monitorStalled !== 'boolean') throw new ApiError(invalid);
+      return health.monitorStalled;
+    },
     async create(input: CreateJourneyInput, signal: AbortSignal) {
-      // Retain only the public summary. No token, deep link or raw response in app state.
-      const result = await request<{ journeyId: string; journey: PublicJourneySummary }>(
+      const result = await request<Created>(
         '/journeys', signal, input);
       const j = result?.journey;
       if (!j || typeof j.journeyId !== 'string' || !j.journeyId || j.journeyId !== result.journeyId ||
@@ -103,7 +149,60 @@ export function journeyApi(base: string, timeout = 10_000) {
           (input.requiredTransferMinutes !== undefined && input.requiredTransferMinutes !== j.requiredTransferMinutes)) {
         throw new ApiError(invalid);
       }
+      if (typeof result.token !== 'string' || !/^\S+$/.test(result.token) || result.token === j.journeyId ||
+          !/^[a-zA-Z0-9_-]+$/.test(j.journeyId)) throw new ApiError(invalid);
+      sessions.set(j, { token: result.token, mock: result.mock === true,
+        binding: result.telegramLinkExpiresAt ? {
+          journeyId: j.journeyId, telegramDeepLink: result.telegramDeepLink,
+          expiresAt: result.telegramLinkExpiresAt,
+          expiresInSeconds: (Date.parse(result.telegramLinkExpiresAt) - Date.parse(j.createdAt)) / 1000,
+        } : undefined });
       return j;
+    },
+    async history(j: PublicJourneySummary, signal: AbortSignal, cursor?: string) {
+      const page = await protectedRequest<HistoryPage>(j, 'notifications' +
+        (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''), signal);
+      if (!Object.hasOwn(lifecycle, page.status) || !Array.isArray(page.notifications) ||
+          !Array.isArray(page.dashboardNotifications) ||
+          page.notifications.some(n => !n || !levels.includes(n.level) || !timestamp(n.createdAt) ||
+            !['DASHBOARD','TELEGRAM'].includes(n.channel) ||
+            !['SENT','ACKED','CLAIMED','PENDING','FAILED','SUPPRESSED','PERMANENT_FAILED'].includes(n.status)) ||
+          page.dashboardNotifications.some(n => !n || n.journeyId !== j.journeyId ||
+            !levels.includes(n.level) || !timestamp(n.availableAt)) ||
+          (page.ack && (page.ack.journeyId !== j.journeyId || !timestamp(page.ack.ackedAt))) ||
+          (page.nextCursor !== undefined && typeof page.nextCursor !== 'string')) throw new ApiError(invalid);
+      return page;
+    },
+    async acknowledge(j: PublicJourneySummary, signal: AbortSignal, notificationKey: string) {
+      const result = await protectedRequest<Awaited<ReturnType<typeof acknowledgeJourney>>>(
+        j, 'acknowledge', signal, { notificationKey });
+      if (result.ack?.journeyId !== j.journeyId || !timestamp(result.ack.ackedAt) ||
+          typeof result.updated !== 'boolean') throw new ApiError(invalid);
+      return result;
+    },
+    async stop(j: PublicJourneySummary, signal: AbortSignal) {
+      const result = await protectedRequest<Awaited<ReturnType<typeof stopJourney>>>(j, 'stop', signal, {});
+      if (!Object.hasOwn(lifecycle, result.status) || result.status === 'ACTIVE') throw new ApiError(invalid);
+      return result.status;
+    },
+    async telegram(j: PublicJourneySummary, signal: AbortSignal) {
+      const privateData = session(j);
+      const initial = privateData.binding;
+      privateData.binding = undefined;
+      const binding = initial && Date.parse(initial.expiresAt) > Date.now() ? initial :
+        await protectedRequest<Binding>(j, 'telegram/link', signal, {});
+      const { telegramDeepLink, expiresAt, expiresInSeconds } = binding;
+      const mock = privateData.mock || binding.mock === true;
+      if (!timestamp(expiresAt) || !Number.isFinite(expiresInSeconds) || expiresInSeconds <= 0 ||
+          typeof telegramDeepLink !== 'string' || telegramDeepLink.includes(privateData.token) ||
+          (!mock && !/^https:\/\/t\.me\/[a-zA-Z0-9_]+\?start=[a-zA-Z0-9_-]+$/.test(telegramDeepLink)))
+        throw new ApiError(invalid);
+      const deadline = Math.min(Date.parse(expiresAt), Date.now() + expiresInSeconds * 1000);
+      if (deadline <= Date.now()) throw new ApiError('Link expired. Request a new one.');
+      return { mock, deadline, open() {
+        if (!mock && !signal.aborted && Date.now() < deadline)
+          window.open(telegramDeepLink, '_blank', 'noopener,noreferrer');
+      } };
     },
     async risk(journey: PublicJourneySummary, signal: AbortSignal) {
       const result = await request<JourneyRiskResult>(
