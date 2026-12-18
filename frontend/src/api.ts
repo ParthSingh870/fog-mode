@@ -4,6 +4,7 @@ import type {
   createJourney, createTelegramBindingLink, listJourneyNotifications, acknowledgeJourney, stopJourney,
 } from '../../backend/services/journeyService';
 import type { DataLabel, JourneyStatus, RiskEvaluation, TimePoint } from '../../shared/types';
+import { PROFILE_MINUTES } from '../../shared/types';
 
 export type { PublicJourneySummary, JourneyRiskResult };
 
@@ -39,6 +40,8 @@ export function readMode(value: string | undefined): DataLabel {
 
 const invalid = 'The journey service returned incomplete or inconsistent data. Please try again.';
 const levels = ['UNKNOWN', 'SAFE', 'WATCH', 'AT_RISK', 'CRITICAL', 'MISSED'];
+const validKey = (key: unknown) => typeof key === 'string' && !!key.trim() && key.length <= 160;
+const validStatus = (value: unknown) => typeof value === 'string' && Object.hasOwn(lifecycle, value);
 
 function timestamp(value: string) {
   return typeof value === 'string' && /T.*(Z|[+-]\d\d:\d\d)$/.test(value) &&
@@ -90,8 +93,9 @@ function verifyRisk(result: JourneyRiskResult, journey: PublicJourneySummary) {
 export function journeyApi(base: string, timeout = 10_000) {
   const sessions = new WeakMap<PublicJourneySummary, { token: string; binding?: Binding; mock: boolean }>();
   async function request<T>(path: string, signal: AbortSignal, input?: object, token?: string): Promise<T> {
-    if (!/^\/(?!\/)/.test(base) && !/^https:\/\//i.test(base) &&
-        !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(base))
+    if (/[\\?#\s]/.test(base) || (!/^\/(?!\/)/.test(base) &&
+        !/^https:\/\/[^/@]+(?:\/|$)/i.test(base) &&
+        !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(base)))
       throw new ApiError('Use a secure API address or a local development server.');
     const deadline = AbortSignal.timeout(timeout);
     try {
@@ -132,7 +136,8 @@ export function journeyApi(base: string, timeout = 10_000) {
   ) {
     const result = await request<T>('/journeys/' + encodeURIComponent(j.journeyId) + '/' + path,
       signal, body, session(j).token);
-    if (result?.journeyId !== j.journeyId) throw new ApiError(invalid);
+    if (result?.journeyId !== j.journeyId || JSON.stringify(result).includes(session(j).token))
+      throw new ApiError(invalid);
     return result;
   }
 
@@ -152,12 +157,14 @@ export function journeyApi(base: string, timeout = 10_000) {
           j.trainADate !== input.trainADate || j.trainBDate !== input.trainBDate ||
           j.interchangeStation !== input.interchangeStation || j.profilePreset !== input.profilePreset ||
           !Number.isInteger(j.requiredTransferMinutes) || j.requiredTransferMinutes < 1 ||
-          j.requiredTransferMinutes > 240 ||
+          j.requiredTransferMinutes > 240 || typeof j.telegramLinked !== 'boolean' || !timestamp(j.createdAt) ||
+          (input.requiredTransferMinutes === undefined && input.profilePreset !== 'custom' &&
+            j.requiredTransferMinutes !== PROFILE_MINUTES[input.profilePreset]) ||
           (input.requiredTransferMinutes !== undefined && input.requiredTransferMinutes !== j.requiredTransferMinutes)) {
         throw new ApiError(invalid);
       }
       if (typeof result.token !== 'string' || !/^\S+$/.test(result.token) || result.token === j.journeyId ||
-          !/^[a-zA-Z0-9_-]+$/.test(j.journeyId)) throw new ApiError(invalid);
+          !/^[a-zA-Z0-9_-]+$/.test(j.journeyId) || JSON.stringify(j).includes(result.token)) throw new ApiError(invalid);
       sessions.set(j, { token: result.token, mock: result.mock === true,
         binding: result.telegramLinkExpiresAt ? {
           journeyId: j.journeyId, telegramDeepLink: result.telegramDeepLink,
@@ -175,7 +182,7 @@ export function journeyApi(base: string, timeout = 10_000) {
           current.interchangeStation !== j.interchangeStation || typeof current.telegramLinked !== 'boolean' ||
           current.trainANumber !== j.trainANumber || current.trainBNumber !== j.trainBNumber ||
           current.trainADate !== j.trainADate || current.trainBDate !== j.trainBDate ||
-          !Object.hasOwn(lifecycle, current.status) || detail.lifecycle?.status !== current.status ||
+          !validStatus(current.status) || detail.lifecycle?.status !== current.status ||
           !levels.includes(detail.lifecycle.confirmedLevel) ||
           [detail.trainASummary, detail.trainBSummary].some((train, i) =>
             train?.label !== j.dataMode || train.trainNumber !== (i ? j.trainBNumber : j.trainANumber) ||
@@ -189,9 +196,10 @@ export function journeyApi(base: string, timeout = 10_000) {
       const page = await request<PublicJourneyHistoryResult>(
         '/journeys/' + encodeURIComponent(j.journeyId) + '/history?limit=100', signal);
       if (page?.journeyId !== j.journeyId || page.dataMode !== j.dataMode ||
-          !Object.hasOwn(lifecycle, page.status) || !Array.isArray(page.history) ||
+          !validStatus(page.status) || !Array.isArray(page.history) ||
           page.history.some(row => !row || !timestamp(row.evaluatedAt) || row.dataLabel !== j.dataMode ||
-            !levels.includes(row.level) || typeof row.stale !== 'boolean' || typeof row.decisionReason !== 'string' ||
+            !levels.includes(row.level) || typeof row.stale !== 'boolean' || (row.stale && row.level === 'SAFE') ||
+            typeof row.decisionReason !== 'string' ||
             !['NONE', 'INTENT_TRIGGERED'].includes(row.alertDecision) ||
             !['NONE','FAILED','PERSISTED_CLAIMED','ALREADY_EXISTS'].includes(row.notificationIntentStatus)))
         throw new ApiError(invalid);
@@ -199,15 +207,17 @@ export function journeyApi(base: string, timeout = 10_000) {
       return page;
     },
     async history(j: PublicJourneySummary, signal: AbortSignal, cursor?: string) {
+      if (cursor?.includes(session(j).token)) throw new ApiError(invalid);
       const page = await protectedRequest<HistoryPage>(j, 'notifications' +
         (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''), signal);
-      if (!Object.hasOwn(lifecycle, page.status) || !Array.isArray(page.notifications) ||
+      if (!validStatus(page.status) || !Array.isArray(page.notifications) ||
           !Array.isArray(page.dashboardNotifications) ||
           page.notifications.some(n => !n || !levels.includes(n.level) || !timestamp(n.createdAt) ||
+            (n.notificationKey !== undefined && !validKey(n.notificationKey)) ||
             !['DASHBOARD','TELEGRAM'].includes(n.channel) ||
             !['SENT','ACKED','CLAIMED','PENDING','FAILED','SUPPRESSED','PERMANENT_FAILED'].includes(n.status)) ||
           page.dashboardNotifications.some(n => !n || n.journeyId !== j.journeyId || n.channel !== 'DASHBOARD' ||
-            typeof n.messageText !== 'string' || n.messageText.includes(session(j).token) ||
+            !validKey(n.notificationKey) || typeof n.messageText !== 'string' ||
             /Bearer\s|\?start=|\?token=/i.test(n.messageText) ||
             !levels.includes(n.level) || !timestamp(n.availableAt)) ||
           (page.ack && (page.ack.journeyId !== j.journeyId || !levels.includes(page.ack.ackedLevel) || !timestamp(page.ack.ackedAt))) ||
@@ -215,15 +225,17 @@ export function journeyApi(base: string, timeout = 10_000) {
       return page;
     },
     async acknowledge(j: PublicJourneySummary, signal: AbortSignal, notificationKey: string) {
+      if (!validKey(notificationKey) || notificationKey.includes(session(j).token)) throw new ApiError(invalid);
       const result = await protectedRequest<Awaited<ReturnType<typeof acknowledgeJourney>>>(
         j, 'acknowledge', signal, { notificationKey });
       if (result.ack?.journeyId !== j.journeyId || !timestamp(result.ack.ackedAt) ||
-          typeof result.updated !== 'boolean') throw new ApiError(invalid);
+          !levels.includes(result.ack.ackedLevel) || typeof result.updated !== 'boolean' ||
+          (result.updated && result.ack.ackedNotificationKey !== notificationKey)) throw new ApiError(invalid);
       return result;
     },
     async stop(j: PublicJourneySummary, signal: AbortSignal) {
       const result = await protectedRequest<Awaited<ReturnType<typeof stopJourney>>>(j, 'stop', signal, {});
-      if (!Object.hasOwn(lifecycle, result.status) || result.status === 'ACTIVE' ||
+      if (!validStatus(result.status) || result.status === 'ACTIVE' ||
           result.stopped !== ['STOPPED','STOPPED_BY_USER'].includes(result.status)) throw new ApiError(invalid);
       return result.status;
     },
@@ -249,7 +261,11 @@ export function journeyApi(base: string, timeout = 10_000) {
     async risk(journey: PublicJourneySummary, signal: AbortSignal) {
       const result = await request<JourneyRiskResult>(
         '/journeys/' + encodeURIComponent(journey.journeyId) + '/risk', signal);
-      return verifyRisk(result, journey);
+      verifyRisk(result, journey);
+      const token = sessions.get(journey)?.token;
+      if ((token && result.explanation.en.includes(token)) || /Bearer\s|[?&](start|token)=/i.test(result.explanation.en))
+        throw new ApiError(invalid);
+      return result;
     },
   };
 }

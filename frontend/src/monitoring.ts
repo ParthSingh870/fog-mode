@@ -2,6 +2,7 @@ import { describeError, type HistoryPage, type journeyApi, type JourneyRiskResul
 import type { PublicJourneyDetailResult, PublicJourneyHistoryResult } from '../../backend/services/journeyService';
 
 export interface Check {
+  latestEvaluation?: number;
   result?: JourneyRiskResult;
   history?: HistoryPage;
   riskError?: string;
@@ -25,10 +26,11 @@ export function reconcile(check: Check, previousTime = -Infinity): Check {
   const worker = summary?.currentRisk.evaluation;
   const read = check.result?.evaluation;
   const last = transitions?.history.at(-1);
-  const newest = Math.max(previousTime, worker ? Date.parse(worker.evaluatedAt) : -Infinity,
+  const newest = Math.max(previousTime, read ? Date.parse(read.evaluatedAt) : -Infinity,
+    worker ? Date.parse(worker.evaluatedAt) : -Infinity,
     last ? Date.parse(last.evaluatedAt) : -Infinity);
   if (read && Date.parse(read.evaluatedAt) < newest) {
-    return { ...check, terminal, result: undefined, syncing: true,
+    return { ...check, latestEvaluation: newest, terminal, result: undefined, syncing: true,
       riskError: 'A newer check is available. Waiting for matching train times.' };
   }
   const aligned = read && worker && Date.parse(read.evaluatedAt) === Date.parse(worker.evaluatedAt) &&
@@ -36,7 +38,7 @@ export function reconcile(check: Check, previousTime = -Infinity): Check {
     read.etaA?.at === worker.etaA?.at && read.etdB?.at === worker.etdB?.at &&
     read.sourceUpdatedAtA === worker.sourceUpdatedAtA && read.sourceUpdatedAtB === worker.sourceUpdatedAtB &&
     (!last || Date.parse(last.evaluatedAt) !== Date.parse(read.evaluatedAt) || last.level === read.level);
-  return { ...check, terminal, confirmed: aligned ? summary?.lifecycle.confirmedLevel : undefined,
+  return { ...check, latestEvaluation: newest, terminal, confirmed: aligned ? summary?.lifecycle.confirmedLevel : undefined,
     syncing: !!worker && !!read && !aligned };
 }
 
@@ -69,7 +71,7 @@ export function monitorJourney(api: ReturnType<typeof journeyApi>, journey: Publ
     ]);
     if (signal.aborted) return;
     const snapshot = reconcile(check, previousTime);
-    if (snapshot.result) previousTime = Date.parse(snapshot.result.evaluation.evaluatedAt);
+    previousTime = snapshot.latestEvaluation ?? previousTime;
     publish(snapshot);
     // Only a server lifecycle transition closes a monitored journey.
     if (!signal.aborted && continuous && !snapshot.terminal)

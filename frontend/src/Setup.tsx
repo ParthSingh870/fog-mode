@@ -47,7 +47,7 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
     const Icon = date ? CalendarDays : station ? MapPin : TrainFront;
     return <div className="min-w-0">
       <label htmlFor={name}>
-        {date && <span className="sr-only">{name === 'trainADate' ? 'Incoming train ' : 'Connecting train '}</span>}
+        {name.startsWith('train') && <span className="sr-only">{name.startsWith('trainA') ? 'Incoming ' : 'Connecting '}</span>}
         {title}
       </label>
       <div className="input-wrap">

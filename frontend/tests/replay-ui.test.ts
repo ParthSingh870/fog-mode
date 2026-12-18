@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { simulatedScenarios } from '../dev/replayScenarios';
 import { Comparison, Replay } from '../src/replay/Replay';
 import { playback, start, visibleFrames, type Playback } from '../src/replay/playback';
-import type { Passenger } from '../src/replay/engine';
+import type { AssessmentFrame, Passenger } from '../src/replay/engine';
 
 const scenarios = simulatedScenarios();
 const scenario = (id: string) => scenarios.find(s => s.id === id)!;
@@ -18,7 +18,7 @@ function render(state: Playback, passenger = luggage) {
   }));
 }
 
-test('initial screen selects the signature example, with six scenarios and no spoilers', () => {
+test('initial screen selects the connecting train, with seven scenarios and no spoilers', () => {
   const html = renderToStaticMarkup(createElement(Replay, { scenarios }));
   assert.match(html, /value="recovery" selected/);
   for (const s of scenarios) assert.ok(html.includes('value="' + s.id + '"'));
@@ -93,4 +93,27 @@ test('clock-only steps expose staleness and qualify the naive comparison', () =>
   assert.match(html, /16 min old/);
   assert.match(html, /Ignores stale updates/);
   assert.match(html, /Unavailable/);
+});
+
+test('all seven replays keep the Action Window on the visible clock, including stale and rewind', () => {
+  assert.equal(scenarios.length, 7);
+  for (const scenario of scenarios) {
+    const first = start(scenario);
+    const lastDecision = first.steps.length - (scenario.ending ? 2 : 1);
+    for (let index = 0; index <= lastDecision; index++) {
+      const state = playback(first, { type: 'seek', index });
+      const frame: AssessmentFrame = visibleFrames(state, luggage).at(-1)!;
+      assert.equal(frame.at, state.steps[index]);
+      assert.equal(frame.fogMode.dataLabel, 'SIMULATED');
+      const html = render(state);
+      assert.match(html, /aria-label="Action window"/);
+      assert.doesNotMatch(html, /Retrospective outcome/);
+      if (frame.fogMode.stale) assert.doesNotMatch(html, /Estimated latest arrival|until expected departure/);
+    }
+    const frozen = playback(first, { type: 'freeze' });
+    if (frozen.frozenAt) {
+      assert.doesNotMatch(render(frozen), /Estimated latest arrival/);
+      assert.equal(render(playback(frozen, { type: 'seek', index: 0 })), render(first));
+    }
+  }
 });

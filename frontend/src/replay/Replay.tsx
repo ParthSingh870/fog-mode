@@ -59,7 +59,7 @@ function ComparisonCard({ frame, naive }: { frame: AssessmentFrame; naive: boole
           <p className="rp-card-sub">{naive ? 'First train only' : 'Both trains + freshness'}</p>
         </div>
       </div>
-      <RiskBadge level={result?.level} size="lg" />
+      <RiskBadge level={result?.level} size="lg" suffix={naive && ev.stale ? 'Stale baseline only' : undefined} />
       <dl>
         <div>
           <dt>{naive ? 'Scheduled departure' : 'Latest departure'}</dt>
@@ -111,7 +111,7 @@ export function Comparison({ frames, station, seek }: {
             ? 'The timetable and the latest estimate differ'
             : 'What changes the assessment?'}
       </h2>
-      {arrived && (
+      {arrived && !ev.stale && ev.level !== 'UNKNOWN' && ev.timeUntilDepartureMinutes !== undefined && (
         <strong>
           {duration(ev.timeUntilDepartureMinutes)} until expected departure.
           The transfer gap includes time already spent at the station.
@@ -155,7 +155,7 @@ export function Comparison({ frames, station, seek }: {
             aria-current={frame === current ? 'step' : undefined}
           >
             <time dateTime={frame.at}>{hm(frame.at)}</time>
-            <RiskBadge level={frame.baseline?.level} size="sm" />
+            <RiskBadge level={frame.baseline?.level} size="sm" suffix={frame.fogMode.stale ? 'Stale' : undefined} />
             <RiskBadge level={frame.fogMode.level} size="sm" />
           </button>
         ))}
@@ -205,7 +205,7 @@ export function Outcome({ ending, passenger, custom, back }: {
         </div>
       </div>
 
-      <div className="rp-outcome-table-wrap">
+      <div className="rp-outcome-table-wrap" role="region" aria-label="Transfer comparison by profile" tabIndex={0}>
         <table>
           <caption>Same trains, different transfer needs</caption>
           <thead>

@@ -8,7 +8,7 @@ import { PROFILE_MINUTES } from '../../shared/types';
 import { journeyApi } from '../src/api';
 import { continuousDemo, demo, prepare } from '../src/journey';
 import { monitorJourney, readRecords, reconcile, type Check } from '../src/monitoring';
-import { Assessment, RiskHistory } from '../src/Monitor';
+import { Assessment, Monitor, RiskHistory } from '../src/Monitor';
 import { JourneyControls } from '../src/JourneyControls';
 import { simulatedScenarios } from '../dev/replayScenarios';
 
@@ -105,11 +105,24 @@ test('out-of-order reads do not attach stale policy state or restore earlier ris
   const result = await api.risk(journey, signal);
   assert.equal(reconcile({ summary: early, result }).confirmed, undefined);
   assert.equal(reconcile({ summary, result: older }).result, undefined);
+  const mismatch = reconcile({ summary, result: older });
+  assert.equal(reconcile({ result: older }, mismatch.latestEvaluation).result, undefined);
+  assert.equal(reconcile({ result }, mismatch.latestEvaluation).result, result);
   assert.equal(reconcile({ result: older }, Date.parse(result.evaluation.evaluatedAt)).result, undefined);
   assert.equal(reconcile({ summary, result }).confirmed, 'SAFE');
   assert.equal(result.evaluation.level, 'WATCH');
   const history = await api.history(journey, signal);
   assert.equal(reconcile({ summary, history: { ...history, status: 'STOPPED_BY_USER' } }).terminal, 'STOPPED_BY_USER');
+});
+
+test('returning to a stopped Monitor never offers active controls', async t => {
+  const { api, journey } = await stackFor(t);
+  const closed = await api.stop(journey, signal);
+  const html = renderToStaticMarkup(createElement(Monitor, {
+    api, journey, continuous: true, closed, setClosed() {},
+  }));
+  assert.match(html, /STOPPED_BY_USER/);
+  assert.doesNotMatch(html, /Stop monitoring|Checking both trains|Refresh|Open Telegram/);
 });
 
 test('failed stop leaves B1 active; delayed reads after cancellation cannot publish', async t => {

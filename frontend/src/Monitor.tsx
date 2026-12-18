@@ -179,11 +179,6 @@ export function Assessment({ journey: j, result, continuous = false, confirmed }
           scheduled={ev.scheduledDepartureB}
         />
       </div>
-      <div className="details-explain">
-        <h3><Info size={17} aria-hidden />Why this assessment?</h3>
-        <p>{explanation}</p>
-        <p className="small tabular">{ev.dataLabel} · Evaluated {clock.format(Date.parse(ev.evaluatedAt))} IST</p>
-      </div>
     </section>
   </>;
 }
@@ -228,7 +223,7 @@ export function RiskHistory({ check, mode }: { check: Check; mode: PublicJourney
             <p>
               {row.stale
                 ? 'Updates unreliable'
-                : reasons[row.decisionReason] ??
+                : (Object.hasOwn(reasons, row.decisionReason) ? reasons[row.decisionReason] : undefined) ??
                   (row.decisionReason.endsWith('_SUPPRESSED_BY_ACK') ? 'Already acknowledged' : 'Assessment recorded')}
             </p>
             <p className="small">
@@ -248,17 +243,18 @@ export function RiskHistory({ check, mode }: { check: Check; mode: PublicJourney
   );
 }
 
-export function Monitor({ journey, api, continuous, onActive }: {
+export function Monitor({ journey, api, continuous, closed, setClosed }: {
   journey: PublicJourneySummary;
   api: ReturnType<typeof journeyApi>;
   continuous: boolean;
-  onActive: (active: boolean) => void;
+  closed?: PublicJourneySummary['status'];
+  setClosed: (status: PublicJourneySummary['status']) => void;
 }) {
   const [check, setCheck] = useState<Check>();
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [closed, setClosed] = useState<PublicJourneySummary['status']>();
-  const [hidden, setHidden] = useState(document.hidden);
+  const [hidden, setHidden] = useState(() => typeof document !== 'undefined' && document.hidden);
+  const newest = useRef(-Infinity);
   const last = useRef<string | undefined>(undefined);
 
   useEffect(() => {
@@ -273,14 +269,14 @@ export function Monitor({ journey, api, continuous, onActive }: {
   useEffect(() => {
     if (closed || busy || (continuous && hidden)) return;
     return monitorJourney(api, journey, continuous, snapshot => {
+      newest.current = snapshot.latestEvaluation ?? newest.current;
       if (snapshot.result) last.current = snapshot.result.evaluation.evaluatedAt;
       setCheck(snapshot);
       if (snapshot.terminal) {
         setClosed(snapshot.terminal);
-        onActive(false);
       }
-    }, undefined, last.current ? Date.parse(last.current) : -Infinity);
-  }, [api, journey, continuous, refresh, hidden, busy, closed, onActive]);
+    }, undefined, newest.current);
+  }, [api, journey, continuous, refresh, hidden, busy, closed, setClosed]);
 
   // A stop can land between polls. Read the final records once, never restart risk polling.
   useEffect(() => {
@@ -391,7 +387,7 @@ export function Monitor({ journey, api, continuous, onActive }: {
           closed={!!closed}
           busy={busy}
           setBusy={setBusy}
-          close={status => { setClosed(status); onActive(false); }}
+          close={setClosed}
           section="notifications"
         />
       )}
@@ -408,7 +404,7 @@ export function Monitor({ journey, api, continuous, onActive }: {
           closed={!!closed}
           busy={busy}
           setBusy={setBusy}
-          close={status => { setClosed(status); onActive(false); }}
+          close={setClosed}
           section="controls"
         />
       )}

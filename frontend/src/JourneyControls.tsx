@@ -114,7 +114,7 @@ export function JourneyControls({
               {records.map((n, i) => {
                 const key = n.notificationKey;
                 const delivered = n.channel === 'DASHBOARD' && key
-                  ? history?.dashboardNotifications.find(d => d.notificationKey === key)
+                  ? page?.dashboardNotifications.find(d => d.notificationKey === key)
                   : undefined;
                 const canAck = !closed && !older && key && (delivered || ['SENT', 'AVAILABLE'].includes(n.status)) &&
                   !['SAFE', 'UNKNOWN'].includes(n.level) && history?.ack?.ackedNotificationKey !== key;
@@ -141,7 +141,7 @@ export function JourneyControls({
                         onClick={() => run(async signal => {
                           const result = await api.acknowledge(journey, signal, key);
                           return () => setMessage(result.updated
-                            ? 'Acknowledged. Risk is unchanged and monitoring continues.'
+                            ? 'Acknowledged. Risk is unchanged.'
                             : 'No change to the existing acknowledgment.');
                         })}
                       >
@@ -150,7 +150,7 @@ export function JourneyControls({
                       </button>
                     )}
                     {ackedThis && (
-                      <p className="mt-2 mb-0 text-xs font-bold text-teal-800">Acknowledged · Monitoring continues</p>
+                      <p className="mt-2 mb-0 text-xs font-bold text-teal-800">Acknowledged · {closed ? 'Monitoring ended' : 'Monitoring continues'}</p>
                     )}
                   </li>
                 );

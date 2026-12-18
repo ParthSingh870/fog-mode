@@ -55,6 +55,8 @@ button, a, .profile, input, select { -webkit-tap-highlight-color: transparent; }
 svg { flex-shrink: 0; stroke-width: 1.9; }
 :focus-visible, .profile:has(:focus-visible) { outline: 3px solid #137b73; outline-offset: 2px; }
 main:focus { outline: none; }
+/* Keep focused controls and anchor targets below the sticky navigation. */
+html { scroll-padding-top: 116px; }
 
 .tabular { font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; }
 .shell { width: min(1120px, 92%); margin-inline: auto; }

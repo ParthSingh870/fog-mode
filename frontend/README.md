@@ -2,6 +2,8 @@
 
 Check a two-train connection using the existing Fog Mode API and risk engine. The default demo is **SIMULATED**, not a tracking or notification service.
 
+See the [submission runbook](../docs/frontend.md) for a clean-checkout checklist, security limitations and mode switching.
+
 ## Run locally (Windows PowerShell)
 
 Tested with Node 22.17 and npm 10. The demo imports existing repository modules, so both root and frontend dependencies must be present. For a fresh checkout only, run `npm.cmd ci` and then `npm.cmd --prefix frontend ci` from the repository root. No credentials, Docker, AWS account or railway API calls are needed for the demo.
@@ -32,7 +34,7 @@ Setup validates numbers, origin dates and station codes. Monitor displays the as
 
 ## Continuous SIMULATED monitoring (M5B)
 
-Use two PowerShell windows. Stop other servers occupying ports 3001 and 5173 first. No Docker, credentials, private data, seed or environment file required.
+Use two PowerShell windows. Check whether ports 3001 and 5173 are already in use; do not stop an unknown service. No Docker, credentials, private data, seed or environment file required.
 
 Terminal 1 — B1 backend with its own simulation worker:
 

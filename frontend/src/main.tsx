@@ -19,10 +19,11 @@ const pages = [['setup', 'Setup', Route], ['monitor', 'Monitor', Activity], ['re
 const currentPage = () => pages.find(([id]) => location.hash === '#' + id)?.[0] ?? 'setup';
 
 function App({ mode, continuous }: { mode: PublicJourneySummary['dataMode']; continuous: boolean }) {
-  const [active, setActive] = useState(false);
+  const [closed, setClosed] = useState<PublicJourneySummary['status']>();
   const [page, setPage] = useState(currentPage);
   const [values, setValues] = useState(() => mode === 'SIMULATED' ? continuous ? continuousDemo() : demo : blank);
   const [journey, setJourney] = useState<PublicJourneySummary>();
+  const active = continuous && !!journey && !closed;
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState('');
   const request = useRef<AbortController | null>(null);
@@ -52,7 +53,7 @@ function App({ mode, continuous }: { mode: PublicJourneySummary['dataMode']; con
       const created = await api.create(input, controller.signal);
       if (controller.signal.aborted) return;
       setJourney(created);
-      setActive(continuous);
+      setClosed(undefined);
       if (currentPage() === 'setup') location.hash = 'monitor';
     } catch (error) {
       if (!controller.signal.aborted) setFailure(describeError(error));
@@ -105,7 +106,7 @@ function App({ mode, continuous }: { mode: PublicJourneySummary['dataMode']; con
       ) : pending ? (
         <p className="panel" role="status">Creating journey…</p>
       ) : journey ? (
-        <Monitor key={journey.journeyId} journey={journey} api={api} continuous={continuous} onActive={setActive} />
+        <Monitor key={journey.journeyId} journey={journey} api={api} continuous={continuous} closed={closed} setClosed={setClosed} />
       ) : (
         <div className="panel empty">
           <TrainFront aria-hidden />
