@@ -8,14 +8,15 @@ import { isConfirmedMiss, lifecycle, type journeyApi, type JourneyRiskResult, ty
 import { stationName } from './journey';
 import { monitorJourney, readRecords, type Check } from './monitoring';
 import { JourneyControls } from './JourneyControls';
+import { ActionWindow } from './ActionWindow';
 
-const guidance: Record<RiskLevel, [string, string, LucideIcon]> = {
-  SAFE: ['Connection looks comfortable', 'Keep checking for changes before you transfer.', CircleCheck],
-  WATCH: ['Watch your connection', 'Check departure updates and confirm your platform.', Clock3],
-  AT_RISK: ['Connection at risk', 'Check your platform now and be ready to change trains. Ask about backup options.', TriangleAlert],
-  CRITICAL: ['Critical connection', 'Confirm departure with station staff now and check backup trains.', TriangleAlert],
-  MISSED: ['Connecting train departed', 'Ask station staff about the next available service.', TriangleAlert],
-  UNKNOWN: ['Connection uncertain', 'Check both trains with station staff before relying on this connection.', CircleHelp],
+const guidance: Record<RiskLevel, [string, LucideIcon]> = {
+  SAFE: ['Connection looks comfortable', CircleCheck],
+  WATCH: ['Watch your connection', Clock3],
+  AT_RISK: ['Connection at risk', TriangleAlert],
+  CRITICAL: ['Critical connection', TriangleAlert],
+  MISSED: ['Connecting train departed', TriangleAlert],
+  UNKNOWN: ['Connection uncertain', CircleHelp],
 };
 
 const clock = new Intl.DateTimeFormat('en-GB', {
@@ -46,10 +47,8 @@ export function Assessment({ journey: j, result, continuous = false, confirmed }
   journey: PublicJourneySummary; result: JourneyRiskResult;
 }) {
   const { evaluation: ev } = result;
-  const [title, action, Icon] = guidance[ev.level];
-  const afterArrival = ev.transferState === 'ARRIVED_PROGRESS_UNKNOWN' || ev.transferState === 'TRANSFER_CONFIRMED';
+  const [title, Icon] = guidance[ev.level];
   const departed = ev.transferState === 'CONNECTING_DEPARTED';
-  const minutes = afterArrival ? ev.timeUntilDepartureMinutes : ev.availableMinutes;
   const explanation = departed && ev.level !== 'MISSED'
     ? 'Departure was observed. Train times alone cannot tell us whether you boarded.'
     : ev.dataLabel === 'SIMULATED' && ev.reasons.some(r => r === 'MISSING_ARRIVAL_A' || r === 'MISSING_DEPARTURE_B')
@@ -63,26 +62,12 @@ export function Assessment({ journey: j, result, continuous = false, confirmed }
         <h1>{ev.stale ? 'Updates unreliable' :
           ev.level === 'MISSED' && !isConfirmedMiss(ev) ? 'Connection may be missed' : title}</h1>
       </div>
-      <p>{action}</p>
       {continuous && <p className="small">Confirmed alert level: {confirmed?.replace('_', ' ') ?? 'Unavailable for this check'}.
         {' '}This can differ from the current risk while updates are being confirmed.</p>}
       {ev.level === 'MISSED' && <p>{isConfirmedMiss(ev) ? 'Confirmed by observed train times.' :
         'Estimated from arrival information, not yet confirmed.'} Boarding is not verified.</p>}
-      <dl className="grid grid-cols-2 gap-4">
-        <div><dt>{afterArrival ? 'Until expected departure' : 'Transfer window'}</dt>
-          <dd>{departed ? 'Departed' : minutes === undefined || ev.stale ? 'Unavailable' :
-            afterArrival && minutes <= 0 ? 'Time passed' : formatMinutesAndSeconds(minutes)}</dd></div>
-        <div><dt>Time needed</dt><dd>{j.requiredTransferMinutes} min</dd></div>
-        <div><dt>Uncertainty buffer</dt><dd>{ev.stale || ev.totalBufferMinutes === undefined ?
-          'Unavailable' : formatMinutesAndSeconds(ev.totalBufferMinutes)}</dd></div>
-        <div><dt>Buffered margin</dt><dd>{ev.stale || ev.pessimisticMarginMinutes === undefined ?
-          'Unavailable' : formatMinutesAndSeconds(ev.pessimisticMarginMinutes)}</dd></div>
-      </dl>
-      {!afterArrival && !departed && !ev.stale && ev.timeUntilDepartureMinutes !== undefined &&
-        <p className="small">Until expected departure at check: {formatMinutesAndSeconds(ev.timeUntilDepartureMinutes)}</p>}
-      {afterArrival && ev.availableMinutes !== undefined && !ev.stale && <p className="small">Original gap: {formatMinutesAndSeconds(ev.availableMinutes)}.
-        {ev.transferState === 'ARRIVED_PROGRESS_UNKNOWN' && ' Your transfer progress is unknown.'}</p>}
     </section>
+    <ActionWindow evaluation={ev} required={j.requiredTransferMinutes} />
     <section className="panel details">
       <h2>Change at {stationName(j.interchangeStation)} <span>· {ev.dataLabel} · All times IST</span></h2>
       <div className="grid gap-5 sm:grid-cols-2">
@@ -102,13 +87,15 @@ export function Assessment({ journey: j, result, continuous = false, confirmed }
 const reasons: Record<string, string> = {
   INITIAL_BASELINE_SAFE: 'First assessment',
   STEADY_SAFE: 'No change in risk',
-  AWAITING_SECOND_FRESH_CONFIRMATION: 'Waiting for another fresh update',
-  WATCH_TWO_FRESH_CONFIRMATIONS: 'Watch confirmed by fresh updates',
-  AT_RISK_TWO_FRESH_CONFIRMATIONS: 'Risk confirmed by fresh updates',
-  CRITICAL_IMMEDIATE_ESCALATION: 'Urgent risk · no second update needed',
+  AWAITING_SECOND_FRESH_CONFIRMATION: 'Waiting for another fresh update to confirm the change. A repeat reading does not count.',
+  WATCH_TWO_FRESH_CONFIRMATIONS: 'Two fresh updates confirmed that the connection needs watching.',
+  WATCH_CONFIRMED_WITH_AT_RISK_SECOND_TICK: 'Watch confirmed. The higher risk still needs a fresh check.',
+  AT_RISK_TWO_FRESH_CONFIRMATIONS: 'Two fresh updates confirmed the transfer is at risk.',
+  CRITICAL_IMMEDIATE_ESCALATION: 'Urgent risk · the policy acts immediately rather than waiting for another update.',
   CRITICAL_TIME_BASED_ESCALATION: 'Time is running out',
   CACHED_READ_NO_CONFIRMATION: 'Cached update cannot confirm an alert',
-  AWAITING_RECOVERY_CONFIRMATION: 'Improvement needs confirmation',
+  AWAITING_RECOVERY_CONFIRMATION: 'The transfer looks easier. Another fresh update is needed to confirm recovery.',
+  CACHED_READ_NO_RECOVERY: 'A repeated reading cannot confirm recovery.',
   CONFIRMED_RECOVERY_TO_SAFE: 'Recovery confirmed',
   CRITICAL_REMINDER_SUPPRESSED_BY_ACK: 'Reminder withheld after acknowledgment',
 };
@@ -121,7 +108,7 @@ export function RiskHistory({ check, mode }: { check: Check; mode: PublicJourney
     {check.transitionsError && <p className="error" role="alert">History unavailable. {check.transitionsError}</p>}
     {rows?.length === 0 && <p>Waiting for the first monitoring check.</p>}
     <ol>{rows?.map((row, i) => {
-      const Icon = guidance[row.level][2];
+      const Icon = guidance[row.level][1];
       return <li key={row.evaluatedAt + i}>
         <time dateTime={row.evaluatedAt}>{clock.format(Date.parse(row.evaluatedAt))} IST</time>
         <strong className={row.level}><Icon size={16} aria-hidden />{row.level.replace('_', ' ')}</strong>

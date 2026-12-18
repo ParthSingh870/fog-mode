@@ -79,6 +79,15 @@ input[aria-invalid=true] { border-color: #b33122; }
 .empty p, .details p { color: var(--muted); margin-top: 9px; }
 .monitor { max-width: 800px; display: grid; gap: 18px; }
 .monitor > * { min-width: 0; overflow-wrap: anywhere; }
+.action-window { line-height: 1.5; font-size: 15px; font-variant-numeric: tabular-nums; }
+.action-window h2 span, .aw-meta { font-size: 13px; color: var(--muted); letter-spacing: 0; }
+.action-window p { margin-top: 8px; }
+.action-window b { white-space: nowrap; }
+.aw-bars { margin-block: 14px; font-size: 14px; }
+.aw-bars > div { display: flex; height: 10px; margin-top: 4px; overflow: hidden; border-radius: 6px; background: #e3eaee; }
+.aw-bars span { background: var(--teal); }
+.aw-bars div:last-child span { background: #365975; }
+.aw-bars div:last-child span + span { background: repeating-linear-gradient(120deg,#98600b 0 4px,#efbb60 4px 8px); }
 .risk-log li { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 14px; }
 .risk-log strong { display: inline-flex; align-items: center; gap: 6px; border-radius: 8px; padding: 5px 10px; font-size: 14px; }
 .risk-log time { display: block; font-size: 13px; color: var(--muted); margin-bottom: 5px; }

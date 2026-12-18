@@ -66,7 +66,8 @@ function verifyRisk(result: JourneyRiskResult, journey: PublicJourneySummary) {
       (ev.ageMinutesA ?? 0) < 0 || (ev.ageMinutesB ?? 0) < 0 ||
       [ev.sourceUpdatedAtA, ev.sourceUpdatedAtB, ev.scheduledArrivalA, ev.scheduledDepartureB]
         .some(value => value !== undefined && !timestamp(value)) ||
-      [ev.ageMinutesA, ev.ageMinutesB, ev.availableMinutes, ev.timeUntilDepartureMinutes,
+      (ev.totalBufferMinutes ?? 0) < 0 ||
+      [ev.ageMinutesA, ev.ageMinutesB, ev.availableMinutes, ev.connectionGapMinutes, ev.marginMinutes, ev.timeUntilDepartureMinutes,
         ev.totalBufferMinutes, ev.pessimisticMarginMinutes]
         .some(value => value !== undefined && !Number.isFinite(value))) {
     throw new ApiError(invalid);

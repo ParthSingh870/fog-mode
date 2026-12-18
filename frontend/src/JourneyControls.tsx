@@ -59,7 +59,8 @@ export function JourneyControls({ api, journey, check, closed, busy, setBusy, cl
     <h2>Notification history · {journey.dataMode}</h2>
     {!check && <p role="status">Checking for alerts…</p>}
     {check?.historyError && <p role="alert" className="error">{check.historyError} Alert history unavailable.</p>}
-    {history?.ack && <p role="status">{history.ack.ackedLevel.replace('_',' ')} acknowledged at {time(history.ack.ackedAt)}. This does not confirm your transfer.</p>}
+    {history?.ack && <p role="status">{history.ack.ackedLevel.replace('_',' ')} acknowledged at {time(history.ack.ackedAt)}.
+      {' '}Got it can silence reminders, but it does not reduce risk or confirm your transfer.</p>}
     {page && !records.length && <p>No notifications recorded.</p>}
     {journey.dataMode === 'SIMULATED' && <p className="small">Simulation only · These records do not verify Telegram delivery.</p>}
     <ul>{records.map((n, i) => {

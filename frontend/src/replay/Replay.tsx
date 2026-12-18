@@ -8,6 +8,7 @@ import { formatMinutesAndSeconds } from '../../../shared/engine';
 import type { AssessmentFrame, Passenger, Scenario } from './engine';
 import { playback, start, visibleFrames, visibleOutcome } from './playback';
 import { Reliability } from './Reliability';
+import { ActionWindow } from '../ActionWindow';
 
 const stories: Record<string, [string, string]> = {
   patna: ['Featured · Patna Junction', 'The incoming train is late. Should you change plans? Watch what the connecting train reports.'],
@@ -96,6 +97,7 @@ export function Comparison({ frames, station, seek }: {
       <p>{current.explanation.en.replace(/^\[SIMULATED\]\s*/, '')}</p>
       <p className="rp-caption">Raw margin is the transfer gap minus your required time. Fog Mode also accounts for uncertainty.</p>
     </section>
+    <ActionWindow evaluation={ev} required={current.requiredTransferMinutes} />
     <section className="panel rp-details">
       <h2>Train updates at {station} · IST</h2>
       <div className="rp-trains">
