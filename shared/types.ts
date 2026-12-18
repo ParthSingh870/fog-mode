@@ -126,6 +126,7 @@ export interface Journey {
   lastRisk?: RiskEvaluation;
   previousRisk?: RiskEvaluation;
   lastCheckedAt?: string;
+  closedAt?: string;
   lastProcessedTickId?: string;
   lastTickScheduledAt?: string;
   createdAt: string;
@@ -901,4 +902,73 @@ export interface AlternativesCacheRepo {
     claimKey: string;
     claimToken: string;
   }): Promise<boolean>;
+}
+
+export const B4_PROOF_MAX_CAP = 40;
+
+export type ProofCampaignStatus = 'OPEN' | 'CLOSED';
+export type ProofRequestCategory = 'monitoring' | 'alternatives' | 'preflight' | 'other';
+
+export interface ProofCampaignRecord {
+  campaignKey: string;
+  runId: string;
+  status: ProofCampaignStatus;
+  cap: number;
+  usedAttempts: number;
+  cycleKey: string;
+  baselineMonthlyUsed: number;
+  budgetLimit: number;
+  reserveFloor: number;
+  byPath: Partial<Record<ProofRequestCategory, number>>;
+  lastCategory?: ProofRequestCategory;
+  startedAtUtc: string;
+  endedAtUtc?: string;
+  updatedAtUtc: string;
+  endReason?: string;
+}
+
+export interface ProofCampaignMetadataFile {
+  campaignKey: string;
+  runId: string;
+  status: ProofCampaignStatus;
+  cap: number;
+  cycleKey: string;
+  baselineMonthlyUsed: number;
+  tableName: string;
+  startedAtUtc: string;
+  endedAtUtc?: string;
+  endReason?: string;
+}
+
+export interface ProofCampaignRepo {
+  get(campaignKey?: string): Promise<ProofCampaignRecord | null>;
+  begin(params: {
+    campaignKey?: string;
+    runId: string;
+    cap: number;
+    cycleKey: string;
+    budgetLimit: number;
+    reserveFloor: number;
+    nowUtcIso: string;
+  }): Promise<{ campaign: ProofCampaignRecord; budgetState: BudgetState }>;
+  end(params: {
+    campaignKey?: string;
+    runId?: string;
+    nowUtcIso: string;
+    endReason?: string;
+  }): Promise<ProofCampaignRecord | null>;
+  tryConsumeWithBudget(params: {
+    campaignKey?: string;
+    expectedRunId?: string;
+    cycleKey: string;
+    limit: number;
+    reserveFloor: number;
+    category: ProofRequestCategory;
+    nowUtcIso: string;
+  }): Promise<{
+    allowed: boolean;
+    reason?: string;
+    budgetState: BudgetState;
+    campaign: ProofCampaignRecord | null;
+  }>;
 }

@@ -10,12 +10,17 @@ import type {
   AlternativeCandidate,
   BudgetRepo,
   DataLabel,
+  ProofCampaignRepo,
   Provenance,
   StationCall,
   TrainSnapshot,
 } from '../../shared/types';
 import { LiveAlternativesProvider } from './liveAlternativesProvider';
 import { normaliseRailRadarResponse, toIstIso } from './normaliser';
+import {
+  DEFAULT_B4_MIN_REQUEST_INTERVAL_MS,
+  isProofModeExplicitlyRequested,
+} from './proofCampaign';
 import { isValidNonPlaceholderApiKey } from './providerFactory';
 
 export interface AlternativesFetchRequest {
@@ -651,6 +656,12 @@ export function createDefaultAlternativesProviders(options: {
   enableLiveRailRadar?: boolean;
   apiKey?: string;
   budgetRepo?: BudgetRepo;
+  proofCampaignRepo?: ProofCampaignRepo;
+  proofRunId?: string;
+  requireProofCampaign?: boolean;
+  proofMetadataPath?: string | null;
+  requireProofMetadataFile?: boolean;
+  minRequestIntervalMs?: number;
   budgetLimit?: number;
   reserveFloor?: number;
   resetDayOfMonth?: number;
@@ -665,12 +676,25 @@ export function createDefaultAlternativesProviders(options: {
     options.enableLiveRailRadar ??
     process.env.FOGMODE_ENABLE_LIVE_RAILRADAR === 'true';
   const apiKey = (options.apiKey ?? process.env.RAILRADAR_API_KEY ?? '').trim();
+  const inProofMode = Boolean(
+    options.requireProofCampaign ||
+      options.proofRunId ||
+      isProofModeExplicitlyRequested() ||
+      options.proofCampaignRepo
+  );
 
   if (liveEnabled && isValidNonPlaceholderApiKey(apiKey) && options.budgetRepo) {
     providers.LIVE = new LiveAlternativesProvider({
       apiKey,
       enableLiveRailRadar: true,
       budgetRepo: options.budgetRepo,
+      proofCampaignRepo: options.proofCampaignRepo,
+      proofRunId: options.proofRunId,
+      requireProofCampaign: options.requireProofCampaign,
+      proofMetadataPath: options.proofMetadataPath,
+      requireProofMetadataFile: options.requireProofMetadataFile,
+      minRequestIntervalMs:
+        options.minRequestIntervalMs ?? (inProofMode ? DEFAULT_B4_MIN_REQUEST_INTERVAL_MS : 0),
       budgetLimit: options.budgetLimit,
       reserveFloor: options.reserveFloor,
       resetDayOfMonth: options.resetDayOfMonth,

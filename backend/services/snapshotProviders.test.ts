@@ -142,6 +142,7 @@ describe('SnapshotProviders & SnapshotCoordinator', () => {
 
     const provider = new LiveRailRadarProvider({
       apiKey: secretKey,
+      enableLiveRailRadar: true,
       budgetRepo: repos.budget,
       budgetLimit: 500,
       reserveFloor: 150,
@@ -182,6 +183,7 @@ describe('SnapshotProviders & SnapshotCoordinator', () => {
 
     const provider = new LiveRailRadarProvider({
       apiKey: 'mock-key',
+      enableLiveRailRadar: true,
       budgetRepo: repos.budget,
       budgetLimit: 200,
       reserveFloor: 150,
@@ -207,6 +209,7 @@ describe('SnapshotProviders & SnapshotCoordinator', () => {
     });
     const blockedProvider = new LiveRailRadarProvider({
       apiKey: 'mock-key',
+      enableLiveRailRadar: true,
       budgetRepo: blockedBudgetRepo,
       budgetLimit: 150,
       reserveFloor: 150,
@@ -236,6 +239,7 @@ describe('SnapshotProviders & SnapshotCoordinator', () => {
     });
     const timeoutProvider = new LiveRailRadarProvider({
       apiKey: 'mock-key',
+      enableLiveRailRadar: true,
       budgetRepo: repos.budget,
       maxRetries: 1,
       fetchImpl: timeoutFetch as unknown as typeof fetch,
@@ -256,6 +260,7 @@ describe('SnapshotProviders & SnapshotCoordinator', () => {
     });
     const badJsonProvider = new LiveRailRadarProvider({
       apiKey: 'mock-key',
+      enableLiveRailRadar: true,
       budgetRepo: badJsonBudgetRepo,
       fetchImpl: badJsonFetch as unknown as typeof fetch,
       sleepImpl: async () => {},
@@ -348,6 +353,7 @@ describe('SnapshotProviders & SnapshotCoordinator', () => {
     const neverCalledFetch = vi.fn();
     const unsyncedProvider = new LiveRailRadarProvider({
       apiKey: 'mock-key',
+      enableLiveRailRadar: true,
       budgetRepo: unsyncedRepos.budget,
       fetchImpl: neverCalledFetch as unknown as typeof fetch,
     });
@@ -383,6 +389,7 @@ describe('SnapshotProviders & SnapshotCoordinator', () => {
     });
     const hungProvider = new LiveRailRadarProvider({
       apiKey: 'mock-key',
+      enableLiveRailRadar: true,
       budgetRepo: syncedRepos.budget,
       timeoutMs: 25,
       maxRetries: 0,
@@ -398,6 +405,7 @@ describe('SnapshotProviders & SnapshotCoordinator', () => {
     );
     const mismatchProvider = new LiveRailRadarProvider({
       apiKey: 'mock-key',
+      enableLiveRailRadar: true,
       budgetRepo: syncedRepos.budget,
       maxRetries: 0,
       fetchImpl: wrongTrainFetch as unknown as typeof fetch,
@@ -412,6 +420,7 @@ describe('SnapshotProviders & SnapshotCoordinator', () => {
     const wrongDateFetch = vi.fn(async () => new Response(JSON.stringify(wrongDateJson), { status: 200 }));
     const wrongDateProvider = new LiveRailRadarProvider({
       apiKey: 'mock-key',
+      enableLiveRailRadar: true,
       budgetRepo: syncedRepos.budget,
       maxRetries: 0,
       fetchImpl: wrongDateFetch as unknown as typeof fetch,
@@ -490,5 +499,153 @@ describe('SnapshotProviders & SnapshotCoordinator', () => {
       nowIso,
     });
     expect(live.label).toBe('LIVE');
+  });
+
+  it('Fix C: LiveRailRadarProvider fails closed with 0 HTTP calls and 0 reservations when live opt-in is unset or false (even without an active campaign)', async () => {
+    const repos = createInMemoryRepos();
+    await repos.budget.syncFromProvider({
+      cycleKey: '2026-12-14',
+      used: 12,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: nowIso,
+    });
+    const fetchMock = vi.fn();
+
+    const prevOptIn = process.env.FOGMODE_ENABLE_LIVE_RAILRADAR;
+    try {
+      delete process.env.FOGMODE_ENABLE_LIVE_RAILRADAR;
+      const unsetProvider = new LiveRailRadarProvider({
+        apiKey: 'mock-key',
+        budgetRepo: repos.budget,
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      });
+      await expect(unsetProvider.getSnapshot('12367', '2026-12-17', nowIso)).rejects.toThrow(
+        /FOGMODE_ENABLE_LIVE_RAILRADAR/
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect((await repos.budget.get('2026-12-14')).used).toBe(12);
+
+      const falseProvider = new LiveRailRadarProvider({
+        apiKey: 'mock-key',
+        enableLiveRailRadar: false,
+        budgetRepo: repos.budget,
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      });
+      await expect(falseProvider.getSnapshot('12367', '2026-12-17', nowIso)).rejects.toBeInstanceOf(
+        BudgetProtectedError
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect((await repos.budget.get('2026-12-14')).used).toBe(12);
+    } finally {
+      if (prevOptIn === undefined) delete process.env.FOGMODE_ENABLE_LIVE_RAILRADAR;
+      else process.env.FOGMODE_ENABLE_LIVE_RAILRADAR = prevOptIn;
+    }
+  });
+
+  it('Fix E: uses redirect: manual, rejects 3xx immediately with non-retryable error, consumes 1 slot, and leaks no secret/Location/body', async () => {
+    const repos = createInMemoryRepos();
+    await repos.budget.syncFromProvider({
+      cycleKey: '2026-12-14',
+      used: 5,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: nowIso,
+    });
+    const secretKey = 'super_secret_redirect_key_do_not_leak';
+    const capturedInits: (RequestInit | undefined)[] = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      capturedInits.push(init);
+      return new Response('SECRET_REDIRECT_BODY_PAYLOAD', {
+        status: 302,
+        headers: { Location: 'https://evil-redirect.example/leak?token=abc' },
+      });
+    });
+
+    const provider = new LiveRailRadarProvider({
+      apiKey: secretKey,
+      enableLiveRailRadar: true,
+      budgetRepo: repos.budget,
+      maxRetries: 3, // even with retries configured, 3xx MUST NOT retry
+      minRequestIntervalMs: 0,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      sleepImpl: async () => {},
+    });
+
+    let thrown: unknown;
+    try {
+      await provider.getSnapshot('12367', '2026-12-17', nowIso);
+    } catch (err) {
+      thrown = err;
+    }
+
+    expect(thrown).toBeInstanceOf(UpstreamRequestError);
+    expect((thrown as UpstreamRequestError).statusCode).toBe(302);
+    expect((thrown as UpstreamRequestError).retryable).toBe(false);
+    expect(String(thrown)).not.toContain(secretKey);
+    expect(String(thrown)).not.toContain('evil-redirect.example');
+    expect(String(thrown)).not.toContain('SECRET_REDIRECT_BODY_PAYLOAD');
+    expect(capturedInits[0]?.redirect).toBe('manual');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect((await repos.budget.get('2026-12-14')).used).toBe(6);
+  });
+
+  it('Fix F: serializes concurrent Promise.all requests before reservation and consumes 0 reservations when wait is aborted', async () => {
+    const repos = createInMemoryRepos();
+    await repos.budget.syncFromProvider({
+      cycleKey: '2026-12-14',
+      used: 10,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: nowIso,
+    });
+
+    let fakeClock = 5_000_000;
+    const callTimes: number[] = [];
+    const slept: number[] = [];
+
+    const provider = new LiveRailRadarProvider({
+      apiKey: 'mock-key',
+      enableLiveRailRadar: true,
+      budgetRepo: repos.budget,
+      minRequestIntervalMs: 2200,
+      maxRetries: 0,
+      nowMs: () => fakeClock,
+      sleepImpl: async (ms) => {
+        slept.push(ms);
+        fakeClock += ms;
+      },
+      fetchImpl: (async (url: string | URL) => {
+        callTimes.push(fakeClock);
+        const t = String(url).includes('12367') ? '12367' : '20801';
+        return new Response(JSON.stringify(makeValidRailRadarJson(t, nowIso)), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    // Concurrent Promise.all MUST serialize with >= 2200ms between request #1 and #2!
+    const [a, b] = await Promise.all([
+      provider.getSnapshot('12367', '2026-12-17', nowIso),
+      provider.getSnapshot('20801', '2026-12-17', nowIso),
+    ]);
+    expect(a?.trainNumber).toBe('12367');
+    expect(b?.trainNumber).toBe('20801');
+    expect(callTimes).toHaveLength(2);
+    expect(callTimes[1]! - callTimes[0]!).toBeGreaterThanOrEqual(2200);
+    expect(slept).toEqual([2200]);
+    expect((await repos.budget.get('2026-12-14')).used).toBe(12);
+
+    // Abort queued second request BEFORE its turn completes -> consumes 0 HTTP and 0 reservations!
+    const controller = new AbortController();
+    const firstPromise = provider.getSnapshot('12367', '2026-12-17', nowIso);
+    const secondPromise = provider.getSnapshot('20801', '2026-12-17', nowIso, {
+      signal: controller.signal,
+    });
+    controller.abort();
+
+    const firstSnap = await firstPromise;
+    expect(firstSnap?.trainNumber).toBe('12367');
+    await expect(secondPromise).rejects.toThrow(/aborted/i);
+    // Only the first of the second pair actually consumed a slot (12 -> 13, never 14!)
+    expect((await repos.budget.get('2026-12-14')).used).toBe(13);
   });
 });

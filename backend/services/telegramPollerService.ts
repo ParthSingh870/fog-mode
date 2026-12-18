@@ -651,6 +651,13 @@ async function handleAlternativesCallback(params: {
       });
       return;
     }
+  } else {
+    await telegram.answerCallbackQuery({
+      callbackQueryId: cb.id,
+      text: `Unauthorized or unsupported journey status (${journey.status}) for alternatives.`,
+      showAlert: true,
+    });
+    return;
   }
 
   // Answer callback promptly BEFORE potentially slow provider work
@@ -669,6 +676,7 @@ async function handleAlternativesCallback(params: {
       allowLocalRecordedFallback: alternativesDeps?.allowLocalRecordedFallback,
       privateSamplesDir: alternativesDeps?.privateSamplesDir,
       budgetRepo: repos.budget,
+      proofCampaignRepo: repos.proofCampaign,
     });
 
   let replyText: string;

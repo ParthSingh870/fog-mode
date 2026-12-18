@@ -558,4 +558,108 @@ describe('B2b alternatives cache, single-flight, cooldown, and midnight search',
     expect(resHit.availability).toBe('NO_FEASIBLE_OPTIONS');
     expect(resHit.reasonCode).toBe('NO_FEASIBLE_OPTIONS');
   });
+
+  it('re-checks route cache after acquiring ROUTE# lock (0 upstream calls) and releases only owned claims (Task 1A)', async () => {
+    const repos = createInMemoryRepos();
+    const nowIso = '2026-12-18T16:40:00+05:30';
+    const epoch = Math.floor(Date.parse(nowIso) / 1000);
+    await seedFreshLiveSnapshots(repos, {
+      nowIso,
+      sourceUpdatedAt: '2026-12-18T16:38:00+05:30',
+      arrivalA: '2026-12-18T16:50:00+05:30',
+      arrivalAProvenance: 'predicted',
+      departureB: '2026-12-18T16:55:00+05:30',
+    });
+
+    const c1 = await createJourney(
+      makeLiveJourneyOverrides() as Parameters<typeof createJourney>[0],
+      repos,
+      { nowIso: '2026-12-18T16:30:00+05:30' }
+    );
+    const j1 = (await repos.journeys.getById(c1.journeyId))!;
+
+    // Seed an unrelated process's active claim to verify we never release another owner's claim.
+    await repos.alternativesCache!.tryClaimRefresh({
+      claimKey: 'JRN#other_jrn#LIVE#PNBE#NDLS#2026-12-18#livetrue',
+      claimToken: 'other-worker-tok',
+      nowUtcIso: new Date(epoch * 1000).toISOString(),
+      claimExpiresAtUtc: new Date((epoch + 60) * 1000).toISOString(),
+      minCooldownSeconds: 0,
+    });
+
+    const cache = repos.alternativesCache!;
+    const origTryClaim = cache.tryClaimRefresh.bind(cache);
+    const origRelease = cache.releaseRefreshClaim.bind(cache);
+    const releasedKeys: string[] = [];
+    let injectedRace = false;
+
+    cache.tryClaimRefresh = async (params) => {
+      if (params.claimKey.startsWith('ROUTE#') && !injectedRace) {
+        injectedRace = true;
+        // Another worker finished populating the route cache just before we acquired ROUTE# lock.
+        await cache.put(
+          {
+            cacheKey: 'LIVE#PNBE#NDLS#2026-12-18#livetrue',
+            dataLabel: 'LIVE',
+            fromStation: 'PNBE',
+            toStation: 'NDLS',
+            boardingDate: '2026-12-18',
+            variant: 'livetrue',
+            fetchedAt: nowIso,
+            expiresAtEpochSeconds: epoch + 600,
+            ttlEpochSeconds: epoch + 600,
+            candidates: [
+              {
+                trainNumber: '12393',
+                trainName: 'Sampoorna Kranti',
+                departureAt: '2026-12-18T19:00:00+05:30',
+                departureProvenance: 'predicted',
+                fromStation: 'PNBE',
+                toStation: 'NDLS',
+                boardingDate: '2026-12-18',
+                dataLabel: 'LIVE',
+              },
+            ],
+          },
+          epoch
+        );
+      }
+      return origTryClaim(params);
+    };
+
+    cache.releaseRefreshClaim = async (params) => {
+      releasedKeys.push(params.claimKey);
+      return origRelease(params);
+    };
+
+    let upstreamCalls = 0;
+    const provider: AlternativesProvider = {
+      label: 'LIVE',
+      async fetchCandidates() {
+        upstreamCalls += 1;
+        throw new Error('Provider MUST NOT be called when post-lock cache hit exists');
+      },
+    };
+
+    const res = await getJourneyAlternatives(j1, repos, {
+      nowIso,
+      alternativesProviders: { LIVE: provider },
+    });
+
+    expect(res.availability).toBe('OK');
+    expect(upstreamCalls).toBe(0);
+    expect(res.alternatives.map((a) => a.trainNumber)).toEqual(['12393']);
+    expect(releasedKeys).toContain(`JRN#${j1.journeyId}#LIVE#PNBE#NDLS#2026-12-18#livetrue`);
+    expect(releasedKeys).toContain('ROUTE#LIVE#PNBE#NDLS#2026-12-18#livetrue');
+
+    // Unrelated active claim MUST remain owned by other worker.
+    const otherBlocked = await cache.tryClaimRefresh({
+      claimKey: 'JRN#other_jrn#LIVE#PNBE#NDLS#2026-12-18#livetrue',
+      claimToken: 'attacker-tok',
+      nowUtcIso: new Date((epoch + 10) * 1000).toISOString(),
+      claimExpiresAtUtc: new Date((epoch + 60) * 1000).toISOString(),
+      minCooldownSeconds: 0,
+    });
+    expect(otherBlocked.acquired).toBe(false);
+  });
 });

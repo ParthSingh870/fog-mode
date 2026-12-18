@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { ENGINE_CONFIG } from '../../shared/engine/config';
 import {
+  B4_PROOF_MAX_CAP,
   DEFAULT_BUDGET_LIMIT,
   DEFAULT_RESERVE_FLOOR,
   type AckRecord,
@@ -20,6 +21,9 @@ import {
   type JourneyStatus,
   type NotificationRecord,
   type NotificationRepo,
+  type ProofCampaignRecord,
+  type ProofCampaignRepo,
+  type ProofRequestCategory,
   type RiskEvaluation,
   type RiskHistoryEntry,
   type RiskLevel,
@@ -38,6 +42,7 @@ import {
   type WatchdogState,
 } from '../../shared/types';
 import { PollerLeaseLostError, toUtcIso } from './timeUtils';
+import { resolveCampaignReopenCounters } from '../services/proofCampaign';
 
 function clone<T>(value: T): T {
   return structuredClone(value);
@@ -268,7 +273,12 @@ export class InMemoryJourneyRepo implements JourneyRepo {
       j.lastTickScheduledAt = updates.lastTickScheduledAt;
     }
     j.nextCheckAt = updates.nextCheckAt;
-    if (updates.status) j.status = updates.status;
+    if (updates.status) {
+      j.status = updates.status;
+      if (updates.status !== 'ACTIVE' && !j.closedAt) {
+        j.closedAt = updates.updatedAt;
+      }
+    }
     j.updatedAt = updates.updatedAt;
     j.leaseOwner = undefined;
     j.leaseToken = undefined;
@@ -402,7 +412,12 @@ export class InMemoryJourneyRepo implements JourneyRepo {
     j.lastProcessedTickId = params.updates.lastProcessedTickId;
     j.lastTickScheduledAt = params.updates.lastTickScheduledAt;
     j.nextCheckAt = params.updates.nextCheckAt;
-    if (params.updates.status) j.status = params.updates.status;
+    if (params.updates.status) {
+      j.status = params.updates.status;
+      if (params.updates.status !== 'ACTIVE' && !j.closedAt) {
+        j.closedAt = attemptNowIso;
+      }
+    }
     j.updatedAt = attemptNowIso;
     j.leaseOwner = undefined;
     j.leaseToken = undefined;
@@ -424,7 +439,11 @@ export class InMemoryJourneyRepo implements JourneyRepo {
     if (!j) return null;
     j.alertState.ackedLevel = level;
     j.alertState.ackedAt = ackedAtIso;
-    j.updatedAt = ackedAtIso;
+    if (j.status === 'ACTIVE') {
+      j.updatedAt = ackedAtIso;
+    } else {
+      j.closedAt = j.closedAt ?? j.lastCheckedAt ?? j.updatedAt;
+    }
     return clone(j);
   }
 
@@ -433,6 +452,7 @@ export class InMemoryJourneyRepo implements JourneyRepo {
     if (!j) return null;
     if (j.status === 'ACTIVE') {
       j.status = 'STOPPED_BY_USER';
+      j.closedAt = j.closedAt ?? stoppedAtIso;
       j.updatedAt = stoppedAtIso;
     }
     return clone(j);
@@ -444,7 +464,7 @@ export class InMemoryJourneyRepo implements JourneyRepo {
     updatedAtIso: string
   ): Promise<Journey | null> {
     const j = this.store.get(journeyId);
-    if (!j) return null;
+    if (!j || j.status !== 'ACTIVE') return null;
     if (j.telegramChatId && j.telegramChatId !== chatId) {
       return null;
     }
@@ -1551,6 +1571,239 @@ export class InMemoryAlternativesCacheRepo implements AlternativesCacheRepo {
   }
 }
 
+export class InMemoryProofCampaignRepo implements ProofCampaignRepo {
+  private readonly store = new Map<string, ProofCampaignRecord>();
+
+  constructor(private readonly budgetRepo: InMemoryBudgetRepo) {}
+
+  private normalizeKey(campaignKey = 'B4'): string {
+    return campaignKey.trim().toUpperCase() || 'B4';
+  }
+
+  async get(campaignKey = 'B4'): Promise<ProofCampaignRecord | null> {
+    const rec = this.store.get(this.normalizeKey(campaignKey));
+    return rec ? clone(rec) : null;
+  }
+
+  async begin(params: {
+    campaignKey?: string;
+    runId: string;
+    cap: number;
+    cycleKey: string;
+    budgetLimit: number;
+    reserveFloor: number;
+    nowUtcIso: string;
+  }): Promise<{ campaign: ProofCampaignRecord; budgetState: BudgetState }> {
+    const key = this.normalizeKey(params.campaignKey);
+    const runId = params.runId.trim();
+    if (!runId) {
+      throw new Error('Campaign runId must be a non-empty string.');
+    }
+    if (!Number.isInteger(params.cap) || params.cap < 1 || params.cap > B4_PROOF_MAX_CAP) {
+      throw new Error(`Campaign cap must be an integer between 1 and ${B4_PROOF_MAX_CAP}.`);
+    }
+    const existingRaw = this.store.get(key) ?? null;
+
+    const budgetState = await this.budgetRepo.get(
+      params.cycleKey,
+      params.budgetLimit,
+      params.reserveFloor
+    );
+    if (!budgetState.isSynced) {
+      throw new Error(`Budget cycle "${params.cycleKey}" is not synchronized yet.`);
+    }
+    if (budgetState.reserveFloor < DEFAULT_RESERVE_FLOOR) {
+      throw new Error(
+        `Budget reserveFloor (${budgetState.reserveFloor}) is below minimum ${DEFAULT_RESERVE_FLOOR}.`
+      );
+    }
+    if (budgetState.usableRemaining <= 0) {
+      throw new Error(
+        `Budget cycle "${params.cycleKey}" has 0 usable remaining requests (reserve floor protected).`
+      );
+    }
+
+    const reopen = resolveCampaignReopenCounters({
+      existing: existingRaw,
+      campaignKey: key,
+      requestedCap: params.cap,
+      requestedCycleKey: params.cycleKey,
+      currentBudgetUsed: budgetState.used,
+    });
+
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const campaign: ProofCampaignRecord = {
+      campaignKey: key,
+      runId,
+      status: 'OPEN',
+      cap: params.cap,
+      usedAttempts: reopen.usedAttempts,
+      cycleKey: params.cycleKey,
+      baselineMonthlyUsed: reopen.baselineMonthlyUsed,
+      budgetLimit: budgetState.providerLimit,
+      reserveFloor: budgetState.reserveFloor,
+      byPath: reopen.byPath,
+      startedAtUtc: nowUtc,
+      updatedAtUtc: nowUtc,
+    };
+    this.store.set(key, clone(campaign));
+    return { campaign: clone(campaign), budgetState };
+  }
+
+  async end(params: {
+    campaignKey?: string;
+    runId?: string;
+    nowUtcIso: string;
+    endReason?: string;
+  }): Promise<ProofCampaignRecord | null> {
+    const key = this.normalizeKey(params.campaignKey);
+    const existing = this.store.get(key);
+    if (!existing) return null;
+    if (params.runId && existing.runId !== params.runId.trim()) {
+      throw new Error(
+        `Campaign runId mismatch on end: expected "${existing.runId}", got "${params.runId}".`
+      );
+    }
+    if (existing.status === 'CLOSED') {
+      return clone(existing);
+    }
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    existing.status = 'CLOSED';
+    existing.endedAtUtc = nowUtc;
+    existing.updatedAtUtc = nowUtc;
+    existing.endReason = params.endReason?.trim() || 'COMPLETED';
+    return clone(existing);
+  }
+
+  async tryConsumeWithBudget(params: {
+    campaignKey?: string;
+    expectedRunId?: string;
+    cycleKey: string;
+    limit: number;
+    reserveFloor: number;
+    category: ProofRequestCategory;
+    nowUtcIso: string;
+  }): Promise<{
+    allowed: boolean;
+    reason?: string;
+    budgetState: BudgetState;
+    campaign: ProofCampaignRecord | null;
+  }> {
+    const key = this.normalizeKey(params.campaignKey);
+    const budgetState = await this.budgetRepo.get(
+      params.cycleKey,
+      params.limit,
+      Math.max(DEFAULT_RESERVE_FLOOR, params.reserveFloor)
+    );
+    const campaign = this.store.get(key);
+
+    if (!campaign) {
+      return { allowed: false, reason: 'PROOF_CAMPAIGN_MISSING', budgetState, campaign: null };
+    }
+    if (campaign.status !== 'OPEN') {
+      return {
+        allowed: false,
+        reason: 'PROOF_CAMPAIGN_CLOSED',
+        budgetState,
+        campaign: clone(campaign),
+      };
+    }
+    if (params.expectedRunId && campaign.runId !== params.expectedRunId.trim()) {
+      return {
+        allowed: false,
+        reason: 'PROOF_CAMPAIGN_RUN_ID_MISMATCH',
+        budgetState,
+        campaign: clone(campaign),
+      };
+    }
+    if (campaign.cycleKey !== params.cycleKey) {
+      return {
+        allowed: false,
+        reason: 'PROOF_CAMPAIGN_CYCLE_MISMATCH',
+        budgetState,
+        campaign: clone(campaign),
+      };
+    }
+    if (!budgetState.isSynced) {
+      return {
+        allowed: false,
+        reason: 'BUDGET_UNSYNCED',
+        budgetState,
+        campaign: clone(campaign),
+      };
+    }
+    if (
+      budgetState.reserveFloor < DEFAULT_RESERVE_FLOOR ||
+      params.reserveFloor < DEFAULT_RESERVE_FLOOR
+    ) {
+      return {
+        allowed: false,
+        reason: 'BUDGET_RESERVE_VIOLATED',
+        budgetState,
+        campaign: clone(campaign),
+      };
+    }
+    if (budgetState.used < campaign.baselineMonthlyUsed) {
+      return {
+        allowed: false,
+        reason: 'BUDGET_BASELINE_RESET',
+        budgetState,
+        campaign: clone(campaign),
+      };
+    }
+    if (budgetState.usableRemaining <= 0) {
+      return {
+        allowed: false,
+        reason: 'MONTHLY_BUDGET_EXHAUSTED',
+        budgetState,
+        campaign: clone(campaign),
+      };
+    }
+    if (!Number.isInteger(campaign.cap) || campaign.cap < 1 || campaign.cap > B4_PROOF_MAX_CAP) {
+      return {
+        allowed: false,
+        reason: 'PROOF_CAMPAIGN_INVALID_CAP',
+        budgetState,
+        campaign: clone(campaign),
+      };
+    }
+    if (campaign.usedAttempts >= campaign.cap || campaign.usedAttempts >= B4_PROOF_MAX_CAP) {
+      return {
+        allowed: false,
+        reason: 'PROOF_CAMPAIGN_CAP_REACHED',
+        budgetState,
+        campaign: clone(campaign),
+      };
+    }
+
+    const consumed = await this.budgetRepo.tryConsume(
+      params.cycleKey,
+      params.limit,
+      Math.max(DEFAULT_RESERVE_FLOOR, params.reserveFloor),
+      { requireSynced: true }
+    );
+    if (!consumed.allowed) {
+      return {
+        allowed: false,
+        reason: 'MONTHLY_BUDGET_EXHAUSTED',
+        budgetState: consumed.state,
+        campaign: clone(campaign),
+      };
+    }
+
+    campaign.usedAttempts += 1;
+    campaign.byPath[params.category] = (campaign.byPath[params.category] ?? 0) + 1;
+    campaign.lastCategory = params.category;
+    campaign.updatedAtUtc = toUtcIso(params.nowUtcIso);
+
+    return {
+      allowed: true,
+      budgetState: consumed.state,
+      campaign: clone(campaign),
+    };
+  }
+}
+
 export interface RepoBundle {
   journeys: JourneyRepo;
   snapshots: SnapshotRepo;
@@ -1558,6 +1811,7 @@ export interface RepoBundle {
   notifications: NotificationRepo;
   ack: AckRepo;
   budget: BudgetRepo;
+  proofCampaign?: ProofCampaignRepo;
   watchdog: WatchdogRepo;
   ticks: TickDedupeRepo;
   telegram?: TelegramRepo;
@@ -1570,13 +1824,15 @@ export function createInMemoryRepos(): RepoBundle {
   const ticks = new InMemoryTickDedupeRepo();
   const ack = new InMemoryAckRepo();
   const journeys = new InMemoryJourneyRepo({ risks, notifications, ticks, ack });
+  const budget = new InMemoryBudgetRepo();
   return {
     journeys,
     snapshots: new InMemorySnapshotRepo(),
     risks,
     notifications,
     ack,
-    budget: new InMemoryBudgetRepo(),
+    budget,
+    proofCampaign: new InMemoryProofCampaignRepo(budget),
     watchdog: new InMemoryWatchdogRepo(),
     ticks,
     telegram: new InMemoryTelegramRepo(journeys),

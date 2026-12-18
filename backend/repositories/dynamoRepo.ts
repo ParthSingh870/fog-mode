@@ -10,6 +10,7 @@ import {
 } from '@aws-sdk/lib-dynamodb';
 import { ENGINE_CONFIG } from '../../shared/engine/config';
 import {
+  B4_PROOF_MAX_CAP,
   DEFAULT_BUDGET_LIMIT,
   DEFAULT_RESERVE_FLOOR,
   type AckRecord,
@@ -29,6 +30,9 @@ import {
   type JourneyStatus,
   type NotificationRecord,
   type NotificationRepo,
+  type ProofCampaignRecord,
+  type ProofCampaignRepo,
+  type ProofRequestCategory,
   type RiskEvaluation,
   type RiskHistoryEntry,
   type RiskLevel,
@@ -46,6 +50,10 @@ import {
 } from '../../shared/types';
 import type { RepoBundle } from './inMemoryRepo';
 import { PollerLeaseLostError, toUtcIso } from './timeUtils';
+import {
+  resolveCampaignReopenCounters,
+  validatePersistedCampaignRecord,
+} from '../services/proofCampaign';
 
 function isConditionalFailure(err: unknown): boolean {
   return (
@@ -445,7 +453,7 @@ export class DynamoJourneyRepo implements JourneyRepo {
     }
 
     if (targetStatus && targetStatus !== 'ACTIVE') {
-      setClauses.push('#status = :status');
+      setClauses.push('#status = :status', 'closedAt = if_not_exists(closedAt, :updatedAt)');
       exprNames['#status'] = 'status';
       exprValues[':status'] = targetStatus;
       removeClauses.push('gsi1pk', 'gsi1sk');
@@ -522,7 +530,7 @@ export class DynamoJourneyRepo implements JourneyRepo {
       }
 
       if (targetStatus && targetStatus !== 'ACTIVE') {
-        setClauses.push('#status = :status');
+        setClauses.push('#status = :status', 'closedAt = if_not_exists(closedAt, :updatedAt)');
         exprValues[':status'] = targetStatus;
         removeClauses.push('gsi1pk', 'gsi1sk');
       } else {
@@ -765,18 +773,42 @@ export class DynamoJourneyRepo implements JourneyRepo {
           Key: { PK: journeyPk(journeyId), SK: 'META' },
           UpdateExpression:
             'SET alertState.ackedLevel = :level, alertState.ackedAt = :ackedAt, updatedAt = :ackedAt',
-          ConditionExpression: 'attribute_exists(PK)',
+          ConditionExpression: 'attribute_exists(PK) AND #status = :activeStatus',
+          ExpressionAttributeNames: { '#status': 'status' },
           ExpressionAttributeValues: {
             ':level': level,
             ':ackedAt': ackedAtIso,
+            ':activeStatus': 'ACTIVE',
           },
           ReturnValues: 'ALL_NEW',
         })
       );
       return res.Attributes ? stripJourneyKeys(res.Attributes as Record<string, unknown>) : null;
     } catch (err) {
-      if (isConditionalFailure(err)) return null;
-      throw err;
+      if (!isConditionalFailure(err)) throw err;
+      // Terminal journeys preserve closure timestamps (`closedAt`, `lastCheckedAt`, `updatedAt`).
+      try {
+        const res = await this.doc.send(
+          new UpdateCommand({
+            TableName: this.tableName,
+            Key: { PK: journeyPk(journeyId), SK: 'META' },
+            UpdateExpression:
+              'SET alertState.ackedLevel = :level, alertState.ackedAt = :ackedAt, closedAt = if_not_exists(closedAt, updatedAt)',
+            ConditionExpression: 'attribute_exists(PK) AND #status <> :activeStatus',
+            ExpressionAttributeNames: { '#status': 'status' },
+            ExpressionAttributeValues: {
+              ':level': level,
+              ':ackedAt': ackedAtIso,
+              ':activeStatus': 'ACTIVE',
+            },
+            ReturnValues: 'ALL_NEW',
+          })
+        );
+        return res.Attributes ? stripJourneyKeys(res.Attributes as Record<string, unknown>) : null;
+      } catch (termErr) {
+        if (isConditionalFailure(termErr)) return null;
+        throw termErr;
+      }
     }
   }
 
@@ -787,7 +819,7 @@ export class DynamoJourneyRepo implements JourneyRepo {
           TableName: this.tableName,
           Key: { PK: journeyPk(journeyId), SK: 'META' },
           UpdateExpression:
-            'SET #status = :stopped, updatedAt = :stoppedAt REMOVE gsi1pk, gsi1sk',
+            'SET #status = :stopped, closedAt = if_not_exists(closedAt, :stoppedAt), updatedAt = :stoppedAt REMOVE gsi1pk, gsi1sk',
           ConditionExpression: 'attribute_exists(PK) AND #status = :active',
           ExpressionAttributeNames: { '#status': 'status' },
           ExpressionAttributeValues: {
@@ -820,10 +852,12 @@ export class DynamoJourneyRepo implements JourneyRepo {
           Key: { PK: journeyPk(journeyId), SK: 'META' },
           UpdateExpression: 'SET telegramChatId = :chatId, updatedAt = :updatedAt',
           ConditionExpression:
-            'attribute_exists(PK) AND (attribute_not_exists(telegramChatId) OR telegramChatId = :chatId)',
+            'attribute_exists(PK) AND #status = :activeStatus AND (attribute_not_exists(telegramChatId) OR telegramChatId = :chatId)',
+          ExpressionAttributeNames: { '#status': 'status' },
           ExpressionAttributeValues: {
             ':chatId': chatId,
             ':updatedAt': updatedAtIso,
+            ':activeStatus': 'ACTIVE',
           },
           ReturnValues: 'ALL_NEW',
         })
@@ -2889,6 +2923,451 @@ export class DynamoAlternativesCacheRepo implements AlternativesCacheRepo {
   }
 }
 
+function isTransactionConflictError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) return false;
+  if ((err as { name?: string }).name === 'TransactionConflictException') return true;
+  const reasons = getTransactionCancellationReasons(err);
+  return Boolean(reasons && reasons.includes('TransactionConflict'));
+}
+
+export class DynamoProofCampaignRepo implements ProofCampaignRepo {
+  private readonly budgetRepo: DynamoBudgetRepo;
+
+  constructor(
+    private readonly doc: DynamoDBDocumentClient,
+    private readonly tableName: string
+  ) {
+    this.budgetRepo = new DynamoBudgetRepo(doc, tableName);
+  }
+
+  private normalizeCampaignKey(campaignKey = 'B4'): string {
+    return campaignKey.trim().toUpperCase() || 'B4';
+  }
+
+  private campaignKeyObj(campaignKey = 'B4') {
+    return { PK: `PROOF_CAMPAIGN#${this.normalizeCampaignKey(campaignKey)}`, SK: 'META' };
+  }
+
+  private budgetKeyObj(cycleKey: string) {
+    return { PK: `BUDGET#${cycleKey.trim()}`, SK: 'RAILRADAR' };
+  }
+
+  private toRecord(item: Record<string, unknown>, expectedKey = 'B4'): ProofCampaignRecord {
+    return validatePersistedCampaignRecord(item, expectedKey);
+  }
+
+  async get(campaignKey = 'B4'): Promise<ProofCampaignRecord | null> {
+    const key = this.normalizeCampaignKey(campaignKey);
+    const res = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: this.campaignKeyObj(key),
+        ConsistentRead: true,
+      })
+    );
+    return res.Item ? this.toRecord(res.Item as Record<string, unknown>, key) : null;
+  }
+
+  async begin(params: {
+    campaignKey?: string;
+    runId: string;
+    cap: number;
+    cycleKey: string;
+    budgetLimit: number;
+    reserveFloor: number;
+    nowUtcIso: string;
+  }): Promise<{ campaign: ProofCampaignRecord; budgetState: BudgetState }> {
+    const key = this.normalizeCampaignKey(params.campaignKey);
+    const runId = params.runId.trim();
+    if (!runId) {
+      throw new Error('Campaign runId must be a non-empty string.');
+    }
+    if (!Number.isInteger(params.cap) || params.cap < 1 || params.cap > B4_PROOF_MAX_CAP) {
+      throw new Error(`Campaign cap must be an integer between 1 and ${B4_PROOF_MAX_CAP}.`);
+    }
+
+    const existingRawRes = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: this.campaignKeyObj(key),
+        ConsistentRead: true,
+      })
+    );
+    const existingRaw = (existingRawRes.Item as Record<string, unknown> | undefined) ?? null;
+
+    const budgetState = await this.budgetRepo.get(
+      params.cycleKey,
+      params.budgetLimit,
+      params.reserveFloor
+    );
+    if (!budgetState.isSynced) {
+      throw new Error(`Budget cycle "${params.cycleKey}" is not synchronized yet.`);
+    }
+    if (budgetState.reserveFloor < DEFAULT_RESERVE_FLOOR) {
+      throw new Error(
+        `Budget reserveFloor (${budgetState.reserveFloor}) is below minimum ${DEFAULT_RESERVE_FLOOR}.`
+      );
+    }
+    if (budgetState.usableRemaining <= 0) {
+      throw new Error(
+        `Budget cycle "${params.cycleKey}" has 0 usable remaining requests (reserve floor protected).`
+      );
+    }
+
+    const reopen = resolveCampaignReopenCounters({
+      existing: existingRaw,
+      campaignKey: key,
+      requestedCap: params.cap,
+      requestedCycleKey: params.cycleKey,
+      currentBudgetUsed: budgetState.used,
+    });
+
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const effectiveLimit = budgetState.effectiveLimit;
+    const campaign: ProofCampaignRecord = {
+      campaignKey: key,
+      runId,
+      status: 'OPEN',
+      cap: params.cap,
+      usedAttempts: reopen.usedAttempts,
+      cycleKey: params.cycleKey,
+      baselineMonthlyUsed: reopen.baselineMonthlyUsed,
+      budgetLimit: budgetState.providerLimit,
+      reserveFloor: budgetState.reserveFloor,
+      byPath: reopen.byPath,
+      startedAtUtc: nowUtc,
+      updatedAtUtc: nowUtc,
+    };
+
+    const putItem = reopen.priorRecord
+      ? {
+          TableName: this.tableName,
+          Item: {
+            ...this.campaignKeyObj(key),
+            entityType: 'PROOF_CAMPAIGN',
+            ...campaign,
+          },
+          ConditionExpression:
+            'attribute_exists(PK) AND #status = :closedStatus AND runId = :prevRunId AND cycleKey = :prevCycleKey AND usedAttempts = :prevUsedAttempts',
+          ExpressionAttributeNames: {
+            '#status': 'status',
+          },
+          ExpressionAttributeValues: {
+            ':closedStatus': 'CLOSED',
+            ':prevRunId': reopen.priorRecord.runId,
+            ':prevCycleKey': reopen.priorRecord.cycleKey,
+            ':prevUsedAttempts': reopen.priorRecord.usedAttempts,
+          },
+        }
+      : {
+          TableName: this.tableName,
+          Item: {
+            ...this.campaignKeyObj(key),
+            entityType: 'PROOF_CAMPAIGN',
+            ...campaign,
+          },
+          ConditionExpression: 'attribute_not_exists(PK)',
+        };
+
+    try {
+      await this.doc.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              ConditionCheck: {
+                TableName: this.tableName,
+                Key: this.budgetKeyObj(params.cycleKey),
+                ConditionExpression:
+                  'attribute_exists(PK) AND isSynced = :trueVal AND #reserveFloor >= :minReserve AND #used = :expectedUsed AND ((attribute_exists(effectiveLimit) AND #used < effectiveLimit) OR (attribute_not_exists(effectiveLimit) AND #used < :effectiveLimit))',
+                ExpressionAttributeNames: {
+                  '#used': 'used',
+                  '#reserveFloor': 'reserveFloor',
+                },
+                ExpressionAttributeValues: {
+                  ':trueVal': true,
+                  ':minReserve': DEFAULT_RESERVE_FLOOR,
+                  ':expectedUsed': budgetState.used,
+                  ':effectiveLimit': effectiveLimit,
+                },
+              },
+            },
+            {
+              Put: putItem,
+            },
+          ],
+        })
+      );
+      return { campaign, budgetState };
+    } catch (err) {
+      const reasons = getTransactionCancellationReasons(err);
+      if (reasons) {
+        if (reasons[1] === 'ConditionalCheckFailed') {
+          throw new Error(
+            `Proof campaign "${key}" changed concurrently or is already OPEN.`
+          );
+        }
+        if (reasons[0] === 'ConditionalCheckFailed') {
+          throw new Error(
+            `Budget cycle "${params.cycleKey}" changed or failed reserve/sync precondition while starting proof campaign.`
+          );
+        }
+      }
+      throw err;
+    }
+  }
+
+  async end(params: {
+    campaignKey?: string;
+    runId?: string;
+    nowUtcIso: string;
+    endReason?: string;
+  }): Promise<ProofCampaignRecord | null> {
+    const key = this.normalizeCampaignKey(params.campaignKey);
+    const existing = await this.get(key);
+    if (!existing) return null;
+    if (params.runId && existing.runId !== params.runId.trim()) {
+      throw new Error(
+        `Campaign runId mismatch on end: expected "${existing.runId}", got "${params.runId}".`
+      );
+    }
+    if (existing.status === 'CLOSED') {
+      return existing;
+    }
+
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const reason = params.endReason?.trim() || 'COMPLETED';
+    try {
+      const exprNames: Record<string, string> = { '#status': 'status' };
+      const exprValues: Record<string, unknown> = {
+        ':closed': 'CLOSED',
+        ':open': 'OPEN',
+        ':nowUtc': nowUtc,
+        ':reason': reason,
+      };
+      let cond = 'attribute_exists(PK) AND #status = :open';
+      if (params.runId) {
+        cond += ' AND runId = :runId';
+        exprValues[':runId'] = params.runId.trim();
+      }
+      const res = await this.doc.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: this.campaignKeyObj(key),
+          UpdateExpression:
+            'SET #status = :closed, endedAtUtc = :nowUtc, updatedAtUtc = :nowUtc, endReason = :reason',
+          ConditionExpression: cond,
+          ExpressionAttributeNames: exprNames,
+          ExpressionAttributeValues: exprValues,
+          ReturnValues: 'ALL_NEW',
+        })
+      );
+      return res.Attributes ? this.toRecord(res.Attributes as Record<string, unknown>) : existing;
+    } catch (err) {
+      if (isConditionalFailure(err)) {
+        const after = await this.get(key);
+        if (after && after.status === 'CLOSED') {
+          if (params.runId && after.runId !== params.runId.trim()) {
+            throw new Error(
+              `Campaign runId mismatch on end: expected "${after.runId}", got "${params.runId}".`
+            );
+          }
+          return after;
+        }
+      }
+      throw err;
+    }
+  }
+
+  async tryConsumeWithBudget(params: {
+    campaignKey?: string;
+    expectedRunId?: string;
+    cycleKey: string;
+    limit: number;
+    reserveFloor: number;
+    category: ProofRequestCategory;
+    nowUtcIso: string;
+  }): Promise<{
+    allowed: boolean;
+    reason?: string;
+    budgetState: BudgetState;
+    campaign: ProofCampaignRecord | null;
+  }> {
+    const key = this.normalizeCampaignKey(params.campaignKey);
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const effectiveReserveFloor = Math.max(DEFAULT_RESERVE_FLOOR, params.reserveFloor);
+
+    const evaluateRejection = (
+      budget: BudgetState,
+      campaign: ProofCampaignRecord | null
+    ): string | null => {
+      if (!campaign) return 'PROOF_CAMPAIGN_MISSING';
+      if (campaign.status !== 'OPEN') return 'PROOF_CAMPAIGN_CLOSED';
+      if (params.expectedRunId && campaign.runId !== params.expectedRunId.trim()) {
+        return 'PROOF_CAMPAIGN_RUN_ID_MISMATCH';
+      }
+      if (campaign.cycleKey !== params.cycleKey) return 'PROOF_CAMPAIGN_CYCLE_MISMATCH';
+      if (!budget.isSynced) return 'BUDGET_UNSYNCED';
+      if (budget.reserveFloor < DEFAULT_RESERVE_FLOOR || params.reserveFloor < DEFAULT_RESERVE_FLOOR) {
+        return 'BUDGET_RESERVE_VIOLATED';
+      }
+      if (budget.used < campaign.baselineMonthlyUsed) return 'BUDGET_BASELINE_RESET';
+      if (budget.usableRemaining <= 0) return 'MONTHLY_BUDGET_EXHAUSTED';
+      if (!Number.isInteger(campaign.cap) || campaign.cap < 1 || campaign.cap > B4_PROOF_MAX_CAP) {
+        return 'PROOF_CAMPAIGN_INVALID_CAP';
+      }
+      if (campaign.usedAttempts >= campaign.cap || campaign.usedAttempts >= B4_PROOF_MAX_CAP) {
+        return 'PROOF_CAMPAIGN_CAP_REACHED';
+      }
+      return null;
+    };
+
+    const maxConflictRetries = 8;
+    for (let attempt = 0; attempt <= maxConflictRetries; attempt++) {
+      const [budget, campaign] = await Promise.all([
+        this.budgetRepo.get(params.cycleKey, params.limit, effectiveReserveFloor),
+        this.get(key),
+      ]);
+
+      const rejection = evaluateRejection(budget, campaign);
+      if (rejection || !campaign) {
+        return {
+          allowed: false,
+          reason: rejection ?? 'PROOF_CAMPAIGN_MISSING',
+          budgetState: budget,
+          campaign,
+        };
+      }
+
+      const activeEffectiveLimit = Math.max(0, budget.providerLimit - budget.reserveFloor);
+      try {
+        await this.doc.send(
+          new TransactWriteCommand({
+            TransactItems: [
+              {
+                Update: {
+                  TableName: this.tableName,
+                  Key: this.budgetKeyObj(params.cycleKey),
+                  UpdateExpression: 'SET #used = #used + :one, updatedAt = :nowUtc',
+                  ConditionExpression:
+                    'attribute_exists(PK) AND isSynced = :trueVal AND #reserveFloor >= :minReserve AND #used >= :baselineUsed AND ((attribute_exists(effectiveLimit) AND #used < effectiveLimit) OR (attribute_not_exists(effectiveLimit) AND #used < :effectiveLimit))',
+                  ExpressionAttributeNames: {
+                    '#used': 'used',
+                    '#reserveFloor': 'reserveFloor',
+                  },
+                  ExpressionAttributeValues: {
+                    ':one': 1,
+                    ':nowUtc': nowUtc,
+                    ':trueVal': true,
+                    ':minReserve': DEFAULT_RESERVE_FLOOR,
+                    ':baselineUsed': campaign.baselineMonthlyUsed,
+                    ':effectiveLimit': activeEffectiveLimit,
+                  },
+                },
+              },
+              {
+                Update: {
+                  TableName: this.tableName,
+                  Key: this.campaignKeyObj(key),
+                  UpdateExpression:
+                    'SET usedAttempts = usedAttempts + :one, lastCategory = :catStr, updatedAtUtc = :nowUtc, byPath.#catAttr = if_not_exists(byPath.#catAttr, :zero) + :one',
+                  ConditionExpression:
+                    'attribute_exists(PK) AND #status = :openStatus AND runId = :runId AND cycleKey = :cycleKey AND #cap <= :maxB4Cap AND usedAttempts < #cap AND usedAttempts < :maxB4Cap',
+                  ExpressionAttributeNames: {
+                    '#status': 'status',
+                    '#cap': 'cap',
+                    '#catAttr': params.category,
+                  },
+                  ExpressionAttributeValues: {
+                    ':one': 1,
+                    ':zero': 0,
+                    ':catStr': params.category,
+                    ':nowUtc': nowUtc,
+                    ':openStatus': 'OPEN',
+                    ':runId': campaign.runId,
+                    ':cycleKey': params.cycleKey,
+                    ':maxB4Cap': B4_PROOF_MAX_CAP,
+                  },
+                },
+              },
+            ],
+          })
+        );
+
+        const nextBudgetState = buildBudgetState({
+          cycleKey: params.cycleKey,
+          used: budget.used + 1,
+          limit: budget.providerLimit,
+          reserveFloor: budget.reserveFloor,
+          lastSyncedAt: budget.lastSyncedAt,
+          isSynced: budget.isSynced,
+        });
+        const nextCampaign: ProofCampaignRecord = {
+          ...campaign,
+          usedAttempts: campaign.usedAttempts + 1,
+          lastCategory: params.category,
+          updatedAtUtc: nowUtc,
+          byPath: {
+            ...campaign.byPath,
+            [params.category]: (campaign.byPath[params.category] ?? 0) + 1,
+          },
+        };
+        return {
+          allowed: true,
+          budgetState: nextBudgetState,
+          campaign: nextCampaign,
+        };
+      } catch (err) {
+        const reasons = getTransactionCancellationReasons(err);
+        if (isTransactionConflictError(err)) {
+          if (attempt < maxConflictRetries) {
+            await new Promise((r) => setTimeout(r, 5 + Math.floor(Math.random() * 15)));
+            continue;
+          }
+        }
+        if (reasons || isConditionalFailure(err)) {
+          const [afterBudget, afterCampaign] = await Promise.all([
+            this.budgetRepo.get(params.cycleKey, params.limit, effectiveReserveFloor),
+            this.get(key),
+          ]);
+          const postReason =
+            evaluateRejection(afterBudget, afterCampaign) ??
+            (reasons?.[0] === 'ConditionalCheckFailed'
+              ? 'MONTHLY_BUDGET_CONFLICT'
+              : reasons?.[1] === 'ConditionalCheckFailed'
+                ? 'PROOF_CAMPAIGN_CAP_REACHED'
+                : 'PROOF_TX_CONTENTION');
+          if (
+            reasons &&
+            (reasons[0] === 'TransactionConflict' || reasons[1] === 'TransactionConflict') &&
+            attempt < maxConflictRetries
+          ) {
+            await new Promise((r) => setTimeout(r, 5 + Math.floor(Math.random() * 15)));
+            continue;
+          }
+          return {
+            allowed: false,
+            reason: postReason,
+            budgetState: afterBudget,
+            campaign: afterCampaign,
+          };
+        }
+        throw err;
+      }
+    }
+
+    const [finalBudget, finalCampaign] = await Promise.all([
+      this.budgetRepo.get(params.cycleKey, params.limit, effectiveReserveFloor),
+      this.get(key),
+    ]);
+    return {
+      allowed: false,
+      reason: evaluateRejection(finalBudget, finalCampaign) ?? 'PROOF_TX_CONTENTION',
+      budgetState: finalBudget,
+      campaign: finalCampaign,
+    };
+  }
+}
+
 export function createDynamoRepos(
   doc: DynamoDBDocumentClient,
   tableName = 'FogMode'
@@ -2900,6 +3379,7 @@ export function createDynamoRepos(
     notifications: new DynamoNotificationRepo(doc, tableName),
     ack: new DynamoAckRepo(doc, tableName),
     budget: new DynamoBudgetRepo(doc, tableName),
+    proofCampaign: new DynamoProofCampaignRepo(doc, tableName),
     watchdog: new DynamoWatchdogRepo(doc, tableName),
     ticks: new DynamoTickDedupeRepo(doc, tableName),
     telegram: new DynamoTelegramRepo(doc, tableName),

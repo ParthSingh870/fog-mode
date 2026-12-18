@@ -1,6 +1,13 @@
 import { createDynamoClients } from '../backend/repositories/dynamoClient';
-import { DynamoBudgetRepo } from '../backend/repositories/dynamoRepo';
+import {
+  DynamoBudgetRepo,
+  DynamoProofCampaignRepo,
+} from '../backend/repositories/dynamoRepo';
 import { parseLiveSmokeArgs, runLiveSmoke } from '../backend/services/liveSmoke';
+import {
+  isProofModeExplicitlyRequested,
+  resolveDefaultProofMetadataPath,
+} from '../backend/services/proofCampaign';
 
 async function main(): Promise<void> {
   const options = parseLiveSmokeArgs(process.argv.slice(2));
@@ -9,9 +16,13 @@ async function main(): Promise<void> {
     endpoint: process.env.DYNAMODB_ENDPOINT ?? 'http://127.0.0.1:8000',
   });
   const budgetRepo = new DynamoBudgetRepo(docClient, tableName);
+  const proofCampaignRepo = new DynamoProofCampaignRepo(docClient, tableName);
 
   const summary = await runLiveSmoke(options, {
     budgetRepo,
+    proofCampaignRepo,
+    proofMetadataPath: resolveDefaultProofMetadataPath(),
+    requireProofMetadataFile: isProofModeExplicitlyRequested(),
     apiKey: process.env.RAILRADAR_API_KEY,
     baseUrl: process.env.RAILRADAR_BASE_URL,
   });

@@ -9,10 +9,16 @@ import {
   DEFAULT_RESERVE_FLOOR,
   type BudgetRepo,
   type BudgetState,
+  type ProofCampaignRepo,
   type TrainSnapshot,
 } from '../../shared/types';
 import { resolveBudgetCycleKey } from '../repositories/timeUtils';
 import { toIstIso } from './normaliser';
+import {
+  DEFAULT_B4_MIN_REQUEST_INTERVAL_MS,
+  isProofModeExplicitlyRequested,
+  ProofRequestGuard,
+} from './proofCampaign';
 import {
   BudgetProtectedError,
   LiveRailRadarProvider,
@@ -115,49 +121,8 @@ export function parseLiveSmokeArgs(argv: string[]): LiveSmokeOptions {
 }
 
 /**
- * BudgetRepo wrapper enforcing a strict per-run upstream HTTP attempt cap (max 4, including retries)
- * while atomically reserving every attempt in the underlying DynamoDB BudgetRepo.
+ * Smoke precondition failure (missing opt-in, unsynced budget, missing key, etc.).
  */
-class CappedBudgetRepo implements BudgetRepo {
-  public attemptsReserved = 0;
-
-  constructor(
-    private readonly inner: BudgetRepo,
-    private readonly maxAttempts: number
-  ) {}
-
-  get(cycleKey: string, limit?: number, reserveFloor?: number): Promise<BudgetState> {
-    return this.inner.get(cycleKey, limit, reserveFloor);
-  }
-
-  async tryConsume(
-    cycleKey: string,
-    limit: number,
-    reserveFloor: number,
-    options?: { requireSynced?: boolean }
-  ): Promise<{ allowed: boolean; state: BudgetState }> {
-    if (this.attemptsReserved >= this.maxAttempts) {
-      const state = await this.inner.get(cycleKey, limit, reserveFloor);
-      return { allowed: false, state };
-    }
-    const res = await this.inner.tryConsume(cycleKey, limit, reserveFloor, options);
-    if (res.allowed) {
-      this.attemptsReserved += 1;
-    }
-    return res;
-  }
-
-  syncFromProvider(params: {
-    cycleKey: string;
-    used: number;
-    limit: number;
-    reserveFloor?: number;
-    syncedAtIso: string;
-  }) {
-    return this.inner.syncFromProvider(params);
-  }
-}
-
 export class SmokePreconditionError extends Error {
   constructor(message: string) {
     super(message);
@@ -255,6 +220,12 @@ export interface LiveSmokeSummary {
 
 export interface LiveSmokeDeps {
   budgetRepo: BudgetRepo;
+  proofCampaignRepo?: ProofCampaignRepo;
+  proofRunId?: string;
+  requireProofCampaign?: boolean;
+  proofMetadataPath?: string | null;
+  requireProofMetadataFile?: boolean;
+  enableLiveRailRadar?: boolean;
   apiKey?: string;
   baseUrl?: string;
   resetDayOfMonth?: number;
@@ -282,6 +253,14 @@ export async function runLiveSmoke(
   deps: LiveSmokeDeps
 ): Promise<LiveSmokeSummary> {
   const options = LiveSmokeOptionsSchema.parse(rawOptions);
+  const liveEnabled =
+    deps.enableLiveRailRadar ??
+    (process.env.FOGMODE_ENABLE_LIVE_RAILRADAR ?? '').trim().toLowerCase() === 'true';
+  if (!liveEnabled) {
+    throw new SmokePreconditionError(
+      'FOGMODE_ENABLE_LIVE_RAILRADAR is not set to true. Refusing live RailRadar HTTP request.'
+    );
+  }
   const apiKey = validateApiKey(deps.apiKey);
 
   const nowDate = deps.now ? deps.now() : new Date();
@@ -314,16 +293,32 @@ export async function runLiveSmoke(
     );
   }
 
-  const cappedBudget = new CappedBudgetRepo(deps.budgetRepo, options.maxRequests);
+  const inProofMode = Boolean(
+    deps.requireProofCampaign || deps.proofRunId || isProofModeExplicitlyRequested()
+  );
+  const authoritativeGuard = new ProofRequestGuard({
+    budgetRepo: deps.budgetRepo,
+    proofCampaignRepo: deps.proofCampaignRepo,
+    expectedRunId: deps.proofRunId,
+    requireActiveCampaign: deps.requireProofCampaign,
+    metadataPath: deps.proofMetadataPath,
+    requireMetadataFile: deps.requireProofMetadataFile,
+    enableLiveRailRadar: liveEnabled,
+    maxRequests: options.maxRequests,
+    category: 'preflight',
+    nowIso: () => nowDate.toISOString(),
+  });
   const provider = new LiveRailRadarProvider({
     apiKey,
     baseUrl: deps.baseUrl,
-    budgetRepo: cappedBudget,
+    enableLiveRailRadar: liveEnabled,
+    budgetRepo: authoritativeGuard,
     budgetLimit: budgetBefore.providerLimit,
     reserveFloor: budgetBefore.reserveFloor,
     resetDayOfMonth: resetDay,
-    maxRetries: Math.max(0, options.maxRequests - 2),
+    maxRetries: inProofMode ? 0 : Math.max(0, options.maxRequests - 2),
     retryOn429: false,
+    minRequestIntervalMs: inProofMode ? DEFAULT_B4_MIN_REQUEST_INTERVAL_MS : 0,
     fetchImpl: deps.fetchImpl,
     sleepImpl: deps.sleepImpl,
   });
@@ -337,17 +332,20 @@ export async function runLiveSmoke(
   } catch (err) {
     if (err instanceof UpstreamAuthError) {
       throw new Error(
-        `Stopped immediately on upstream HTTP ${err.statusCode}. Requests made: ${cappedBudget.attemptsReserved}.`
+        `Stopped immediately on upstream HTTP ${err.statusCode}. Requests made: ${authoritativeGuard.reservedCount}.`
       );
     }
     if (err instanceof UpstreamRequestError && err.statusCode === 429) {
       throw new Error(
-        `Stopped immediately on upstream HTTP 429 (rate limit). Requests made: ${cappedBudget.attemptsReserved}.`
+        `Stopped immediately on upstream HTTP 429 (rate limit). Requests made: ${authoritativeGuard.reservedCount}.`
       );
     }
     if (err instanceof BudgetProtectedError) {
+      const reasonSuffix = authoritativeGuard.lastDenialReason
+        ? ` (${authoritativeGuard.lastDenialReason})`
+        : '';
       throw new Error(
-        `Stopped by request cap or reserve floor protection after ${cappedBudget.attemptsReserved} request(s).`
+        `Stopped by request cap or reserve floor protection after ${authoritativeGuard.reservedCount} request(s)${reasonSuffix}.`
       );
     }
     throw err;
@@ -432,7 +430,7 @@ export async function runLiveSmoke(
       explanationEn: explanation.en,
       explanationHinglish: explanation.hinglish,
     },
-    upstreamHttpAttempts: cappedBudget.attemptsReserved,
+    upstreamHttpAttempts: authoritativeGuard.reservedCount,
     budgetBefore,
     budgetAfter,
   };

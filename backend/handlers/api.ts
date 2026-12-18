@@ -26,6 +26,10 @@ import {
   listJourneyNotifications,
   stopJourney,
 } from '../services/journeyService';
+import {
+  isProofModeExplicitlyRequested,
+  resolveDefaultProofMetadataPath,
+} from '../services/proofCampaign';
 import { evaluateWatchdogHealth } from '../services/watchdogHealth';
 
 export interface ApiGatewayEventLike {
@@ -105,6 +109,8 @@ export interface ApiHandlerDeps {
   allowSimulatedFallback?: boolean;
   privateSamplesDir?: string;
   maxAlternativesUpstreamRequests?: number;
+  proofMetadataPath?: string | null;
+  requireProofMetadataFile?: boolean;
   defaultDataMode?: DataLabel;
   strictDataMode?: DataLabel;
   mockTelegramLink?: boolean;
@@ -249,6 +255,7 @@ export function createApiHandler(deps: ApiHandlerDeps) {
           (id) => new JourneyNotFoundError(id)
         );
         const profile = process.env.FOGMODE_PROFILE;
+        const journeyRepos = reposForJourney(journeyId);
         const providers =
           deps.resolveAlternativesProvidersForJourney?.(journeyId) ??
           deps.alternativesProviders ??
@@ -256,9 +263,12 @@ export function createApiHandler(deps: ApiHandlerDeps) {
             profile,
             allowLocalRecordedFallback: deps.allowLocalRecordedFallback,
             privateSamplesDir: deps.privateSamplesDir,
-            budgetRepo: deps.repos.budget,
+            budgetRepo: journeyRepos.budget,
+            proofCampaignRepo: journeyRepos.proofCampaign,
+            proofMetadataPath: deps.proofMetadataPath,
+            requireProofMetadataFile: deps.requireProofMetadataFile,
           });
-        const result = await getJourneyAlternatives(journey, reposForJourney(journeyId), {
+        const result = await getJourneyAlternatives(journey, journeyRepos, {
           nowIso: nowIsoForJourney(journeyId),
           profile,
           allowLocalRecordedFallback: deps.allowLocalRecordedFallback,
@@ -440,9 +450,12 @@ function buildDefaultRuntimeDeps(): ApiHandlerDeps {
   if (storagePref === 'dynamodb' || isProd || (storagePref !== 'memory' && hasEndpoint)) {
     const { docClient } = createDynamoClients();
     const tableName = (process.env.DYNAMODB_TABLE_NAME ?? 'FogMode').trim() || 'FogMode';
+    const useLocalMetadata = !process.env.AWS_LAMBDA_FUNCTION_NAME;
     return {
       repos: createDynamoRepos(docClient, tableName),
       storageMode: 'dynamodb',
+      proofMetadataPath: useLocalMetadata ? resolveDefaultProofMetadataPath() : null,
+      requireProofMetadataFile: useLocalMetadata && isProofModeExplicitlyRequested(),
       getQueueDepth: probeSqsQueueDepth,
     };
   }

@@ -2,9 +2,14 @@ import {
   DEFAULT_BUDGET_LIMIT,
   DEFAULT_RESERVE_FLOOR,
   type BudgetRepo,
+  type ProofCampaignRepo,
 } from '../../shared/types';
 import { resolveBudgetCycleKey } from '../repositories/timeUtils';
 import { toIstIso } from './normaliser';
+import {
+  DEFAULT_B4_MIN_REQUEST_INTERVAL_MS,
+  isProofModeExplicitlyRequested,
+} from './proofCampaign';
 import {
   LiveRailRadarProvider,
   RecordedProvider,
@@ -19,6 +24,11 @@ export interface ResolveProviderOptions {
   defaultMode?: ProviderMode;
   profile?: string;
   budgetRepo: BudgetRepo;
+  proofCampaignRepo?: ProofCampaignRepo;
+  proofRunId?: string;
+  requireProofCampaign?: boolean;
+  proofMetadataPath?: string | null;
+  requireProofMetadataFile?: boolean;
   apiKey?: string;
   enableLiveRailRadar?: boolean;
   samplesDir?: string;
@@ -27,6 +37,9 @@ export interface ResolveProviderOptions {
   resetDayOfMonth?: number;
   budgetLimit?: number;
   reserveFloor?: number;
+  maxRetries?: number;
+  retryOn429?: boolean;
+  minRequestIntervalMs?: number;
   nowIso?: string;
 }
 
@@ -109,12 +122,33 @@ export async function resolveSnapshotProvider(
     );
   }
 
+  const activeCampaign = options.proofCampaignRepo
+    ? await options.proofCampaignRepo.get('B4')
+    : null;
+  const inProofMode = Boolean(
+    options.requireProofCampaign ||
+      options.proofRunId ||
+      isProofModeExplicitlyRequested() ||
+      activeCampaign?.status === 'OPEN'
+  );
+
   return new LiveRailRadarProvider({
     budgetRepo: options.budgetRepo,
+    proofCampaignRepo: options.proofCampaignRepo,
+    proofRunId: options.proofRunId,
+    requireProofCampaign: options.requireProofCampaign,
+    proofMetadataPath: options.proofMetadataPath,
+    requireProofMetadataFile: options.requireProofMetadataFile,
+    enableLiveRailRadar: liveEnabled,
+    requestCategory: 'monitoring',
     apiKey,
     budgetLimit,
     reserveFloor,
     resetDayOfMonth: resetDay,
+    maxRetries: options.maxRetries ?? (inProofMode ? 0 : undefined),
+    retryOn429: options.retryOn429 ?? (inProofMode ? false : undefined),
+    minRequestIntervalMs:
+      options.minRequestIntervalMs ?? (inProofMode ? DEFAULT_B4_MIN_REQUEST_INTERVAL_MS : 0),
     fetchImpl: options.fetchImpl,
   });
 }
