@@ -775,4 +775,229 @@ describe(`DynamoRepo integration (isolated table ${tempTableName})`, () => {
     expect(stoppedCommit.committed).toBe(false);
     expect(stoppedCommit.reason).toBe('LEASE_LOST_OR_EXPIRED');
   });
+
+  it('DynamoAlternativesCacheRepo: puts/gets normalized route entries, hides expired logical TTL before physical TTL, and enforces monotonic fetchedAt', async () => {
+    const repos = createDynamoRepos(docClient, tempTableName);
+    const cacheRepo = repos.alternativesCache!;
+    const cacheKey = `LIVE#PNBE#NDLS#2026-12-18#livetrue#${randomUUID().slice(0, 6)}`;
+    const baseEpoch = Math.floor(Date.parse('2026-12-18T12:00:00Z') / 1000);
+
+    // 1. Cache put & get hit
+    const saved = await cacheRepo.put(
+      {
+        cacheKey,
+        dataLabel: 'LIVE',
+        fromStation: 'PNBE',
+        toStation: 'NDLS',
+        boardingDate: '2026-12-18',
+        variant: 'livetrue',
+        candidates: [
+          {
+            trainNumber: '12309',
+            trainName: 'Rajdhani Exp',
+            departureAt: '2026-12-18T19:15:00+05:30',
+            departureProvenance: 'predicted',
+            fromStation: 'PNBE',
+            toStation: 'NDLS',
+            boardingDate: '2026-12-18',
+            dataLabel: 'LIVE',
+          },
+        ],
+        fetchedAt: '2026-12-18T17:30:00+05:30',
+        expiresAtEpochSeconds: baseEpoch + 600,
+        ttlEpochSeconds: baseEpoch + 1200,
+      },
+      baseEpoch
+    );
+    expect(saved).toBe(true);
+    const hit = await cacheRepo.get(cacheKey, baseEpoch + 60);
+    expect(hit?.candidates).toHaveLength(1);
+    expect(hit?.candidates[0]!.trainNumber).toBe('12309');
+
+    // 2. Monotonic fetchedAt: older and equal timestamps cannot overwrite unexpired entry
+    expect(
+      await cacheRepo.put(
+        {
+          cacheKey,
+          dataLabel: 'LIVE',
+          fromStation: 'PNBE',
+          toStation: 'NDLS',
+          boardingDate: '2026-12-18',
+          variant: 'livetrue',
+          candidates: [],
+          fetchedAt: '2026-12-18T17:20:00+05:30',
+          expiresAtEpochSeconds: baseEpoch + 900,
+          ttlEpochSeconds: baseEpoch + 1200,
+        },
+        baseEpoch + 65
+      )
+    ).toBe(false);
+    expect(
+      await cacheRepo.put(
+        {
+          cacheKey,
+          dataLabel: 'LIVE',
+          fromStation: 'PNBE',
+          toStation: 'NDLS',
+          boardingDate: '2026-12-18',
+          variant: 'livetrue',
+          candidates: [],
+          fetchedAt: '2026-12-18T17:30:00+05:30',
+          expiresAtEpochSeconds: baseEpoch + 900,
+          ttlEpochSeconds: baseEpoch + 1200,
+        },
+        baseEpoch + 70
+      )
+    ).toBe(false);
+    expect((await cacheRepo.get(cacheKey, baseEpoch + 75))?.candidates).toHaveLength(1);
+
+    // 3. Logical TTL expiration hides entry before physical DynamoDB TTL, and allows refresh write
+    expect(await cacheRepo.get(cacheKey, baseEpoch + 605)).toBeNull();
+    const refreshed = await cacheRepo.put(
+      {
+        cacheKey,
+        dataLabel: 'LIVE',
+        fromStation: 'PNBE',
+        toStation: 'NDLS',
+        boardingDate: '2026-12-18',
+        variant: 'livetrue',
+        candidates: [
+          {
+            trainNumber: '12393',
+            trainName: 'Sampoorna Kranti',
+            departureAt: '2026-12-18T19:25:00+05:30',
+            departureProvenance: 'predicted',
+            fromStation: 'PNBE',
+            toStation: 'NDLS',
+            boardingDate: '2026-12-18',
+            dataLabel: 'LIVE',
+          },
+        ],
+        fetchedAt: '2026-12-18T17:40:05+05:30',
+        expiresAtEpochSeconds: baseEpoch + 1205,
+        ttlEpochSeconds: baseEpoch + 1805,
+      },
+      baseEpoch + 605
+    );
+    expect(refreshed).toBe(true);
+    expect((await cacheRepo.get(cacheKey, baseEpoch + 610))?.candidates[0]!.trainNumber).toBe(
+      '12393'
+    );
+  });
+
+  it('DynamoAlternativesCacheRepo: enforces 60s refresh cooldown, recovers abandoned 30s claims, and protects concurrent refresh claims', async () => {
+    const repos = createDynamoRepos(docClient, tempTableName);
+    const cacheRepo = repos.alternativesCache!;
+    const claimBaseEpoch = Math.floor(Date.parse('2026-12-18T12:00:00Z') / 1000);
+
+    // 1. Concurrent refresh claim protection: 10 parallel callers -> strictly 1 winner, 9 IN_FLIGHT_CONFLICT
+    const concurrentKey = `jrn_conc_${randomUUID().slice(0, 6)}#PNBE#NDLS#2026-12-18`;
+    const concurrentResults = await Promise.all(
+      Array.from({ length: 10 }, (_, idx) =>
+        cacheRepo.tryClaimRefresh({
+          claimKey: concurrentKey,
+          claimToken: `conc_tok_${idx}`,
+          nowUtcIso: '2026-12-18T12:00:00.000Z',
+          claimExpiresAtUtc: '2026-12-18T12:00:30.000Z',
+          minCooldownSeconds: 60,
+        })
+      )
+    );
+    const winners = concurrentResults.filter((r) => r.acquired);
+    const conflicts = concurrentResults.filter((r) => !r.acquired);
+    expect(winners).toHaveLength(1);
+    expect(conflicts).toHaveLength(9);
+    for (const c of conflicts) {
+      expect(c.reason).toBe('IN_FLIGHT_CONFLICT');
+    }
+
+    // 2. 60-second refresh cooldown after completion
+    const cooldownKey = `jrn_cool_${randomUUID().slice(0, 6)}#PNBE#NDLS#2026-12-18`;
+    const cInit = await cacheRepo.tryClaimRefresh({
+      claimKey: cooldownKey,
+      claimToken: 'cool_1',
+      nowUtcIso: '2026-12-18T12:00:00.000Z',
+      claimExpiresAtUtc: '2026-12-18T12:00:30.000Z',
+      minCooldownSeconds: 60,
+    });
+    expect(cInit.acquired).toBe(true);
+    expect(
+      await cacheRepo.completeRefreshClaim({
+        claimKey: cooldownKey,
+        claimToken: 'cool_1',
+        nowUtcIso: '2026-12-18T12:00:05.000Z',
+        nextAllowedRefreshAtUtc: '2026-12-18T12:01:00.000Z',
+        ttlEpochSeconds: claimBaseEpoch + 3600,
+      })
+    ).toBe(true);
+
+    const duringCooldown = await cacheRepo.tryClaimRefresh({
+      claimKey: cooldownKey,
+      claimToken: 'cool_2',
+      nowUtcIso: '2026-12-18T12:00:45.000Z',
+      claimExpiresAtUtc: '2026-12-18T12:01:15.000Z',
+      minCooldownSeconds: 60,
+    });
+    expect(duringCooldown.acquired).toBe(false);
+    expect(duringCooldown.reason).toBe('COOLDOWN_ACTIVE');
+
+    const afterCooldown = await cacheRepo.tryClaimRefresh({
+      claimKey: cooldownKey,
+      claimToken: 'cool_3',
+      nowUtcIso: '2026-12-18T12:01:05.000Z',
+      claimExpiresAtUtc: '2026-12-18T12:01:35.000Z',
+      minCooldownSeconds: 60,
+    });
+    expect(afterCooldown.acquired).toBe(true);
+
+    // 3. Abandoned 30-second claim expiry recovery + stale-worker token rejection
+    const abandonedKey = `jrn_abnd_${randomUUID().slice(0, 6)}#PNBE#NDLS#2026-12-18`;
+    expect(
+      (
+        await cacheRepo.tryClaimRefresh({
+          claimKey: abandonedKey,
+          claimToken: 'stale_owner_tok',
+          nowUtcIso: '2026-12-18T12:00:00.000Z',
+          claimExpiresAtUtc: '2026-12-18T12:00:30.000Z',
+          minCooldownSeconds: 60,
+        })
+      ).acquired
+    ).toBe(true);
+
+    const blockedMidLease = await cacheRepo.tryClaimRefresh({
+      claimKey: abandonedKey,
+      claimToken: 'early_challenger_tok',
+      nowUtcIso: '2026-12-18T12:00:15.000Z',
+      claimExpiresAtUtc: '2026-12-18T12:00:45.000Z',
+      minCooldownSeconds: 60,
+    });
+    expect(blockedMidLease.acquired).toBe(false);
+    expect(blockedMidLease.reason).toBe('IN_FLIGHT_CONFLICT');
+
+    const recoveredAfter30s = await cacheRepo.tryClaimRefresh({
+      claimKey: abandonedKey,
+      claimToken: 'new_owner_tok',
+      nowUtcIso: '2026-12-18T12:00:35.000Z',
+      claimExpiresAtUtc: '2026-12-18T12:01:05.000Z',
+      minCooldownSeconds: 60,
+    });
+    expect(recoveredAfter30s.acquired).toBe(true);
+
+    // Old worker cannot release or complete the recovered claim
+    expect(
+      await cacheRepo.releaseRefreshClaim({
+        claimKey: abandonedKey,
+        claimToken: 'stale_owner_tok',
+      })
+    ).toBe(false);
+    expect(
+      await cacheRepo.completeRefreshClaim({
+        claimKey: abandonedKey,
+        claimToken: 'stale_owner_tok',
+        nowUtcIso: '2026-12-18T12:00:36.000Z',
+        nextAllowedRefreshAtUtc: '2026-12-18T12:01:36.000Z',
+        ttlEpochSeconds: claimBaseEpoch + 3600,
+      })
+    ).toBe(false);
+  });
 });

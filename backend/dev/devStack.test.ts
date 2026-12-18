@@ -613,4 +613,140 @@ describe('backend/dev/devStack (shared InMemoryRepo + SIMULATED loop)', () => {
     }
     expect(level).toBe('CRITICAL');
   });
+
+  it('seeds destination NDLS and returns SIMULATED alternatives excluding cancelled 99306 and departed 99307 across repeated reads without mutating history', async () => {
+    const stack = await startDevStack({
+      port: 0,
+      seed: true,
+      autoStartLoop: false,
+      initialSimNowIso: '2026-12-18T14:00:00+05:30',
+    });
+    activeStacks.push(stack);
+
+    const seed = stack.seeded!;
+    for (let i = 0; i < 5; i++) {
+      await stack.runNextTick();
+    }
+
+    const beforeSum = (await (await fetch(`${stack.url}/journeys/${seed.journeyId}`)).json()) as {
+      journey: { destinationStation?: string };
+      currentRisk: { evaluation: { evaluatedAt: string; level: string } };
+    };
+    expect(beforeSum.journey.destinationStation).toBe('NDLS');
+
+    // Protected endpoint returns OK + SIMULATED alternatives; repeated reads stay identical and mutate zero history/budget
+    const altRes1 = await fetch(`${stack.url}/journeys/${seed.journeyId}/alternatives`, {
+      headers: { 'X-Journey-Token': seed.token },
+    });
+    expect(altRes1.status).toBe(200);
+    const alt1 = (await altRes1.json()) as {
+      availability: string;
+      dataLabel: string;
+      alternatives: Array<{ trainNumber: string; marginTier: string }>;
+      counts: { departedOrCancelled: number; candidates: number };
+    };
+    expect(alt1.availability).toBe('OK');
+    expect(alt1.dataLabel).toBe('SIMULATED');
+    expect(alt1.counts.departedOrCancelled).toBeGreaterThanOrEqual(2);
+    const nums = alt1.alternatives.map((a) => a.trainNumber);
+    expect(nums).not.toContain('99306');
+    expect(nums).not.toContain('99307');
+    expect(alt1.alternatives.length).toBeGreaterThan(0);
+
+    const altRes2 = await fetch(`${stack.url}/journeys/${seed.journeyId}/alternatives`, {
+      headers: { Authorization: `Bearer ${seed.token}` },
+    });
+    expect(await altRes2.json()).toEqual(alt1);
+
+    const histAfter = (await (
+      await fetch(`${stack.url}/journeys/${seed.journeyId}/history`)
+    ).json()) as { history: unknown[] };
+    expect(histAfter.history).toHaveLength(6);
+    const budgetAfter = await stack.repos.budget.get('2026-12-14');
+    expect(budgetAfter.used).toBe(0);
+    expect(budgetAfter.internalUsed).toBe(0);
+  });
+
+  it('produces valid SIMULATED alternatives for morning, afternoon, and midnight seeded launches without sliding', async () => {
+    for (const startIso of [
+      '2026-12-18T08:00:00+05:30',
+      '2026-12-18T14:30:00+05:30',
+      '2026-12-18T23:30:00+05:30',
+    ]) {
+      const stack = await startDevStack({
+        port: 0,
+        seed: true,
+        autoStartLoop: false,
+        initialSimNowIso: startIso,
+      });
+      activeStacks.push(stack);
+      for (let i = 0; i < 5; i++) {
+        await stack.runNextTick();
+      }
+      const res = await fetch(`${stack.url}/journeys/${stack.seeded!.journeyId}/alternatives`, {
+        headers: { 'X-Journey-Token': stack.seeded!.token },
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        availability: string;
+        dataLabel: string;
+        alternatives: Array<{ trainNumber: string; departureAt: string }>;
+      };
+      expect(body.availability).toBe('OK');
+      expect(body.dataLabel).toBe('SIMULATED');
+      expect(body.alternatives.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('keeps two same-train journeys isolated across risk, summary, and alternatives endpoints', async () => {
+    const stack = await startDevStack({
+      port: 0,
+      seed: true,
+      autoStartLoop: false,
+      initialSimNowIso: '2026-12-18T13:45:00+05:30',
+    });
+    activeStacks.push(stack);
+    const seed = stack.seeded!;
+    for (let i = 0; i < 5; i++) {
+      await stack.runNextTick();
+    }
+
+    const seedAltBefore = (await (
+      await fetch(`${stack.url}/journeys/${seed.journeyId}/alternatives`, {
+        headers: { 'X-Journey-Token': seed.token },
+      })
+    ).json()) as { alternatives: Array<{ trainNumber: string; departureAt: string }> };
+
+    const createB = await fetch(`${stack.url}/journeys`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        trainANumber: '99201',
+        trainADate: '2026-12-18',
+        trainBNumber: '99202',
+        trainBDate: '2026-12-18',
+        interchangeStation: 'PNBE',
+        destinationStation: 'NDLS',
+        profilePreset: 'extra_mobility',
+      }),
+    });
+    const jB = (await createB.json()) as { journeyId: string; token: string };
+    for (let i = 0; i < 6; i++) {
+      await stack.runNextTick();
+    }
+
+    const seedAltAfter = (await (
+      await fetch(`${stack.url}/journeys/${seed.journeyId}/alternatives`, {
+        headers: { 'X-Journey-Token': seed.token },
+      })
+    ).json()) as typeof seedAltBefore;
+    expect(seedAltAfter).toEqual(seedAltBefore);
+
+    const bAlt = (await (
+      await fetch(`${stack.url}/journeys/${jB.journeyId}/alternatives`, {
+        headers: { 'X-Journey-Token': jB.token },
+      })
+    ).json()) as { availability: string };
+    expect(bAlt.availability).toBe('OK');
+  });
 });

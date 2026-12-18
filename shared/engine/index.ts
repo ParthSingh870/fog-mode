@@ -16,3 +16,12 @@ export {
 } from './polling';
 export { POLICY_CONFIG, type PolicyConfig } from './policyConfig';
 export { decide, type DecideInput } from './policy';
+export { ALTERNATIVES_CONFIG, SEAT_DISCLAIMER } from './alternativesConfig';
+export {
+  rankAlternatives,
+  addDaysYmdUtc,
+  formatIstIsoFromMs,
+  parseStrictIso,
+  type RankAlternativesInput,
+  type RankAlternativesResult,
+} from './alternatives';

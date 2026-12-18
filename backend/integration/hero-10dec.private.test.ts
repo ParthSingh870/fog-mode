@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { evaluate } from '../../shared/engine';
+import { exportRealHeroBundle } from '../services/heroExporter';
 import { normaliseRailRadarResponse } from '../services/normaliser';
 
 const privateDir = path.resolve(process.cwd(), 'backend/samples/private');
@@ -57,6 +58,31 @@ describe.runIf(hasHeroSamples)(
 
       expect(r35.level).toBe('AT_RISK');
       expect(r45.level).toBe('CRITICAL');
+    });
+
+    it('exports real 10 Dec hero bundle cleanly in memory without writing public assets and verifies 2455s gap + honest labels', () => {
+      const { bundle, summary } = exportRealHeroBundle({
+        writeFile: false,
+        now: () => new Date('2026-12-18T18:00:00+05:30'),
+      });
+
+      expect(summary.dataLabel).toBe('RECORDED');
+      expect(summary.observedGapSeconds).toBe(2455);
+      expect(summary.includes12309).toBe(true);
+      expect(summary.outputPathRelative).toBe(
+        'backend/samples/private/hero-10dec-recorded.private.json'
+      );
+      expect(bundle.disclaimer).toBe(
+        'Reconstructed from observed timestamps. Not recorded live predictions.'
+      );
+      expect(bundle.trainA.label).toBe('RECORDED');
+      expect(bundle.trainB.label).toBe('RECORDED');
+      expect(summary.outcomes).toEqual([
+        { requiredTransferMinutes: 15, fogModeLevel: 'WATCH', naiveLevel: 'CRITICAL' },
+        { requiredTransferMinutes: 25, fogModeLevel: 'WATCH', naiveLevel: 'CRITICAL' },
+        { requiredTransferMinutes: 35, fogModeLevel: 'AT_RISK', naiveLevel: 'CRITICAL' },
+        { requiredTransferMinutes: 45, fogModeLevel: 'CRITICAL', naiveLevel: 'CRITICAL' },
+      ]);
     });
   }
 );

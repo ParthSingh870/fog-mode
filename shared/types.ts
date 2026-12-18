@@ -750,3 +750,155 @@ export interface TelegramRepo {
     claimToken: string;
   }): Promise<boolean>;
 }
+
+// --- Phase B2a: Alternatives Core Types (Additive Only) ---
+
+export type AlternativesAvailability =
+  | 'OK'
+  | 'NO_DESTINATION'
+  | 'NOT_ELIGIBLE'
+  | 'NO_TRAINS_FOUND'
+  | 'NO_FEASIBLE_OPTIONS'
+  | 'BUDGET_PROTECTED'
+  | 'UPSTREAM_UNAVAILABLE';
+
+export type AlternativeReasonCode =
+  | 'MARGIN_SAFE'
+  | 'MARGIN_WATCH'
+  | 'MARGIN_TIGHT'
+  | 'MARGIN_ONLY_WITHOUT_BUFFER'
+  | 'DEPARTURE_PREDICTED'
+  | 'DEPARTURE_DERIVED'
+  | 'DEPARTURE_SCHEDULE_ONLY'
+  | 'DEPARTURE_OBSERVED'
+  | 'ARRIVAL_AT_DESTINATION_UNKNOWN'
+  | 'RETROSPECTIVE_RECORDED';
+
+export interface AlternativeCandidate {
+  trainNumber: string;
+  trainName?: string;
+  departureAt: string; // ISO-8601 with +05:30, departure from interchange
+  departureProvenance: Provenance;
+  arrivalAtDestination?: string; // ISO-8601 with +05:30
+  arrivalProvenance?: Provenance;
+  fromStation: string;
+  toStation: string;
+  boardingDate: string; // actual interchange departure day in IST (YYYY-MM-DD)
+  dataLabel: DataLabel;
+  departed?: boolean;
+  cancelled?: boolean;
+}
+
+export interface RankedAlternative extends AlternativeOption {
+  rank: number; // 1-based
+  arrivalProvenance?: Provenance;
+  bufferMinutes: number; // total uncertainty buffer used
+  pessimisticMarginMinutes: number;
+  reasons: AlternativeReasonCode[];
+  explanation: { en: string; hinglish: string };
+}
+
+export type AlternativesBasisWarning = 'TRAIN_A_ARRIVAL_UNKNOWN' | 'TRAIN_A_ALREADY_ARRIVED';
+
+export interface AlternativesBasis {
+  fromStation: string;
+  toStation: string;
+  boardingDate: string; // IST YYYY-MM-DD of anchorAt
+  anchor: 'ETA_A' | 'NOW';
+  anchorAt: string; // max(now, etaA) or now
+  anchorProvenance: Provenance | null;
+  requiredTransferMinutes: number;
+  anchorBufferMinutes: number;
+  horizonBufferMinutes: number;
+  earliestFeasibleDepartureAt: string; // anchorAt + requiredTransferMinutes
+  horizonUntil: string;
+  warnings: AlternativesBasisWarning[];
+}
+
+export interface AlternativesCounts {
+  candidates: number;
+  listed: number;
+  truncated?: number;
+  departedOrCancelled: number;
+  infeasible: number;
+  invalid: number;
+  excluded: number;
+}
+
+export interface AlternativesResponse {
+  journeyId: string;
+  availability: AlternativesAvailability;
+  reasonCode: string | null;
+  message: { en: string; hinglish: string };
+  dataLabel: DataLabel | null;
+  retrospective: boolean;
+  evaluatedAt: string; // injected "now" used (ISO +05:30)
+  fetchedAt: string | null;
+  cachedAt: string | null; // backward-compatible alias of fetchedAt
+  cacheAgeSeconds: number | null;
+  partialCoverage?: boolean;
+  unsearchedDates?: string[];
+  refreshCooldownActive?: boolean;
+  basis: AlternativesBasis | null;
+  counts: AlternativesCounts | null;
+  alternatives: RankedAlternative[];
+  seatDisclaimer: string;
+}
+
+export interface AlternativesCacheStats {
+  rawTrainCount: number;
+  notRunningCount: number;
+  unknownStatusCount: number;
+  timingUnavailableCount: number;
+}
+
+export interface AlternativesCacheEntry {
+  cacheKey: string;
+  dataLabel: DataLabel;
+  fromStation: string;
+  toStation: string;
+  boardingDate: string;
+  variant: string;
+  candidates: AlternativeCandidate[];
+  stats?: AlternativesCacheStats;
+  fetchedAt: string; // IST ISO-8601
+  expiresAtEpochSeconds: number;
+  ttlEpochSeconds: number;
+  partialCoverage?: boolean;
+  unsearchedDates?: string[];
+}
+
+export interface AlternativesCooldownClaimResult {
+  acquired: boolean;
+  reason: 'ACQUIRED' | 'COOLDOWN_ACTIVE' | 'IN_FLIGHT_CONFLICT';
+  nextAllowedRefreshAt?: string;
+}
+
+export interface AlternativesCacheRepo {
+  get(
+    cacheKey: string,
+    nowEpochSeconds?: number
+  ): Promise<AlternativesCacheEntry | null>;
+  put(
+    entry: AlternativesCacheEntry,
+    nowEpochSeconds?: number
+  ): Promise<boolean>;
+  tryClaimRefresh(params: {
+    claimKey: string;
+    claimToken: string;
+    nowUtcIso: string;
+    claimExpiresAtUtc: string;
+    minCooldownSeconds: number;
+  }): Promise<AlternativesCooldownClaimResult>;
+  completeRefreshClaim(params: {
+    claimKey: string;
+    claimToken: string;
+    nowUtcIso: string;
+    nextAllowedRefreshAtUtc: string;
+    ttlEpochSeconds: number;
+  }): Promise<boolean>;
+  releaseRefreshClaim(params: {
+    claimKey: string;
+    claimToken: string;
+  }): Promise<boolean>;
+}

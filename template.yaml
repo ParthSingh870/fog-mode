@@ -146,6 +146,9 @@ Resources:
       Description: HTTP API handler for journey creation, risk evaluation, and health
       Timeout: 10
       MemorySize: 256
+      Environment:
+        Variables:
+          RAILRADAR_API_KEY: !Ref RailRadarApiKey
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref FogModeTable
@@ -181,6 +184,11 @@ Resources:
           Type: Api
           Properties:
             Path: /journeys/{id}/risk
+            Method: get
+        GetJourneyAlternatives:
+          Type: Api
+          Properties:
+            Path: /journeys/{id}/alternatives
             Method: get
         AcknowledgeJourney:
           Type: Api

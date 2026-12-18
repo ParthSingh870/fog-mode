@@ -1,7 +1,22 @@
 import { randomUUID } from 'node:crypto';
-import type { RiskLevel, TelegramPollerFencing } from '../../shared/types';
+import { SEAT_DISCLAIMER, parseStrictIso } from '../../shared/engine';
+import type {
+  AlternativesResponse,
+  DataLabel,
+  Journey,
+  RiskLevel,
+  TelegramPollerFencing,
+} from '../../shared/types';
 import type { RepoBundle } from '../repositories/inMemoryRepo';
 import { PollerLeaseLostError, toUtcIso } from '../repositories/timeUtils';
+import {
+  createDefaultAlternativesProviders,
+  type AlternativesProvider,
+} from './alternativesProviders';
+import {
+  evaluateAlternativesEligibility,
+  getJourneyAlternatives,
+} from './alternativesService';
 import { hashJourneyToken } from './authService';
 import { acknowledgeJourney, InvalidJourneyActionError, stopJourney } from './journeyService';
 import type { ITelegramClient, TelegramCallbackQuery, TelegramUpdateMessage } from './telegramClient';
@@ -29,9 +44,19 @@ export interface TelegramPollSummary {
   retryableFailuresCount: number;
   boundJourneysCount: number;
   acknowledgedCount: number;
+  alternativesCount?: number;
   stoppedCount: number;
   nextOffset: number;
   errors: string[];
+}
+
+export interface TelegramAlternativesDeps {
+  profile?: string;
+  alternativesProviders?: Partial<Record<DataLabel, AlternativesProvider>>;
+  allowLocalRecordedFallback?: boolean;
+  privateSamplesDir?: string;
+  useCache?: boolean;
+  maxUpstreamRequests?: number;
 }
 
 export function buildGotItCallbackData(params: {
@@ -61,6 +86,86 @@ export function parseGotItCallbackData(data?: string): {
     return null;
   }
   return { journeyId, episode, level };
+}
+
+export function buildAlternativesCallbackData(params: {
+  journeyId: string;
+  episode: string;
+  level: RiskLevel;
+}): string {
+  const candidate = `alt:${params.journeyId}:${params.episode}:${params.level}`;
+  if (Buffer.byteLength(candidate, 'utf8') <= 64) {
+    return candidate;
+  }
+  return `alt:${params.journeyId.slice(0, 20)}:${params.episode.slice(0, 12)}:${params.level}`;
+}
+
+export function parseAlternativesCallbackData(data?: string): {
+  journeyId: string;
+  episode: string;
+  level: 'WATCH' | 'AT_RISK' | 'CRITICAL' | 'MISSED';
+} | null {
+  if (!data) return null;
+  const parts = data.trim().split(':');
+  if (parts.length !== 4 || parts[0] !== 'alt') return null;
+  const [, journeyId, episode, level] = parts;
+  if (!journeyId || !episode) return null;
+  if (level !== 'WATCH' && level !== 'AT_RISK' && level !== 'CRITICAL' && level !== 'MISSED') {
+    return null;
+  }
+  return { journeyId, episode, level };
+}
+
+const TG_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+function formatTelegramDepIst(depAt: string, evaluatedAt: string): string {
+  const pDep = parseStrictIso(depAt);
+  const pEval = parseStrictIso(evaluatedAt);
+  if (!pDep) return 'unknown time';
+  if (!pEval || pDep.istDate === pEval.istDate) {
+    return `${pDep.istHm} IST`;
+  }
+  const m = /^\d{4}-(\d{2})-(\d{2})$/.exec(pDep.istDate);
+  const mon = m ? (TG_MONTHS[Number(m[1]) - 1] ?? m[1]) : '';
+  const day = m ? Number(m[2]) : '';
+  return `${pDep.istHm} IST (${day} ${mon})`;
+}
+
+/**
+ * Deterministic Telegram reply formatter for Alternatives callbacks (max 3 trains,
+ * explicit SIMULATED/LIVE/RECORDED label, provenance, next-day IST date, and seat disclaimer).
+ */
+export function formatTelegramAlternativesReply(params: {
+  journey: Journey;
+  response: AlternativesResponse;
+}): string {
+  const { journey, response } = params;
+  const lang = journey.language;
+  const labelTag = response.dataLabel ?? journey.dataMode ?? 'LIVE';
+  const route = `${journey.interchangeStation} -> ${journey.destinationStation ?? 'destination'}`;
+
+  if (response.availability !== 'OK' || response.alternatives.length === 0) {
+    return [
+      `Fog Mode Alternatives [${labelTag}]`,
+      `Route: ${route}`,
+      '',
+      response.message[lang],
+      '',
+      SEAT_DISCLAIMER,
+    ].join('\n');
+  }
+
+  const top3 = response.alternatives.slice(0, 3);
+  const header = `Fog Mode Alternatives [${labelTag}]\nRoute: ${route} (Top ${top3.length}):`;
+
+  const lines = top3.map((opt) => {
+    const depStr = formatTelegramDepIst(opt.departureAt, response.evaluatedAt);
+    const provText = opt.provenance === 'scheduled' ? 'schedule-only' : opt.provenance;
+    const wholeMargin = Math.round(opt.marginMinutes);
+    return `${opt.rank}. ${opt.trainNumber}${opt.trainName ? ` ${opt.trainName}` : ''} — Dep ${depStr} | Margin ${wholeMargin} min | Tier ${opt.marginTier} (${provText})`;
+  });
+
+  return [header, '', ...lines, '', response.seatDisclaimer].join('\n');
 }
 
 function buildHelpText(): string {
@@ -259,6 +364,7 @@ async function handleCallbackQuery(params: {
   telegram: ITelegramClient;
   nowIso: string;
   summary: TelegramPollSummary;
+  alternativesDeps?: TelegramAlternativesDeps;
 }): Promise<void> {
   const { cb, repos, telegram, nowIso, summary } = params;
   const msgChat = cb.message?.chat;
@@ -279,6 +385,22 @@ async function handleCallbackQuery(params: {
     await telegram.answerCallbackQuery({
       callbackQueryId: cb.id,
       text: 'Already acknowledged. Monitoring continues.',
+    });
+    return;
+  }
+
+  const parsedAlt = parseAlternativesCallbackData(cb.data);
+  if (parsedAlt) {
+    await handleAlternativesCallback({
+      cb,
+      parsed: parsedAlt,
+      chatId,
+      cbMsgId: cb.message.message_id,
+      repos,
+      telegram,
+      nowIso,
+      summary,
+      alternativesDeps: params.alternativesDeps,
     });
     return;
   }
@@ -396,15 +518,189 @@ async function handleCallbackQuery(params: {
       : 'Already acknowledged. Monitoring continues.',
   });
 
+  const altRowLabel =
+    journey.language === 'hinglish' ? 'Alternatives dekhein' : 'View Alternatives';
+
   await telegram
     .editMessageReplyMarkup({
       chatId,
       messageId: cb.message.message_id,
       replyMarkup: {
-        inline_keyboard: [[{ text: 'Acknowledged ✓', callback_data: 'ack_done' }]],
+        inline_keyboard: [
+          [{ text: 'Acknowledged ✓', callback_data: 'ack_done' }],
+          [
+            {
+              text: altRowLabel,
+              callback_data: buildAlternativesCallbackData({
+                journeyId: parsed.journeyId,
+                episode: parsed.episode,
+                level: parsed.level,
+              }),
+            },
+          ],
+        ],
       },
     })
     .catch(() => {});
+}
+
+async function handleAlternativesCallback(params: {
+  cb: TelegramCallbackQuery;
+  parsed: {
+    journeyId: string;
+    episode: string;
+    level: 'WATCH' | 'AT_RISK' | 'CRITICAL' | 'MISSED';
+  };
+  chatId: string;
+  cbMsgId: number;
+  repos: RepoBundle;
+  telegram: ITelegramClient;
+  nowIso: string;
+  summary: TelegramPollSummary;
+  alternativesDeps?: TelegramAlternativesDeps;
+}): Promise<void> {
+  const { cb, parsed, chatId, cbMsgId, repos, telegram, nowIso, summary, alternativesDeps } =
+    params;
+
+  const [journey, notifications] = await Promise.all([
+    repos.journeys.getById(parsed.journeyId),
+    repos.notifications.listByJourney(parsed.journeyId),
+  ]);
+
+  if (!journey || journey.telegramChatId !== chatId) {
+    await telegram.answerCallbackQuery({
+      callbackQueryId: cb.id,
+      text: 'Unauthorized: this journey is not linked to your chat.',
+      showAlert: true,
+    });
+    return;
+  }
+
+  const matchingChannelRecords = notifications.filter(
+    (n) =>
+      n.channel === 'TELEGRAM' &&
+      n.episode === parsed.episode &&
+      n.level === parsed.level &&
+      n.alertKind !== 'UNKNOWN_NOTICE'
+  );
+
+  const sentMatch = matchingChannelRecords.find(
+    (n) =>
+      n.status === 'SENT' &&
+      typeof n.telegramMessageId === 'number' &&
+      Number.isInteger(n.telegramMessageId) &&
+      n.telegramMessageId > 0 &&
+      n.telegramMessageId === cbMsgId
+  );
+
+  if (!sentMatch) {
+    const nowUtc = toUtcIso(nowIso);
+    const activeSendInFlight = matchingChannelRecords.some(
+      (n) =>
+        n.status === 'CLAIMED' &&
+        typeof n.claimExpiresAt === 'string' &&
+        toUtcIso(n.claimExpiresAt) > nowUtc
+    );
+    if (activeSendInFlight) {
+      throw new DeliveryConfirmationPendingError(
+        `Telegram notification delivery confirmation pending for ${parsed.journeyId}:${parsed.episode}:${parsed.level}`
+      );
+    }
+
+    await telegram.answerCallbackQuery({
+      callbackQueryId: cb.id,
+      text: 'Unauthorized or expired alert reference.',
+      showAlert: true,
+    });
+    return;
+  }
+
+  const profile =
+    (alternativesDeps?.profile ?? process.env.FOGMODE_PROFILE ?? 'demo').trim().toLowerCase();
+  const elig = evaluateAlternativesEligibility(journey, nowIso, profile);
+  if (!elig.eligible) {
+    const msg =
+      elig.reasonCode === 'TERMINAL_WINDOW_EXPIRED'
+        ? 'Alternative search window (180 min) has ended for this journey.'
+        : `Alternatives unavailable (${elig.reasonCode ?? journey.status}).`;
+    await telegram.answerCallbackQuery({
+      callbackQueryId: cb.id,
+      text: msg,
+    });
+    return;
+  }
+
+  if (journey.status === 'ACTIVE') {
+    if (!journey.alertState.episodeActive || journey.alertState.episodeId !== parsed.episode) {
+      await telegram.answerCallbackQuery({
+        callbackQueryId: cb.id,
+        text: 'This alert episode is no longer active.',
+      });
+      return;
+    }
+  } else if (journey.status === 'RESOLVED_MISSED_CONFIRMED') {
+    const isConfirmedMissedAlert =
+      parsed.level === 'MISSED' &&
+      (sentMatch.alertKind === 'MISSED_CONFIRMED' ||
+        journey.lastRisk?.missedCertainty === 'CONFIRMED');
+    if (!isConfirmedMissedAlert) {
+      await telegram.answerCallbackQuery({
+        callbackQueryId: cb.id,
+        text: 'Unauthorized or mismatched confirmed missed alert reference.',
+        showAlert: true,
+      });
+      return;
+    }
+  } else {
+    await telegram.answerCallbackQuery({
+      callbackQueryId: cb.id,
+      text: 'Alternative train recommendations are not available for this journey right now.',
+    });
+    return;
+  }
+
+  // Answer callback promptly BEFORE potentially slow provider work
+  await telegram.answerCallbackQuery({
+    callbackQueryId: cb.id,
+    text:
+      journey.language === 'hinglish'
+        ? 'Alternative trains check ho rahi hain...'
+        : 'Checking alternative trains...',
+  });
+
+  const providers =
+    alternativesDeps?.alternativesProviders ??
+    createDefaultAlternativesProviders({
+      profile,
+      allowLocalRecordedFallback: alternativesDeps?.allowLocalRecordedFallback,
+      privateSamplesDir: alternativesDeps?.privateSamplesDir,
+      budgetRepo: repos.budget,
+    });
+
+  let replyText: string;
+  try {
+    const response = await getJourneyAlternatives(journey, repos, {
+      nowIso,
+      profile,
+      allowLocalRecordedFallback: alternativesDeps?.allowLocalRecordedFallback,
+      privateSamplesDir: alternativesDeps?.privateSamplesDir,
+      alternativesProviders: providers,
+      useCache: alternativesDeps?.useCache,
+      maxUpstreamRequests: alternativesDeps?.maxUpstreamRequests,
+    });
+    replyText = formatTelegramAlternativesReply({ journey, response });
+  } catch {
+    replyText =
+      journey.language === 'hinglish'
+        ? `Alternative trains abhi check nahi ho paayin.\n\n${SEAT_DISCLAIMER}`
+        : `Unable to check alternative trains right now.\n\n${SEAT_DISCLAIMER}`;
+  }
+
+  await telegram.sendMessage({
+    chatId,
+    text: replyText,
+  });
+  summary.alternativesCount = (summary.alternativesCount ?? 0) + 1;
 }
 
 /**
@@ -424,6 +720,7 @@ export async function pollTelegramOnce(params: {
   pendingConfirmationDelaySeconds?: number;
   pendingConfirmationMaxWaitSeconds?: number;
   maxPendingConfirmationPolls?: number;
+  alternativesDeps?: TelegramAlternativesDeps;
 }): Promise<TelegramPollSummary> {
   const tgRepo = params.repos.telegram;
   if (!tgRepo) {
@@ -473,6 +770,7 @@ export async function pollTelegramOnce(params: {
     retryableFailuresCount: 0,
     boundJourneysCount: 0,
     acknowledgedCount: 0,
+    alternativesCount: 0,
     stoppedCount: 0,
     nextOffset: offset,
     errors: [],
@@ -545,6 +843,7 @@ export async function pollTelegramOnce(params: {
           telegram: params.telegram,
           nowIso: stepNow,
           summary,
+          alternativesDeps: params.alternativesDeps,
         });
       }
 
