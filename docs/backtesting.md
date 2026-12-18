@@ -133,3 +133,125 @@ Short cutoffs can prevent confirmation. Historical use requires provider permiss
 true availability timestamps, independent observed outcomes and separate reporting.
 See [station reconstruction and permissions](replay.md); a final download alone
 cannot establish what a passenger could have known earlier.
+
+## Private collector v1 — separate offline analysis (M11A)
+
+**Not part of the SIMULATED results above. No historical results are published.**
+Only an authorized dataset holder should run this. Use the checkout containing
+the frontend adapter, the existing root normaliser and both installed dependency
+trees. The collector need not run or be installed in this checkout. No network,
+credentials, cloud resources or browser are required. Do not transfer fixtures.
+
+### PowerShell, from the repository root
+
+Point the input at the existing private directory, not a JSON file. If the
+collection is in a different checkout, use its absolute directory instead.
+Choose a **new** output folder under an existing private, non-synced local
+parent outside the repository and input. The examples use the current user's
+local application data directory. Do not reuse a destination.
+
+```powershell
+$inputDir = (Resolve-Path '.\backend\samples\private').Path
+$outDir = Join-Path $env:LOCALAPPDATA 'FogMode-outcomes-01'
+node --import tsx frontend/dev/backtest/historical-cli.ts --input "$inputDir" --output "$outDir"
+```
+
+The default scores all five presets. For the original four-profile subset:
+
+```powershell
+$four = Join-Path $env:LOCALAPPDATA 'FogMode-four-01'
+node --import tsx frontend/dev/backtest/historical-cli.ts --input "$inputDir" --output "$four" --profiles normal,luggage,senior,extra_mobility
+```
+
+Optional **assumption-based sensitivity analysis**, not archived performance:
+
+```powershell
+$modelDir = Join-Path $env:LOCALAPPDATA 'FogMode-model-01'
+node --import tsx frontend/dev/backtest/historical-cli.ts --input "$inputDir" --output "$modelDir" --reconstruct
+```
+
+For any nonempty subset, use comma-separated unique keys from `normal,luggage,family,senior,extra_mobility`.
+Each command creates `results.private.json` and `results.private.md`. Exit 0
+means at least one accepted pair, **not** complete coverage; inspect exclusions.
+Exit 2 means reports were written with no eligible pairs. Exit 1 means invalid
+arguments, manifest, path or run failure; discard partial outputs. Repeat in
+a second new directory with identical flags and compare both files by hash.
+Never attach raw files, reports or screenshots of private timings to a public issue.
+
+### What the adapter accepts
+
+- A single collector campaign's `fixtures-manifest.json`: numeric schemaVersion
+  1, campaignKey (A_B_STATION), updatedAt, campaignHttpAttemptsUsed, campaignCap,
+  optional failedTrainKeys and a **pairs object**, not an array. Keys append
+  the IST interchange date to the campaign key. Duplicate JSON members invalidate
+  the containing document rather than silently replacing an entry.
+- Each eligible pair has matching pairKey, interchangeDate, interchangeStation,
+  trainANumber/trainBNumber, trainAStartDate/trainBStartDate, trainAFile/trainBFile,
+  updatedAt, COMPLETE status, both validity flags and replayReady true.
+  The four cross-check fields are trainAScheduledArrival, trainAObservedArrival,
+  trainBScheduledDeparture and trainBObservedDeparture, plus observedGapSeconds.
+- Each sibling file is exactly `<trainNumber>_<origin-date>.json` containing
+  the raw success/data response, trainNumber, startDate and route. The Node
+  adapter uses the backend RailRadar schema and normaliser, not the collector
+  or provider. A must have an upstream observed halt; B may originate at the
+  interchange. An arriving train may terminate there, but B must depart.
+  Cancelled, ambiguous, incomplete or inconsistent runs are excluded.
+- Schedules must share the manifest's IST interchange day; origin dates can
+  differ. Actual delays can cross midnight. Timestamps require seconds and
+  an explicit offset or Z, with up to millisecond precision. Signed observed
+  gaps use absolute instants; only the manifest comparison rounds to seconds.
+  The collector's single scheduled-day contract does not encode two different
+  scheduled interchange dates. No inferred day rollover.
+- The separate v1 hero export has normalized RECORDED trainA/trainB snapshots,
+  optional alternative, timing metadata and retrospectiveOutcomes. It is **not**
+  the collection manifest or an archive of earlier forecasts. Neither it nor
+  the collector ledger is consumed by this CLI.
+
+Use regular files (maximum 16 MiB each) and unlinked local directories. The
+reader rejects path traversal, arbitrary basenames, hard-linked files, symlinks
+and junctions. The writer requires a new directory with a simple letters,
+digits, hyphens or underscores name, and creates files exclusively. Use a
+trusted, stationary dataset, not a concurrently modified or shared directory.
+Exclusion IDs are one-based positions in sorted manifest keys; look them up
+locally. Reasons do not contain input text, station identifiers or file paths.
+
+### Evidence boundaries
+
+**A — observed outcomes (default).** Compute B actual departure minus A actual
+arrival. Compare unrounded milliseconds with the shared preset requirements.
+Equality is feasible; negative gaps are valid adverse outcomes. Report sorted
+gaps, min/median/max, exact boundaries, feasible/infeasible counts and rates.
+The denominator per profile is accepted pairs; a zero denominator is unavailable.
+Twenty accepted dates would give 100 five-profile cases, not 100 independent
+journeys. A campaign may repeat one train pair throughout. Selection for complete,
+replay-ready observations also limits generalization.
+
+**B — reconstructed only (opt-in).** The final schedule is assumed known.
+The earlier scheduled interchange event anchors a fixed window from 60 to 5
+minutes beforehand. Evaluate every five minutes and at eligible upstream events.
+Assume zero publication and retrieval lag: event time acts as both *modelled*
+source and receipt time, not a measured timestamp. Only upstream observations
+with matching schedules enter the existing station projection. Final predictions,
+platforms, downstream stops and interchange actuals never enter the model.
+Each updated train contributes its latest eligible delay independently. Cached
+ticks cannot create a new source identity.
+
+Both actual interchange events must be later than the fixed cutoff, and both
+legs must have an eligible upstream event in the window. Otherwise keep the
+outcome but report the model exclusion. This conditions the sample on event
+timing and coverage; it never changes the window. An originating B can therefore
+be valid for A but ineligible for B. No eligible pairs means no comparison.
+The four strategies, decision rules and signed lead definitions above apply to
+the same reconstructed frames. Decision counts per journey refer to one
+pair-profile run. First actionable times are private UTC instants; null means
+no decision. A no-warning run is not assigned a zero lead.
+
+**C — archived forecasts (unavailable).** Event occurrence, provider update
+(`lastUpdatedAt`), snapshot download and first availability to a passenger
+application are different clocks. A manifest update is bookkeeping, used only
+as a validation bound and normaliser placeholder, never feed freshness. A
+final source timestamp cannot date earlier releases. Genuine historical
+prediction or alert performance would require a sequence of timestamped,
+as-received forecasts and independent outcomes. Missing archives are not zero
+misses or zero UNKNOWNs. Obtain provider permission separately for analysis
+and publication. Zero offline requests do not establish production savings.
