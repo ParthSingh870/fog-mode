@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Activity, FlaskConical, History, Radio, Route, TrainFront } from 'lucide-react';
+import { Activity, History, Route, TrainFront } from 'lucide-react';
 import { ApiError, continuousMode, describeError, journeyApi, readMode, type PublicJourneySummary } from './api';
 import { blank, continuousDemo, demo } from './journey';
+import { DataChip } from './components';
 import { Setup } from './Setup';
 import { Monitor } from './Monitor';
 import { Replay } from './replay/Replay';
@@ -27,7 +28,6 @@ function App({ mode, continuous }: { mode: PublicJourneySummary['dataMode']; con
   const request = useRef<AbortController | null>(null);
   const main = useRef<HTMLElement>(null);
   const source = page === 'replay' ? 'SIMULATED' : mode;
-  const ModeIcon = source === 'SIMULATED' ? FlaskConical : source === 'RECORDED' ? History : Radio;
 
   useEffect(() => {
     function navigate() {
@@ -63,27 +63,61 @@ function App({ mode, continuous }: { mode: PublicJourneySummary['dataMode']; con
   }
 
   return <>
-    <header><div className="shell topbar">
-      <a href="#setup" className="brand"><img width="39" height="39" src="/mark.svg" alt="" />Fog Mode</a>
-      <nav aria-label="Journey">
-        {pages.map(([id, label, Icon]) => <a key={id} href={'#' + id}
-          aria-current={page === id ? 'page' : undefined}><Icon size={18} aria-hidden />{label}</a>)}
-      </nav>
-      <span className="mode"><ModeIcon size={15} aria-hidden />{source}</span>
-    </div></header>
+    <header className="app-header">
+      <div className="shell topbar">
+        <a href="#setup" className="brand">
+          <img width="36" height="36" src="/mark.svg" alt="" />
+          <span className="brand-text">
+            <span className="brand-name">Fog Mode</span>
+            <span className="brand-sub">Connection intelligence</span>
+          </span>
+        </a>
+        <nav className="app-nav" aria-label="Journey">
+          {pages.map(([id, label, Icon]) => (
+            <a key={id} href={'#' + id} aria-current={page === id ? 'page' : undefined}>
+              <Icon size={17} aria-hidden />
+              <span>{label}</span>
+            </a>
+          ))}
+        </nav>
+        <div className="topbar-meta">
+          <DataChip mode={source} />
+        </div>
+      </div>
+    </header>
     <main className="shell" ref={main} tabIndex={-1}>
-      {page === 'setup' ? <Setup values={values} update={next => {
-        setValues(next);
-        setFailure('');
-      }} mode={mode} active={active} continuous={continuous} pending={pending} failure={failure} submit={start} /> :
-        page === 'replay' ? <Replay scenarios={scenarios} /> :
-        pending ? <p role="status">Creating journey…</p> :
-        journey ? <Monitor key={journey.journeyId} journey={journey} api={api} continuous={continuous} onActive={setActive} /> :
-          <div className="panel empty">
-            <TrainFront aria-hidden /><h1>No journey selected</h1><p>Set up your two trains to check the connection.</p>
-            {continuous && <p>Reloading clears this tab’s controls. It does not stop an existing journey on the server.</p>}
+      {page === 'setup' ? (
+        <Setup
+          values={values}
+          update={next => {
+            setValues(next);
+            setFailure('');
+          }}
+          mode={mode}
+          active={active}
+          continuous={continuous}
+          pending={pending}
+          failure={failure}
+          submit={start}
+        />
+      ) : page === 'replay' ? (
+        <Replay scenarios={scenarios} />
+      ) : pending ? (
+        <p className="panel" role="status">Creating journey…</p>
+      ) : journey ? (
+        <Monitor key={journey.journeyId} journey={journey} api={api} continuous={continuous} onActive={setActive} />
+      ) : (
+        <div className="panel empty">
+          <TrainFront aria-hidden />
+          <h1>No journey selected</h1>
+          <p>Set up your incoming and connecting trains to monitor the transfer window.</p>
+          {continuous && <p>Reloading clears this tab’s controls. It does not stop an existing journey on the server.</p>}
+          <div className="mt-6 flex flex-wrap justify-center gap-3">
             <a className="primary" href="#setup">Go to setup</a>
-          </div>}
+            <a className="btn-secondary" href="#replay">Try Replay Demo</a>
+          </div>
+        </div>
+      )}
     </main>
   </>;
 }

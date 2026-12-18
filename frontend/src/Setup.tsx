@@ -1,16 +1,24 @@
 import { useState } from 'react';
 import {
-  Accessibility, ArrowRight, CalendarDays, Check, Clock3, Footprints, Info, Luggage,
+  Accessibility, ArrowRight, CalendarDays, Check, Clock3, Footprints, History, Info, Luggage,
   MapPin, PersonStanding, RotateCcw, Route, TrainFront, UsersRound, type LucideIcon,
 } from 'lucide-react';
 import { PROFILE_MINUTES, type DataLabel, type ProfilePreset } from '../../shared/types';
 import { continuousDemo, demo, prepare, stationName, type Errors, type FormValues } from './journey';
 import type { CreateJourneyInput } from '../../backend/services/journeyService';
 
-const options: [ProfilePreset, string, LucideIcon][] = [
-  ['normal', 'Standard', Footprints], ['luggage', 'Luggage', Luggage],
-  ['family', 'Family', UsersRound], ['senior', 'Senior', PersonStanding],
-  ['extra_mobility', 'Mobility', Accessibility], ['custom', 'Custom', Clock3],
+const options: {
+  id: ProfilePreset;
+  label: string;
+  desc: string;
+  Icon: LucideIcon;
+}[] = [
+  { id: 'normal', label: 'Standard', desc: 'Light bag, normal walking pace', Icon: Footprints },
+  { id: 'luggage', label: 'Luggage', desc: 'Suitcases or heavy bags', Icon: Luggage },
+  { id: 'family', label: 'Family', desc: 'Travelling with children or group', Icon: UsersRound },
+  { id: 'senior', label: 'Senior', desc: 'Unrushed platform transfer', Icon: PersonStanding },
+  { id: 'extra_mobility', label: 'Mobility', desc: 'Step-free or assisted transfer', Icon: Accessibility },
+  { id: 'custom', label: 'Custom', desc: 'Set your own minutes (1–240)', Icon: Clock3 },
 ];
 
 type FieldName = Exclude<keyof FormValues, 'profilePreset'>;
@@ -38,32 +46,57 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
     const station = name === 'interchangeStation';
     const Icon = date ? CalendarDays : station ? MapPin : TrainFront;
     return <div className="min-w-0">
-      <label htmlFor={name}>{date && <span className="sr-only">
-        {name === 'trainADate' ? 'First train ' : 'Connecting train '}
-      </span>}{title}</label>
+      <label htmlFor={name}>
+        {date && <span className="sr-only">{name === 'trainADate' ? 'Incoming train ' : 'Connecting train '}</span>}
+        {title}
+      </label>
       <div className="input-wrap">
-        {name !== 'customMinutes' && <Icon size={18} aria-hidden />}
-        <input id={name} name={name} value={values[name]} required disabled={pending}
-          type={date ? 'date' : 'text'} placeholder={placeholder}
+        {name !== 'customMinutes' && <Icon size={17} aria-hidden />}
+        <input
+          id={name}
+          name={name}
+          value={values[name]}
+          required
+          disabled={pending}
+          type={date ? 'date' : 'text'}
+          placeholder={placeholder}
           inputMode={station || date ? 'text' : 'numeric'}
           autoCapitalize={station ? 'characters' : 'off'}
           onChange={e => change(name, station ? e.target.value.toUpperCase() : e.target.value)}
-          aria-invalid={!!errors[name]} aria-describedby={errors[name] ? name + '-error' : undefined}
-          className={station ? 'uppercase' : ''} />
+          aria-invalid={!!errors[name]}
+          aria-describedby={errors[name] ? name + '-error' : undefined}
+          className={station ? 'uppercase tabular' : 'tabular'}
+        />
       </div>
       {errors[name] && <p className="error" id={name + '-error'}>{errors[name]}</p>}
-      {station && values[name].trim() === 'PNBE' && <p className="mt-1">{stationName('PNBE')}</p>}
+      {station && values[name].trim() === 'PNBE' && (
+        <p className="station-resolved">
+          <MapPin size={14} aria-hidden />
+          {stationName('PNBE')}
+        </p>
+      )}
     </div>;
   }
 
   return <>
-    <div className="scene">
-      <div>
+    <section className="scene" aria-label="Journey setup overview">
+      <div className="scene-copy">
+        <span className="scene-kicker">
+          <TrainFront size={14} aria-hidden />
+          Two-train transfer monitor
+        </span>
         <h1>Plan your connection</h1>
-        <p>Check if you’ll have enough time to change trains.</p>
-        <a className="text-action" href="#replay">Try Replay Demo <ArrowRight size={18} aria-hidden /></a>
+        <p>Track both trains together so you know early if your interchange window is shrinking.</p>
+        <div className="scene-actions">
+          <a className="scene-demo-btn" href="#replay">
+            <History size={16} aria-hidden />
+            Try Replay Demo
+            <ArrowRight size={16} aria-hidden />
+          </a>
+        </div>
       </div>
-    </div>
+    </section>
+
     <form className="setup-grid" noValidate onSubmit={event => {
       event.preventDefault();
       const result = prepare(values, mode);
@@ -75,56 +108,116 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
     }}>
       <section className="panel route-panel" aria-labelledby="trains">
         <div className="section-title">
-          <Route aria-hidden /><h2 id="trains">Journey details</h2>
-          {simulated && <button type="button" disabled={pending} className="text-action ml-auto"
-            onClick={() => { update(continuous ? continuousDemo() : demo); setErrors({}); }}>
-            <RotateCcw size={15} aria-hidden /> Reset demo
-          </button>}
+          <Route size={20} aria-hidden />
+          <h2 id="trains">Journey details</h2>
+          {simulated && (
+            <button
+              type="button"
+              disabled={pending}
+              className="text-action ml-auto"
+              onClick={() => { update(continuous ? continuousDemo() : demo); setErrors({}); }}
+            >
+              <RotateCcw size={15} aria-hidden /> Reset demo
+            </button>
+          )}
         </div>
+
         <div className="route">
-          <div className="leg">
-            {field('trainANumber', 'First train number', 'Train number')}
-            {field('trainADate', 'Start date')}
+          <div className="route-step">
+            <span className="step-tag">1 · Incoming train</span>
+            <div className="leg">
+              {field('trainANumber', 'Train number', 'e.g. 12367')}
+              {field('trainADate', 'Origin start date')}
+            </div>
           </div>
-          <div className="via">{field('interchangeStation', 'Interchange station', 'Station code')}</div>
-          <div className="leg">
-            {field('trainBNumber', 'Connecting train number', 'Train number')}
-            {field('trainBDate', 'Start date')}
+
+          <div className="route-step via">
+            <span className="step-tag">2 · Interchange station</span>
+            {field('interchangeStation', 'Station code', 'e.g. PNBE')}
+          </div>
+
+          <div className="route-step">
+            <span className="step-tag">3 · Connecting train</span>
+            <div className="leg">
+              {field('trainBNumber', 'Train number', 'e.g. 20801')}
+              {field('trainBDate', 'Origin start date')}
+            </div>
           </div>
         </div>
-        <p className="note"><Info size={16} aria-hidden />Use the date each train starts from its origin station.</p>
+
+        <p className="note">
+          <Info size={16} aria-hidden />
+          <span>Enter the date each train starts from its origin station, not necessarily the interchange date.</span>
+        </p>
       </section>
+
       <section className="panel transfer-panel" aria-labelledby="transfer">
-        <div className="section-title"><Footprints aria-hidden /><h2 id="transfer">Transfer time</h2></div>
-        <p className="intro">How much time do you need to change trains?</p>
-        <fieldset disabled={pending} className="grid grid-cols-3 gap-2.5">
+        <div className="section-title">
+          <Footprints size={20} aria-hidden />
+          <h2 id="transfer">Transfer profile</h2>
+        </div>
+        <p className="intro">Choose how much station time you need between platforms so alerts reflect your pace.</p>
+
+        <fieldset disabled={pending} className="profile-grid">
           <legend className="sr-only">Passenger transfer profile</legend>
-          {options.map(([id, label, Icon]) =>
+          {options.map(({ id, label, desc, Icon }) => (
             <label key={id} className="profile">
-              <input type="radio" name="profilePreset" value={id} className="sr-only"
-                checked={values.profilePreset === id} onChange={() => change('profilePreset', id)} />
+              <input
+                type="radio"
+                name="profilePreset"
+                value={id}
+                className="sr-only"
+                checked={values.profilePreset === id}
+                onChange={() => change('profilePreset', id)}
+              />
               {values.profilePreset === id && <Check className="tick" size={16} aria-hidden />}
-              <Icon size={23} aria-hidden />
-              {label}
-              <span>{id === 'custom' ? 'Set time' : PROFILE_MINUTES[id] + ' min'}</span>
-            </label>)}
+              <div className="profile-body">
+                <div className="profile-head">
+                  <Icon size={19} aria-hidden />
+                  <span className="profile-title">{label}</span>
+                </div>
+                <p className="profile-desc mt-1">{desc}</p>
+              </div>
+              <span className="profile-time tabular">
+                {id === 'custom' ? 'Set time' : PROFILE_MINUTES[id] + ' min'}
+              </span>
+            </label>
+          ))}
         </fieldset>
-        {values.profilePreset === 'custom' && <div className="mt-4">
-          {field('customMinutes', 'Transfer time in minutes', '1–240')}
-        </div>}
+
+        {values.profilePreset === 'custom' && (
+          <div className="mt-4">
+            {field('customMinutes', 'Custom transfer time (minutes)', '1–240')}
+          </div>
+        )}
+
         {failure && <p className="error mt-3" role="alert">{failure}</p>}
-        {active ? <><p className="mt-3">Stop your current journey before starting another.</p>
-          <a href="#monitor" className="primary">Return to monitor</a></> :
-          <button type="submit" disabled={pending} className="primary w-full">
-            {pending ? 'Please wait…' : continuous ? 'Start monitoring' : 'Check connection'}<ArrowRight size={19} aria-hidden />
-          </button>}
+
+        {active ? (
+          <div className="mt-5 space-y-3">
+            <p className="text-sm font-medium text-slate-700">Stop your current monitored journey before starting another.</p>
+            <a href="#monitor" className="primary w-full">
+              Return to monitor
+              <ArrowRight size={18} aria-hidden />
+            </a>
+          </div>
+        ) : (
+          <button type="submit" disabled={pending} className="primary w-full mt-6">
+            {pending ? 'Starting…' : continuous ? 'Start monitoring' : 'Check connection'}
+            <ArrowRight size={19} aria-hidden />
+          </button>
+        )}
       </section>
     </form>
+
     <p className="mode-note">
-      {simulated && continuous ? 'SIMULATED · Follow both trains through six accelerated checks. No live railway data.' :
-        simulated ? 'SIMULATED · Fixed demo for 99201 → 99202 at PNBE on 17 Dec 2026. Other journeys may have no data.' :
-        mode === 'RECORDED' ? 'RECORDED · Historical observations only, not live predictions.' :
-        'LIVE · Results depend on available railway updates.'}
+      {simulated && continuous
+        ? 'SIMULATED · Follows both trains through accelerated checks. No live railway data.'
+        : simulated
+          ? 'SIMULATED · Fixed demo for 99201 → 99202 at PNBE on 17 Dec 2026. Other journeys may have no data.'
+          : mode === 'RECORDED'
+            ? 'RECORDED · Historical observations only, not live predictions.'
+            : 'LIVE · Results depend on available railway updates.'}
       {continuous && ' Keep this tab open. Reloading loses journey controls, not the server journey.'}
     </p>
   </>;
