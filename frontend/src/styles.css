@@ -840,6 +840,19 @@ input[aria-invalid=true] { border-color: #b91c1c; background: #fef2f2; }
   .aw-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
+.backup { border-top: 4px solid var(--teal); }
+.backup-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.backup-head h3 { flex: 1 1 15rem; font-size: 1rem; font-weight: 800; }
+.backup p { margin: 10px 0; line-height: 1.55; }
+.backup .primary { min-height: 46px; margin-top: 6px; }
+.backup-disclaimer { background: var(--teal-soft); border-radius: 10px; padding: 12px; }
+.backup-results ol { list-style: none; padding: 0; }
+.backup-results li { border-top: 1px solid var(--line); padding: 16px 0 4px; }
+.backup-times { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 10px; margin-top: 14px; color: var(--muted); font-size: 13px; }
+.backup-times strong { display: block; color: var(--ink); font-size: 15px; }
+.backup-caution { color: var(--watch-ink); font-weight: 700; }
+@media (max-width: 480px) { .backup .primary { width: 100%; } }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
 }

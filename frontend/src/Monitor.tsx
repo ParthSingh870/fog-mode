@@ -9,6 +9,7 @@ import { DataChip, RISK_META, RiskBadge } from './components';
 import { stationName } from './journey';
 import { monitorJourney, readRecords, type Check } from './monitoring';
 import { JourneyControls } from './JourneyControls';
+import { AlternativesPanel } from './AlternativesPanel';
 import { ActionWindow, IMMEDIATE_ADVICE } from './ActionWindow';
 
 const guidance: Record<RiskLevel, string> = {
@@ -63,7 +64,8 @@ function Train({ name, number, date, point, age, event, updated, scheduled }: {
   );
 }
 
-export function Assessment({ journey: j, result, continuous = false, confirmed }: {
+export function Assessment({ journey: j, result, continuous = false, confirmed, backup }: {
+  backup?: React.ReactNode;
   confirmed?: RiskLevel;
   continuous?: boolean;
   journey: PublicJourneySummary;
@@ -143,6 +145,7 @@ export function Assessment({ journey: j, result, continuous = false, confirmed }
 
     {/* 3. Action Window */}
     <ActionWindow evaluation={ev} required={j.requiredTransferMinutes} />
+    {backup}
 
     {/* 4. Incoming and connecting train timings */}
     <section className="panel details" aria-label="Train timings">
@@ -243,7 +246,8 @@ export function RiskHistory({ check, mode }: { check: Check; mode: PublicJourney
   );
 }
 
-export function Monitor({ journey, api, continuous, closed, setClosed }: {
+export function Monitor({ journey, api, continuous, alternatives, closed, setClosed }: {
+  alternatives?: boolean;
   journey: PublicJourneySummary;
   api: ReturnType<typeof journeyApi>;
   continuous: boolean;
@@ -296,6 +300,10 @@ export function Monitor({ journey, api, continuous, closed, setClosed }: {
   }, [api, journey, closed]);
 
   const retry = () => { setCheck(undefined); setRefresh(n => n + 1); };
+  const backup = continuous && alternatives && (
+    <AlternativesPanel journey={journey} api={api} busy={busy}
+      evaluation={check?.result?.evaluation} status={closed ?? journey.status} />
+  );
   const label = closed
     ? lifecycle[closed]
     : !continuous
@@ -364,11 +372,12 @@ export function Monitor({ journey, api, continuous, closed, setClosed }: {
           {closed === 'RESOLVED_MISSED_CONFIRMED' && check?.result && isConfirmedMiss(check.result.evaluation) && (
             <Assessment journey={journey} result={check.result} continuous />
           )}
+          {backup}
         </>
       ) : !check ? (
         <p role="status" className="panel font-semibold text-slate-700">Checking both trains…</p>
       ) : check.result && (!continuous || check.stalled === false || check.result.evaluation.level !== 'SAFE') ? (
-        <Assessment journey={journey} result={check.result} continuous={continuous} confirmed={check.confirmed} />
+        <Assessment journey={journey} result={check.result} continuous={continuous} confirmed={check.confirmed} backup={backup} />
       ) : (
         <div className="panel space-y-3">
           <h1>Check unavailable</h1>

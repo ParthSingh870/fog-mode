@@ -29,11 +29,12 @@ interface Props {
   submit: (input: CreateJourneyInput) => void;
   pending: boolean;
   continuous: boolean;
+  alternatives?: boolean;
   active: boolean;
   failure: string;
 }
 
-export function Setup({ mode, values, update, submit, pending, failure, continuous, active }: Props) {
+export function Setup({ mode, values, update, submit, pending, failure, continuous, active, alternatives }: Props) {
   const [errors, setErrors] = useState<Errors>({});
   const simulated = mode === 'SIMULATED';
   const change = (name: keyof FormValues, value: string) => {
@@ -43,7 +44,7 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
 
   function field(name: FieldName, title: string, placeholder = '') {
     const date = name === 'trainADate' || name === 'trainBDate';
-    const station = name === 'interchangeStation';
+    const station = name === 'interchangeStation' || name === 'destinationStation';
     const Icon = date ? CalendarDays : station ? MapPin : TrainFront;
     return <div className="min-w-0">
       <label htmlFor={name}>
@@ -56,7 +57,7 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
           id={name}
           name={name}
           value={values[name]}
-          required
+          required={name !== 'destinationStation'}
           disabled={pending}
           type={date ? 'date' : 'text'}
           placeholder={placeholder}
@@ -64,15 +65,15 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
           autoCapitalize={station ? 'characters' : 'off'}
           onChange={e => change(name, station ? e.target.value.toUpperCase() : e.target.value)}
           aria-invalid={!!errors[name]}
-          aria-describedby={errors[name] ? name + '-error' : undefined}
+          aria-describedby={errors[name] ? name + '-error' : name === 'destinationStation' ? 'destination-help' : undefined}
           className={station ? 'uppercase tabular' : 'tabular'}
         />
       </div>
       {errors[name] && <p className="error" id={name + '-error'}>{errors[name]}</p>}
-      {station && values[name].trim() === 'PNBE' && (
+      {station && ['PNBE','NDLS'].includes(values[name].trim()) && (
         <p className="station-resolved">
           <MapPin size={14} aria-hidden />
-          {stationName('PNBE')}
+          {stationName(values[name].trim())}
         </p>
       )}
     </div>;
@@ -115,7 +116,7 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
               type="button"
               disabled={pending}
               className="text-action ml-auto"
-              onClick={() => { update(continuous ? continuousDemo() : demo); setErrors({}); }}
+              onClick={() => { update(continuous ? continuousDemo(undefined, alternatives) : demo); setErrors({}); }}
             >
               <RotateCcw size={15} aria-hidden /> Reset demo
             </button>
@@ -143,6 +144,14 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
               {field('trainBDate', 'Origin start date')}
             </div>
           </div>
+          {continuous && alternatives && (
+            <div className="route-step">
+              <span className="step-tag">4 · Final destination</span>
+              {field('destinationStation', 'Destination code (optional)', 'e.g. NDLS')}
+              <p className="intro" id="destination-help">Add this to look for backup trains from your interchange.
+                {simulated && ' The simulation supports PNBE to NDLS only.'}</p>
+            </div>
+          )}
         </div>
 
         <p className="note">

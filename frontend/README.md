@@ -61,6 +61,47 @@ Reloading loses memory-only controls and does **not** stop the server journey. S
 
 LIVE uses continuous checks; RECORDED is a single retrospective assessment. Neither provisions data. Use HTTPS outside loopback and serve production over HTTPS.
 
+## On-demand alternative trains (M5C)
+
+Use a backend with the B2 route. The original B1-only server does not implement
+it. Leave the feature off (default) for B1. For B2, start the simulated backend
+with `npm.cmd run dev:stack` from its checkout. In a separate PowerShell window
+at the frontend checkout's repository root:
+
+```powershell
+$env:VITE_API_URL='http://127.0.0.1:3001'
+$env:VITE_DATA_MODE='SIMULATED'
+$env:VITE_MONITORING='continuous'
+$env:VITE_ALTERNATIVES='true'
+npm.cmd --prefix frontend run dev
+```
+
+Open [Setup](http://127.0.0.1:5173/#setup), reset the demo and check PNBE → NDLS.
+Keep Luggage, start monitoring, then use **View alternative trains** below
+the Action Window at AT_RISK or CRITICAL. The number and order depend on the
+backend clock. At the final held check, inspect scheduled-only warnings,
+destination arrival provenance and the seat disclaimer. **Refresh alternatives**
+is a separate manual search. Stop monitoring and confirm that the panel disappears.
+Use a fresh shell for fixed mode. Replay and fixed checks never call this route.
+
+- The optional destination is sent only at journey creation. To add it later,
+  stop the active journey and create another. The simulated route is PNBE → NDLS only.
+- The read-only GET journey alternatives endpoint uses the in-memory bearer
+  header. It is never part of polling. Active searches are offered at AT_RISK,
+  CRITICAL and MISSED. For missed closures the API enforces the 180-minute
+  window. A search neither resumes monitoring nor confirms a missed connection.
+- Ranking and transfer tiers come from B2. A scheduled departure is not a
+  running confirmation. The response's retrieval time is not railway freshness.
+  Live route caching (600 s) and per-journey cooldown (60 s) are server rules,
+  not a promise of fresh data. The UI also throttles live searches, invalidates
+  outdated results and never retries automatically. Unsearched dates and budget
+  protection do not mean that no trains exist.
+- After PR #4, compare [the boundary model](src/alternatives.ts) with the merged
+  shared AlternativesResponse and RankedAlternative types. Replace the local
+  subset where compatible, retain runtime validation and recheck the simulated
+  route, midnight coverage, terminal expiry and cooldown. No backend runtime
+  modules or private samples are bundled.
+
 ## Interactive Replay (M3)
 
 For Replay alone, only the frontend terminal is needed. Open [Replay](http://127.0.0.1:5173/#replay), keep **The connecting train** and **Luggage**, then press **Play**. Compare the scheduled departure with the latest estimate at each step. Use the slider or a previous timeline row to seek and pause. Changes to the transfer profile recalculate the visible history at the same clock time.

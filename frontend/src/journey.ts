@@ -7,13 +7,14 @@ export interface FormValues {
   trainBNumber: string;
   trainBDate: string;
   interchangeStation: string;
+  destinationStation: string;
   profilePreset: ProfilePreset;
   customMinutes: string;
 }
 
 export const blank: FormValues = {
   trainANumber: '', trainADate: '', trainBNumber: '', trainBDate: '',
-  interchangeStation: '', profilePreset: 'luggage', customMinutes: '',
+  interchangeStation: '', destinationStation: '', profilePreset: 'luggage', customMinutes: '',
 };
 
 export const demo: FormValues = {
@@ -23,12 +24,13 @@ export const demo: FormValues = {
 
 export type Errors = Partial<Record<keyof FormValues, string>>;
 
-export function continuousDemo(now = new Date()): FormValues {
+export function continuousDemo(now = new Date(), alternatives = false): FormValues {
   const today = new Date(now.getTime() + 330 * 60_000).toISOString().slice(0, 10);
-  return { ...demo, trainADate: today, trainBDate: today };
+  return { ...demo, trainADate: today, trainBDate: today, destinationStation: alternatives ? 'NDLS' : '' };
 }
 
-export const stationName = (code: string) => code === 'PNBE' ? 'Patna Junction (PNBE)' : code;
+export const stationName = (code: string) => code === 'PNBE' ? 'Patna Junction (PNBE)' :
+  code === 'NDLS' ? 'New Delhi (NDLS)' : code;
 
 function validDate(value: string) {
   const date = new Date(value + 'T00:00:00Z');
@@ -42,6 +44,7 @@ export function prepare(values: FormValues, dataMode: DataLabel):
   const trainANumber = values.trainANumber.trim();
   const trainBNumber = values.trainBNumber.trim();
   const interchangeStation = values.interchangeStation.trim().toUpperCase();
+  const destinationStation = values.destinationStation.trim().toUpperCase();
   const { trainADate, trainBDate, profilePreset, customMinutes } = values;
   const trainHint = 'Enter a train number (3–10 digits).';
   if (!/^\d{3,10}$/.test(trainANumber)) errors.trainANumber = trainHint;
@@ -53,6 +56,10 @@ export function prepare(values: FormValues, dataMode: DataLabel):
   if (!/^[A-Z0-9]{2,10}$/.test(interchangeStation)) {
     errors.interchangeStation = 'Enter the station code (2–10 letters or digits).';
   }
+  if (destinationStation && !/^[A-Z0-9]{2,10}$/.test(destinationStation))
+    errors.destinationStation = 'Enter a destination code (2–10 letters or digits).';
+  else if (destinationStation && destinationStation === interchangeStation)
+    errors.destinationStation = 'Choose a destination beyond the interchange station.';
   if (profilePreset === 'custom' &&
       (!/^\d+$/.test(customMinutes) || Number(customMinutes) < 1 || Number(customMinutes) > 240)) {
     errors.customMinutes = 'Enter a whole number from 1 to 240.';
@@ -60,6 +67,7 @@ export function prepare(values: FormValues, dataMode: DataLabel):
   if (Object.keys(errors).length) return { errors };
   return { input: {
     trainANumber, trainADate, trainBNumber, trainBDate, interchangeStation,
+    ...(destinationStation && { destinationStation }),
     profilePreset, dataMode, language: 'en',
     ...(profilePreset === 'custom' && { requiredTransferMinutes: Number(customMinutes) }),
   } };

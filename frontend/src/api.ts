@@ -5,6 +5,7 @@ import type {
 } from '../../backend/services/journeyService';
 import type { DataLabel, JourneyStatus, RiskEvaluation, TimePoint } from '../../shared/types';
 import { PROFILE_MINUTES } from '../../shared/types';
+import { validAlternatives, type Alternatives } from './alternatives';
 
 export type { PublicJourneySummary, JourneyRiskResult };
 
@@ -91,7 +92,9 @@ function verifyRisk(result: JourneyRiskResult, journey: PublicJourneySummary) {
 }
 
 export function journeyApi(base: string, timeout = 10_000) {
-  const sessions = new WeakMap<PublicJourneySummary, { token: string; binding?: Binding; mock: boolean }>();
+  const sessions = new WeakMap<PublicJourneySummary, {
+    token: string; binding?: Binding; mock: boolean; searching?: boolean; refreshAfter?: number; stopped?: boolean;
+  }>();
   async function request<T>(path: string, signal: AbortSignal, input?: object, token?: string): Promise<T> {
     if (/[\\?#\s]/.test(base) || (!/^\/(?!\/)/.test(base) &&
         !/^https:\/\/[^/@]+(?:\/|$)/i.test(base) &&
@@ -156,6 +159,7 @@ export function journeyApi(base: string, timeout = 10_000) {
           j.trainANumber !== input.trainANumber || j.trainBNumber !== input.trainBNumber ||
           j.trainADate !== input.trainADate || j.trainBDate !== input.trainBDate ||
           j.interchangeStation !== input.interchangeStation || j.profilePreset !== input.profilePreset ||
+          j.destinationStation !== input.destinationStation ||
           !Number.isInteger(j.requiredTransferMinutes) || j.requiredTransferMinutes < 1 ||
           j.requiredTransferMinutes > 240 || typeof j.telegramLinked !== 'boolean' || !timestamp(j.createdAt) ||
           (input.requiredTransferMinutes === undefined && input.profilePreset !== 'custom' &&
@@ -174,11 +178,34 @@ export function journeyApi(base: string, timeout = 10_000) {
       return j;
     },
     isMock(j: PublicJourneySummary) { return sessions.get(j)?.mock === true; },
+    refreshDelay(j: PublicJourneySummary) {
+      return Math.max(0, (sessions.get(j)?.refreshAfter ?? 0) - performance.now());
+    },
+    async alternatives(j: PublicJourneySummary, signal: AbortSignal) {
+      const state = session(j);
+      if (j.dataMode === 'RECORDED' || state.stopped) throw new ApiError('Search is closed for this journey.');
+      if (state.searching || (state.refreshAfter ?? 0) > performance.now())
+        throw new ApiError('A search was started recently. Please wait before refreshing.');
+      signal.throwIfAborted();
+      state.searching = true;
+      if (j.dataMode === 'LIVE') state.refreshAfter = performance.now() + 60_000;
+      try {
+        const result = await protectedRequest<Alternatives>(j, 'alternatives', signal);
+        signal.throwIfAborted();
+        if (state.stopped || !validAlternatives(result, j)) throw new ApiError(invalid);
+        if (result.refreshCooldownActive || result.reasonCode === 'REFRESH_COOLDOWN_ACTIVE')
+          state.refreshAfter = performance.now() + 60_000;
+        return result;
+      } finally {
+        state.searching = false;
+      }
+    },
     async summary(j: PublicJourneySummary, signal: AbortSignal) {
       const detail = await request<PublicJourneyDetailResult>('/journeys/' + encodeURIComponent(j.journeyId), signal);
       const current = detail?.journey;
       if (!current || current.journeyId !== j.journeyId || current.dataMode !== j.dataMode ||
           current.profilePreset !== j.profilePreset || current.requiredTransferMinutes !== j.requiredTransferMinutes ||
+          current.destinationStation !== j.destinationStation ||
           current.interchangeStation !== j.interchangeStation || typeof current.telegramLinked !== 'boolean' ||
           current.trainANumber !== j.trainANumber || current.trainBNumber !== j.trainBNumber ||
           current.trainADate !== j.trainADate || current.trainBDate !== j.trainBDate ||
@@ -237,6 +264,7 @@ export function journeyApi(base: string, timeout = 10_000) {
       const result = await protectedRequest<Awaited<ReturnType<typeof stopJourney>>>(j, 'stop', signal, {});
       if (!validStatus(result.status) || result.status === 'ACTIVE' ||
           result.stopped !== ['STOPPED','STOPPED_BY_USER'].includes(result.status)) throw new ApiError(invalid);
+      session(j).stopped = result.stopped;
       return result.status;
     },
     async telegram(j: PublicJourneySummary, signal: AbortSignal) {

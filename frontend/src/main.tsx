@@ -21,7 +21,8 @@ const currentPage = () => pages.find(([id]) => location.hash === '#' + id)?.[0] 
 function App({ mode, continuous }: { mode: PublicJourneySummary['dataMode']; continuous: boolean }) {
   const [closed, setClosed] = useState<PublicJourneySummary['status']>();
   const [page, setPage] = useState(currentPage);
-  const [values, setValues] = useState(() => mode === 'SIMULATED' ? continuous ? continuousDemo() : demo : blank);
+  const alternatives = continuous && import.meta.env.VITE_ALTERNATIVES === 'true';
+  const [values, setValues] = useState(() => mode === 'SIMULATED' ? continuous ? continuousDemo(undefined, alternatives) : demo : blank);
   const [journey, setJourney] = useState<PublicJourneySummary>();
   const active = continuous && !!journey && !closed;
   const [pending, setPending] = useState(false);
@@ -97,6 +98,7 @@ function App({ mode, continuous }: { mode: PublicJourneySummary['dataMode']; con
           mode={mode}
           active={active}
           continuous={continuous}
+          alternatives={alternatives}
           pending={pending}
           failure={failure}
           submit={start}
@@ -106,7 +108,7 @@ function App({ mode, continuous }: { mode: PublicJourneySummary['dataMode']; con
       ) : pending ? (
         <p className="panel" role="status">Creating journey…</p>
       ) : journey ? (
-        <Monitor key={journey.journeyId} journey={journey} api={api} continuous={continuous} closed={closed} setClosed={setClosed} />
+        <Monitor key={journey.journeyId} journey={journey} api={api} continuous={continuous} alternatives={alternatives} closed={closed} setClosed={setClosed} />
       ) : (
         <div className="panel empty">
           <TrainFront aria-hidden />
