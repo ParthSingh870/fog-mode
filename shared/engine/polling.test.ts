@@ -77,19 +77,35 @@ describe('shared/engine adaptive polling', () => {
     expect(exactQuarter.intervalMinutes).toBe(60);
   });
 
-  it('stops monitoring completed, stopped, or MISSED journeys', () => {
+  it('stops monitoring completed, stopped, COMPLETED_OUTCOME_UNKNOWN, or confirmed MISSED journeys, but keeps monitoring MISSED_ESTIMATED', () => {
     expect(
       computeAdaptivePolling({
         nowIso,
         riskLevel: 'MISSED',
+        missedCertainty: 'CONFIRMED',
         journeyStatus: 'ACTIVE',
       }).shouldMonitor
     ).toBe(false);
     expect(
       computeAdaptivePolling({
         nowIso,
+        riskLevel: 'MISSED',
+        missedCertainty: 'ESTIMATED',
+        journeyStatus: 'ACTIVE',
+      }).shouldMonitor
+    ).toBe(true);
+    expect(
+      computeAdaptivePolling({
+        nowIso,
         riskLevel: 'SAFE',
-        journeyStatus: 'STOPPED',
+        journeyStatus: 'STOPPED_BY_USER',
+      }).shouldMonitor
+    ).toBe(false);
+    expect(
+      computeAdaptivePolling({
+        nowIso,
+        riskLevel: 'UNKNOWN',
+        journeyStatus: 'COMPLETED_OUTCOME_UNKNOWN',
       }).shouldMonitor
     ).toBe(false);
     expect(

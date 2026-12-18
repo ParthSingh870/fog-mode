@@ -3,11 +3,14 @@ import { ENGINE_CONFIG } from '../../shared/engine/config';
 import {
   DEFAULT_BUDGET_LIMIT,
   DEFAULT_RESERVE_FLOOR,
+  type AckRecord,
+  type AckRepo,
   type AlertState,
   type BudgetRepo,
   type BudgetState,
   type CommitTickEvaluationParams,
   type CommitTickEvaluationResult,
+  type DashboardNotificationRecord,
   type DataLabel,
   type Journey,
   type JourneyRepo,
@@ -16,14 +19,22 @@ import {
   type NotificationRepo,
   type RiskEvaluation,
   type RiskHistoryEntry,
+  type RiskLevel,
   type RiskRepo,
   type SnapshotRepo,
+  type TelegramBindingConsumeResult,
+  type TelegramBindingRecord,
+  type TelegramPollerFencing,
+  type TelegramPollerLease,
+  type TelegramRepo,
+  type TelegramUpdateClaimResult,
+  type TelegramUpdateStatus,
   type TickDedupeRepo,
   type TrainSnapshot,
   type WatchdogRepo,
   type WatchdogState,
 } from '../../shared/types';
-import { toUtcIso } from './timeUtils';
+import { PollerLeaseLostError, toUtcIso } from './timeUtils';
 
 function clone<T>(value: T): T {
   return structuredClone(value);
@@ -54,6 +65,86 @@ function buildBudgetState(params: {
   };
 }
 
+const LEVEL_RANK: Record<RiskLevel, number> = {
+  UNKNOWN: -1,
+  SAFE: 0,
+  WATCH: 1,
+  AT_RISK: 2,
+  CRITICAL: 3,
+  MISSED: 4,
+};
+
+function parseEpisodeOrder(episodeId?: string): number {
+  if (!episodeId) return 0;
+  const m = /^ep_(\d+)$/.exec(episodeId.trim());
+  return m ? Number(m[1]) : 0;
+}
+
+export class InMemoryAckRepo implements AckRepo {
+  private readonly store = new Map<string, AckRecord>();
+
+  async get(journeyId: string): Promise<AckRecord | null> {
+    const rec = this.store.get(journeyId.trim());
+    return rec ? clone(rec) : null;
+  }
+
+  async putAck(params: {
+    journeyId: string;
+    ackedLevel: RiskLevel;
+    ackedEpisodeId?: string;
+    ackedNotificationKey?: string;
+    ackedAtIso: string;
+  }): Promise<{ ack: AckRecord; updated: boolean; reason?: string }> {
+    const id = params.journeyId.trim();
+    const existing = this.store.get(id);
+    if (!existing) {
+      const created: AckRecord = {
+        journeyId: id,
+        ackedLevel: params.ackedLevel,
+        ackedEpisodeId: params.ackedEpisodeId,
+        ackedNotificationKey: params.ackedNotificationKey,
+        ackedAt: params.ackedAtIso,
+        ackVersion: 1,
+        updatedAt: toUtcIso(params.ackedAtIso),
+      };
+      this.store.set(id, created);
+      return { ack: clone(created), updated: true };
+    }
+
+    const existingEp = parseEpisodeOrder(existing.ackedEpisodeId);
+    const incomingEp = parseEpisodeOrder(params.ackedEpisodeId);
+    if (existingEp > 0 && incomingEp > 0 && incomingEp < existingEp) {
+      return { ack: clone(existing), updated: false, reason: 'OLDER_EPISODE_ACK_IGNORED' };
+    }
+
+    if (
+      existing.ackedEpisodeId === params.ackedEpisodeId &&
+      LEVEL_RANK[params.ackedLevel] < LEVEL_RANK[existing.ackedLevel]
+    ) {
+      return { ack: clone(existing), updated: false, reason: 'LOWER_SEVERITY_ACK_IGNORED' };
+    }
+
+    if (
+      existing.ackedEpisodeId === params.ackedEpisodeId &&
+      existing.ackedLevel === params.ackedLevel
+    ) {
+      return { ack: clone(existing), updated: false, reason: 'IDEMPOTENT_ACK' };
+    }
+
+    const updated: AckRecord = {
+      journeyId: id,
+      ackedLevel: params.ackedLevel,
+      ackedEpisodeId: params.ackedEpisodeId ?? existing.ackedEpisodeId,
+      ackedNotificationKey: params.ackedNotificationKey ?? existing.ackedNotificationKey,
+      ackedAt: params.ackedAtIso,
+      ackVersion: existing.ackVersion + 1,
+      updatedAt: toUtcIso(params.ackedAtIso),
+    };
+    this.store.set(id, updated);
+    return { ack: clone(updated), updated: true };
+  }
+}
+
 export class InMemoryJourneyRepo implements JourneyRepo {
   private readonly store = new Map<string, Journey>();
 
@@ -62,6 +153,7 @@ export class InMemoryJourneyRepo implements JourneyRepo {
       risks?: RiskRepo;
       notifications?: NotificationRepo;
       ticks?: TickDedupeRepo;
+      ack?: AckRepo;
     }
   ) {}
 
@@ -205,6 +297,19 @@ export class InMemoryJourneyRepo implements JourneyRepo {
       };
     }
 
+    if (this.siblings?.ack && params.expectedAckVersion !== undefined) {
+      const currentAck = await this.siblings.ack.get(params.journeyId);
+      const actualVersion = currentAck?.ackVersion ?? 0;
+      if (actualVersion !== params.expectedAckVersion) {
+        return {
+          committed: false,
+          reason: 'ACK_VERSION_CONFLICT',
+          notificationClaimed: false,
+          notificationAlreadyExists: false,
+        };
+      }
+    }
+
     if (this.siblings?.ticks) {
       const alreadyProcessed = await this.siblings.ticks.hasProcessedTick(
         params.journeyId,
@@ -223,31 +328,57 @@ export class InMemoryJourneyRepo implements JourneyRepo {
       }
     }
 
+    const intents =
+      params.notificationIntents && params.notificationIntents.length > 0
+        ? params.notificationIntents
+        : params.notificationIntent
+          ? [params.notificationIntent]
+          : [];
+
     let notificationClaimed = false;
     let notificationAlreadyExists = false;
-    if (params.notificationIntent && this.siblings?.notifications) {
-      notificationClaimed = await this.siblings.notifications.claim(params.notificationIntent);
-      notificationAlreadyExists = !notificationClaimed;
+    let claimedCount = 0;
+    if (intents.length > 0 && this.siblings?.notifications) {
+      for (const intent of intents) {
+        const claimed = await this.siblings.notifications.claim(intent);
+        if (claimed) claimedCount += 1;
+        else notificationAlreadyExists = true;
+      }
+      notificationClaimed = claimedCount > 0;
     }
 
-    const intentStatus: RiskHistoryEntry['notificationIntentStatus'] = !params.notificationIntent
-      ? 'NONE'
-      : notificationClaimed
-        ? 'PERSISTED_CLAIMED'
-        : 'ALREADY_EXISTS';
+    const intentStatus: RiskHistoryEntry['notificationIntentStatus'] =
+      intents.length === 0
+        ? 'NONE'
+        : notificationClaimed
+          ? 'PERSISTED_CLAIMED'
+          : 'ALREADY_EXISTS';
 
     if (this.siblings?.risks) {
       await this.siblings.risks.append(
         {
           ...params.riskEntry,
-          alertDecision: params.notificationIntent ? 'INTENT_TRIGGERED' : 'NONE',
-          notificationIntentRequested: Boolean(params.notificationIntent),
+          alertDecision: intents.length > 0 ? 'INTENT_TRIGGERED' : 'NONE',
+          notificationIntentRequested: intents.length > 0,
           notificationIntentStatus: intentStatus,
           delivered: false,
           notified: false,
         },
         params.riskTtlEpochSeconds
       );
+    }
+
+    if (this.siblings?.ack && params.expectedAckVersion !== undefined) {
+      const currentAck = await this.siblings.ack.get(params.journeyId);
+      const actualVersion = currentAck?.ackVersion ?? 0;
+      if (actualVersion !== params.expectedAckVersion) {
+        return {
+          committed: false,
+          reason: 'ACK_VERSION_CONFLICT',
+          notificationClaimed: false,
+          notificationAlreadyExists: false,
+        };
+      }
     }
 
     if (this.siblings?.ticks) {
@@ -297,8 +428,10 @@ export class InMemoryJourneyRepo implements JourneyRepo {
   async stop(journeyId: string, stoppedAtIso: string): Promise<Journey | null> {
     const j = this.store.get(journeyId);
     if (!j) return null;
-    j.status = 'STOPPED';
-    j.updatedAt = stoppedAtIso;
+    if (j.status === 'ACTIVE') {
+      j.status = 'STOPPED_BY_USER';
+      j.updatedAt = stoppedAtIso;
+    }
     return clone(j);
   }
 
@@ -309,9 +442,30 @@ export class InMemoryJourneyRepo implements JourneyRepo {
   ): Promise<Journey | null> {
     const j = this.store.get(journeyId);
     if (!j) return null;
+    if (j.telegramChatId && j.telegramChatId !== chatId) {
+      return null;
+    }
     j.telegramChatId = chatId;
     j.updatedAt = updatedAtIso;
     return clone(j);
+  }
+
+  /** Internal helper for transactional binding parity in InMemoryTelegramRepo. */
+  bindTelegramIfUnboundOrSame(
+    journeyId: string,
+    chatId: string,
+    updatedAtIso: string
+  ): { ok: true; journey: Journey; alreadySame: boolean } | { ok: false; reason: 'JOURNEY_NOT_FOUND' | 'JOURNEY_NOT_ACTIVE' | 'JOURNEY_ALREADY_BOUND' } {
+    const j = this.store.get(journeyId);
+    if (!j) return { ok: false, reason: 'JOURNEY_NOT_FOUND' };
+    if (j.status !== 'ACTIVE') return { ok: false, reason: 'JOURNEY_NOT_ACTIVE' };
+    if (j.telegramChatId && j.telegramChatId !== chatId) {
+      return { ok: false, reason: 'JOURNEY_ALREADY_BOUND' };
+    }
+    const alreadySame = j.telegramChatId === chatId;
+    j.telegramChatId = chatId;
+    j.updatedAt = updatedAtIso;
+    return { ok: true, journey: clone(j), alreadySame };
   }
 }
 
@@ -418,13 +572,18 @@ export class InMemoryRiskRepo implements RiskRepo {
 
 export class InMemoryNotificationRepo implements NotificationRepo {
   private readonly store = new Map<string, NotificationRecord>();
+  private readonly dashboardStore = new Map<string, DashboardNotificationRecord>();
 
-  private key(journeyId: string, level: string, episode: string): string {
-    return `${journeyId}#${level}#${episode}`;
+  private outboxKey(record: Pick<NotificationRecord, 'level' | 'episode' | 'notificationKey'>): string {
+    return record.notificationKey ?? `${record.level}#${record.episode}`;
+  }
+
+  private mapKey(journeyId: string, outboxKey: string): string {
+    return `${journeyId}#${outboxKey}`;
   }
 
   async claim(record: NotificationRecord): Promise<boolean> {
-    const k = this.key(record.journeyId, record.level, record.episode);
+    const k = this.mapKey(record.journeyId, this.outboxKey(record));
     if (this.store.has(k)) return false;
     this.store.set(k, clone(record));
     return true;
@@ -436,7 +595,7 @@ export class InMemoryNotificationRepo implements NotificationRepo {
     episode: string,
     sentAtIso: string
   ): Promise<void> {
-    const item = this.store.get(this.key(journeyId, level, episode));
+    const item = this.store.get(this.mapKey(journeyId, `${level}#${episode}`));
     if (!item) return;
     item.status = 'SENT';
     item.sentAt = sentAtIso;
@@ -448,7 +607,7 @@ export class InMemoryNotificationRepo implements NotificationRepo {
     episode: string,
     retryCount: number
   ): Promise<void> {
-    const item = this.store.get(this.key(journeyId, level, episode));
+    const item = this.store.get(this.mapKey(journeyId, `${level}#${episode}`));
     if (!item) return;
     item.status = 'FAILED';
     item.retryCount = retryCount;
@@ -460,7 +619,7 @@ export class InMemoryNotificationRepo implements NotificationRepo {
     episode: string,
     ackedAtIso: string
   ): Promise<void> {
-    const item = this.store.get(this.key(journeyId, level, episode));
+    const item = this.store.get(this.mapKey(journeyId, `${level}#${episode}`));
     if (!item) return;
     item.status = 'ACKED';
     item.ackedAt = ackedAtIso;
@@ -471,7 +630,174 @@ export class InMemoryNotificationRepo implements NotificationRepo {
     for (const rec of this.store.values()) {
       if (rec.journeyId === journeyId) items.push(clone(rec));
     }
-    return items;
+    return items.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async listPageByJourney(
+    journeyId: string,
+    limit = 20,
+    cursor?: string
+  ): Promise<{ items: NotificationRecord[]; nextCursor?: string }> {
+    const all = await this.listByJourney(journeyId);
+    const start = cursor ? Number(cursor) : 0;
+    const items = all.slice(start, start + limit);
+    const nextIdx = start + items.length;
+    return {
+      items,
+      nextCursor: nextIdx < all.length ? String(nextIdx) : undefined,
+    };
+  }
+
+  private sortKey(rec: NotificationRecord): string {
+    const nextUtc = toUtcIso(rec.nextAttemptAt ?? rec.createdAt);
+    const createdUtc = toUtcIso(rec.createdAt);
+    return `${nextUtc}#${createdUtc}#${this.outboxKey(rec)}`;
+  }
+
+  async listPendingOutboxPage(
+    nowUtcIso: string,
+    limit = 25,
+    cursor?: string
+  ): Promise<{ items: NotificationRecord[]; nextCursor?: string }> {
+    const upperBound = `${toUtcIso(nowUtcIso)}~`;
+    const eligible = Array.from(this.store.values())
+      .filter(
+        (rec) =>
+          rec.schemaVersion === 2 &&
+          (rec.status === 'PENDING' || rec.status === 'CLAIMED' || rec.status === 'FAILED') &&
+          this.sortKey(rec) <= upperBound
+      )
+      .sort((a, b) => this.sortKey(a).localeCompare(this.sortKey(b)))
+      .map((rec) => clone(rec));
+
+    const start = cursor ? Number(cursor) : 0;
+    const items = eligible.slice(start, start + limit);
+    const nextIdx = start + items.length;
+    return {
+      items,
+      nextCursor: nextIdx < eligible.length ? String(nextIdx) : undefined,
+    };
+  }
+
+  async claimOutboxForDelivery(params: {
+    journeyId: string;
+    outboxKey: string;
+    claimToken: string;
+    nowUtcIso: string;
+    claimExpiresAtUtc: string;
+  }): Promise<boolean> {
+    const rec = this.store.get(this.mapKey(params.journeyId, params.outboxKey));
+    if (!rec || rec.schemaVersion !== 2) return false;
+
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const nextUtc = toUtcIso(rec.nextAttemptAt ?? rec.createdAt);
+    const expUtc = rec.claimExpiresAt ? toUtcIso(rec.claimExpiresAt) : '';
+
+    const canClaim =
+      (rec.status === 'PENDING' && nextUtc <= nowUtc) ||
+      (rec.status === 'FAILED' && nextUtc <= nowUtc) ||
+      (rec.status === 'CLAIMED' && Boolean(expUtc) && expUtc <= nowUtc);
+
+    if (!canClaim) return false;
+
+    rec.status = 'CLAIMED';
+    rec.claimToken = params.claimToken;
+    rec.claimExpiresAt = toUtcIso(params.claimExpiresAtUtc);
+    rec.nextAttemptAt = toUtcIso(params.claimExpiresAtUtc);
+    return true;
+  }
+
+  async completeOutboxDelivery(params: {
+    journeyId: string;
+    outboxKey: string;
+    claimToken: string;
+    nowUtcIso: string;
+    outcome: 'SENT' | 'SUPPRESSED';
+    suppressedReason?: string;
+    telegramMessageId?: number;
+  }): Promise<boolean> {
+    const rec = this.store.get(this.mapKey(params.journeyId, params.outboxKey));
+    if (!rec || rec.status !== 'CLAIMED' || rec.claimToken !== params.claimToken) {
+      return false;
+    }
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    if (!rec.claimExpiresAt || toUtcIso(rec.claimExpiresAt) <= nowUtc) {
+      return false;
+    }
+
+    rec.status = params.outcome;
+    rec.claimToken = undefined;
+    rec.claimExpiresAt = undefined;
+    rec.nextAttemptAt = undefined;
+    if (params.outcome === 'SENT') {
+      rec.sentAt = nowUtc;
+      rec.deliveredAt = nowUtc;
+      if (params.telegramMessageId !== undefined) {
+        rec.telegramMessageId = params.telegramMessageId;
+      }
+    } else {
+      rec.suppressedAt = nowUtc;
+      rec.suppressedReason = params.suppressedReason;
+    }
+    return true;
+  }
+
+  async failOutboxDelivery(params: {
+    journeyId: string;
+    outboxKey: string;
+    claimToken: string;
+    nowUtcIso: string;
+    nextAttemptAtUtc: string;
+    retryCount: number;
+    maxAttempts: number;
+    errorMessage: string;
+  }): Promise<'FAILED' | 'PERMANENT_FAILED' | 'CLAIM_LOST'> {
+    const rec = this.store.get(this.mapKey(params.journeyId, params.outboxKey));
+    if (!rec || rec.status !== 'CLAIMED' || rec.claimToken !== params.claimToken) {
+      return 'CLAIM_LOST';
+    }
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    if (!rec.claimExpiresAt || toUtcIso(rec.claimExpiresAt) <= nowUtc) {
+      return 'CLAIM_LOST';
+    }
+
+    rec.claimToken = undefined;
+    rec.claimExpiresAt = undefined;
+    rec.retryCount = params.retryCount;
+    rec.lastError = params.errorMessage;
+    if (params.retryCount >= params.maxAttempts) {
+      rec.status = 'PERMANENT_FAILED';
+      rec.nextAttemptAt = undefined;
+      return 'PERMANENT_FAILED';
+    }
+    rec.status = 'FAILED';
+    rec.nextAttemptAt = toUtcIso(params.nextAttemptAtUtc);
+    return 'FAILED';
+  }
+
+  async saveDashboardNotification(record: DashboardNotificationRecord): Promise<boolean> {
+    const k = `${record.journeyId}#${record.notificationKey}`;
+    if (this.dashboardStore.has(k)) return false;
+    this.dashboardStore.set(k, clone(record));
+    return true;
+  }
+
+  async listDashboardNotifications(
+    journeyId: string,
+    limit = 20,
+    cursor?: string
+  ): Promise<{ items: DashboardNotificationRecord[]; nextCursor?: string }> {
+    const all = Array.from(this.dashboardStore.values())
+      .filter((d) => d.journeyId === journeyId)
+      .sort((a, b) => a.availableAt.localeCompare(b.availableAt))
+      .map((d) => clone(d));
+    const start = cursor ? Number(cursor) : 0;
+    const items = all.slice(start, start + limit);
+    const nextIdx = start + items.length;
+    return {
+      items,
+      nextCursor: nextIdx < all.length ? String(nextIdx) : undefined,
+    };
   }
 }
 
@@ -700,28 +1026,444 @@ export class InMemoryTickDedupeRepo implements TickDedupeRepo {
   }
 }
 
+interface InMemoryUpdateState {
+  updateId: number;
+  status: TelegramUpdateStatus;
+  claimToken?: string;
+  claimExpiresAt?: string;
+  attempts: number;
+  maxAttempts: number;
+  attemptsIncrementedOnClaim?: boolean;
+  pendingConfirmationCount?: number;
+  pendingSinceUtc?: string;
+  nextAttemptAt?: string;
+  ttl: number;
+  lastError?: string;
+  updatedAt: string;
+}
+
+export class InMemoryTelegramRepo implements TelegramRepo {
+  private readonly bindings = new Map<
+    string,
+    TelegramBindingRecord & { ttl: number; consumedByChatId?: string }
+  >();
+  private readonly chatJourneys = new Map<string, Set<string>>();
+  private pollOffset = 0;
+  private pollerLease: TelegramPollerLease | null = null;
+  private readonly updates = new Map<number, InMemoryUpdateState>();
+
+  constructor(private readonly journeys?: InMemoryJourneyRepo) {}
+
+  private assertPollerFencing(fencing?: TelegramPollerFencing): void {
+    if (!fencing) return;
+    const fenceNow = toUtcIso(fencing.nowUtcIso);
+    if (
+      !this.pollerLease ||
+      this.pollerLease.ownerId !== fencing.ownerId ||
+      this.pollerLease.claimToken !== fencing.claimToken ||
+      this.pollerLease.leaseExpiresAt <= fenceNow
+    ) {
+      throw new PollerLeaseLostError(
+        `Telegram poller lease rejected for owner=${fencing.ownerId}`
+      );
+    }
+  }
+
+  async createBindingCode(params: {
+    codeHash: string;
+    journeyId: string;
+    createdAtIso: string;
+    expiresAtIso: string;
+    ttlEpochSeconds: number;
+  }): Promise<void> {
+    this.bindings.set(params.codeHash, {
+      codeHash: params.codeHash,
+      journeyId: params.journeyId,
+      status: 'ACTIVE',
+      createdAt: toUtcIso(params.createdAtIso),
+      expiresAt: toUtcIso(params.expiresAtIso),
+      ttl: params.ttlEpochSeconds,
+    });
+  }
+
+  async bindChatWithCode(params: {
+    codeHash: string;
+    chatId: string;
+    nowUtcIso: string;
+  }): Promise<TelegramBindingConsumeResult> {
+    const rec = this.bindings.get(params.codeHash);
+    if (!rec) return { status: 'INVALID' };
+    const nowUtc = toUtcIso(params.nowUtcIso);
+
+    if (rec.status === 'CONSUMED') {
+      if (rec.consumedByChatId === params.chatId && this.journeys) {
+        const j = await this.journeys.getById(rec.journeyId);
+        if (j && j.telegramChatId === params.chatId) {
+          await this.linkChatJourney(params.chatId, rec.journeyId, nowUtc);
+          return {
+            status: 'BOUND',
+            journeyId: rec.journeyId,
+            journey: j,
+            alreadyBoundToSameChat: true,
+          };
+        }
+      }
+      return { status: 'ALREADY_USED' };
+    }
+    if (rec.status === 'REVOKED') return { status: 'REVOKED' };
+    if (rec.expiresAt <= nowUtc) return { status: 'EXPIRED' };
+
+    if (!this.journeys) {
+      throw new Error('InMemoryTelegramRepo requires InMemoryJourneyRepo for bindChatWithCode');
+    }
+
+    // Validate all preconditions atomically before mutating binding, journey, or reverse index
+    const bindRes = this.journeys.bindTelegramIfUnboundOrSame(rec.journeyId, params.chatId, nowUtc);
+    if (!bindRes.ok) {
+      return { status: bindRes.reason };
+    }
+
+    rec.status = 'CONSUMED';
+    rec.consumedAt = nowUtc;
+    rec.consumedByChatId = params.chatId;
+    await this.linkChatJourney(params.chatId, rec.journeyId, nowUtc);
+
+    return {
+      status: 'BOUND',
+      journeyId: rec.journeyId,
+      journey: bindRes.journey,
+      alreadyBoundToSameChat: bindRes.alreadySame,
+    };
+  }
+
+  async consumeBindingCode(params: {
+    codeHash: string;
+    nowUtcIso: string;
+  }): Promise<TelegramBindingConsumeResult> {
+    const rec = this.bindings.get(params.codeHash);
+    if (!rec) return { status: 'INVALID' };
+    if (rec.status === 'CONSUMED') return { status: 'ALREADY_USED' };
+    if (rec.status === 'REVOKED') return { status: 'REVOKED' };
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    if (rec.expiresAt <= nowUtc) return { status: 'EXPIRED' };
+    rec.status = 'CONSUMED';
+    rec.consumedAt = nowUtc;
+    return { status: 'BOUND', journeyId: rec.journeyId };
+  }
+
+  async invalidateBindingCode(codeHash: string, revokedAtIso: string): Promise<boolean> {
+    const rec = this.bindings.get(codeHash);
+    if (!rec || rec.status !== 'ACTIVE') return false;
+    rec.status = 'REVOKED';
+    rec.revokedAt = toUtcIso(revokedAtIso);
+    return true;
+  }
+
+  async linkChatJourney(chatId: string, journeyId: string, _linkedAtIso: string): Promise<void> {
+    let set = this.chatJourneys.get(chatId);
+    if (!set) {
+      set = new Set<string>();
+      this.chatJourneys.set(chatId, set);
+    }
+    set.add(journeyId);
+  }
+
+  async listJourneyIdsForChat(chatId: string): Promise<string[]> {
+    const set = this.chatJourneys.get(chatId);
+    return set ? Array.from(set.values()) : [];
+  }
+
+  async getPollOffset(): Promise<number> {
+    return this.pollOffset;
+  }
+
+  async setPollOffset(
+    nextOffset: number,
+    _updatedAtIso: string,
+    fencing?: TelegramPollerFencing
+  ): Promise<void> {
+    this.assertPollerFencing(fencing);
+    if (nextOffset > this.pollOffset) {
+      this.pollOffset = nextOffset;
+    }
+  }
+
+  async claimUpdateDedupe(updateId: number, ttlEpochSeconds: number): Promise<boolean> {
+    const existing = this.updates.get(updateId);
+    const nowEpoch = Math.floor(Date.now() / 1000);
+    if (existing && existing.ttl > nowEpoch) {
+      return false;
+    }
+    this.updates.set(updateId, {
+      updateId,
+      status: 'DONE',
+      attempts: 1,
+      maxAttempts: 1,
+      ttl: ttlEpochSeconds,
+      updatedAt: new Date().toISOString(),
+    });
+    return true;
+  }
+
+  async claimUpdateForProcessing(params: {
+    updateId: number;
+    claimToken: string;
+    nowUtcIso: string;
+    claimExpiresAtUtc: string;
+    ttlEpochSeconds: number;
+    maxAttempts?: number;
+  }): Promise<TelegramUpdateClaimResult> {
+    const maxAttempts = params.maxAttempts ?? 3;
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const expUtc = toUtcIso(params.claimExpiresAtUtc);
+    const existing = this.updates.get(params.updateId);
+
+    if (!existing) {
+      this.updates.set(params.updateId, {
+        updateId: params.updateId,
+        status: 'PROCESSING',
+        claimToken: params.claimToken,
+        claimExpiresAt: expUtc,
+        attempts: 1,
+        maxAttempts,
+        attemptsIncrementedOnClaim: true,
+        pendingConfirmationCount: 0,
+        ttl: params.ttlEpochSeconds,
+        updatedAt: nowUtc,
+      });
+      return {
+        status: 'CLAIMED',
+        attempts: 1,
+        maxAttempts,
+      };
+    }
+
+    if (existing.status === 'DONE') {
+      return { status: 'ALREADY_DONE' };
+    }
+    if (existing.status === 'FAILED_TERMINAL') {
+      return { status: 'ALREADY_TERMINAL' };
+    }
+    if (existing.status === 'PENDING_CONFIRMATION') {
+      if (existing.nextAttemptAt && existing.nextAttemptAt > nowUtc) {
+        return { status: 'CONTENDED' };
+      }
+      const nextPendingCount = (existing.pendingConfirmationCount ?? 0) + 1;
+      existing.status = 'PROCESSING';
+      existing.claimToken = params.claimToken;
+      existing.claimExpiresAt = expUtc;
+      existing.maxAttempts = maxAttempts;
+      existing.attemptsIncrementedOnClaim = false;
+      existing.pendingConfirmationCount = nextPendingCount;
+      existing.nextAttemptAt = undefined;
+      existing.ttl = params.ttlEpochSeconds;
+      existing.updatedAt = nowUtc;
+      return {
+        status: 'CLAIMED',
+        attempts: existing.attempts,
+        maxAttempts,
+        pendingConfirmationCount: nextPendingCount,
+        pendingSinceUtc: existing.pendingSinceUtc,
+        resumedFromPendingConfirmation: true,
+      };
+    }
+    if (existing.status === 'PROCESSING' && existing.claimExpiresAt && existing.claimExpiresAt > nowUtc) {
+      return { status: 'CONTENDED' };
+    }
+
+    if (existing.attempts >= maxAttempts) {
+      existing.status = 'FAILED_TERMINAL';
+      existing.claimToken = undefined;
+      existing.claimExpiresAt = undefined;
+      existing.attemptsIncrementedOnClaim = false;
+      existing.updatedAt = nowUtc;
+      return { status: 'ALREADY_TERMINAL' };
+    }
+
+    const nextAttempts = existing.attempts + 1;
+    existing.status = 'PROCESSING';
+    existing.claimToken = params.claimToken;
+    existing.claimExpiresAt = expUtc;
+    existing.attempts = nextAttempts;
+    existing.maxAttempts = maxAttempts;
+    existing.attemptsIncrementedOnClaim = true;
+    existing.ttl = params.ttlEpochSeconds;
+    existing.updatedAt = nowUtc;
+    return {
+      status: 'CLAIMED',
+      attempts: nextAttempts,
+      maxAttempts,
+      ...((existing.pendingConfirmationCount ?? 0) > 0
+        ? { pendingConfirmationCount: existing.pendingConfirmationCount }
+        : {}),
+      ...(existing.pendingSinceUtc ? { pendingSinceUtc: existing.pendingSinceUtc } : {}),
+    };
+  }
+
+  async completeUpdateProcessing(params: {
+    updateId: number;
+    claimToken: string;
+    nowUtcIso: string;
+    outcome: 'DONE' | 'FAILED_RETRYABLE' | 'FAILED_TERMINAL' | 'PENDING_CONFIRMATION';
+    ttlEpochSeconds?: number;
+    nextAttemptAtUtc?: string;
+    pendingSinceUtc?: string;
+    errorMessage?: string;
+    fencing?: TelegramPollerFencing;
+  }): Promise<boolean> {
+    this.assertPollerFencing(params.fencing);
+    const existing = this.updates.get(params.updateId);
+    if (
+      !existing ||
+      existing.status !== 'PROCESSING' ||
+      existing.claimToken !== params.claimToken
+    ) {
+      return false;
+    }
+    const nowUtc = toUtcIso(params.nowUtcIso);
+
+    if (params.outcome === 'PENDING_CONFIRMATION') {
+      if (existing.attemptsIncrementedOnClaim) {
+        existing.attempts = Math.max(0, existing.attempts - 1);
+      }
+      existing.status = 'PENDING_CONFIRMATION';
+      existing.pendingSinceUtc =
+        existing.pendingSinceUtc ??
+        (params.pendingSinceUtc ? toUtcIso(params.pendingSinceUtc) : nowUtc);
+      existing.nextAttemptAt = params.nextAttemptAtUtc
+        ? toUtcIso(params.nextAttemptAtUtc)
+        : nowUtc;
+      existing.claimToken = undefined;
+      existing.claimExpiresAt = undefined;
+      existing.attemptsIncrementedOnClaim = false;
+      existing.updatedAt = nowUtc;
+      if (params.ttlEpochSeconds !== undefined) existing.ttl = params.ttlEpochSeconds;
+      if (params.errorMessage !== undefined) existing.lastError = params.errorMessage;
+      return true;
+    }
+
+    if (params.outcome === 'FAILED_RETRYABLE' && !existing.attemptsIncrementedOnClaim) {
+      existing.attempts += 1;
+    }
+
+    const effectiveOutcome =
+      params.outcome === 'FAILED_RETRYABLE' && existing.attempts >= existing.maxAttempts
+        ? 'FAILED_TERMINAL'
+        : params.outcome;
+
+    existing.status = effectiveOutcome;
+    existing.claimToken = undefined;
+    existing.claimExpiresAt = undefined;
+    existing.attemptsIncrementedOnClaim = false;
+    existing.nextAttemptAt = undefined;
+    existing.updatedAt = nowUtc;
+    if (params.ttlEpochSeconds !== undefined) {
+      existing.ttl = params.ttlEpochSeconds;
+    }
+    if (params.errorMessage !== undefined) {
+      existing.lastError = params.errorMessage;
+    }
+    return true;
+  }
+
+  async getPollerLease(): Promise<TelegramPollerLease | null> {
+    return this.pollerLease ? clone(this.pollerLease) : null;
+  }
+
+  async claimPollerLease(params: {
+    ownerId: string;
+    claimToken: string;
+    nowUtcIso: string;
+    leaseExpiresAtUtc: string;
+  }): Promise<boolean> {
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const expUtc = toUtcIso(params.leaseExpiresAtUtc);
+    const cur = this.pollerLease;
+    if (
+      cur &&
+      cur.leaseExpiresAt > nowUtc &&
+      !(cur.ownerId === params.ownerId && cur.claimToken === params.claimToken)
+    ) {
+      return false;
+    }
+    this.pollerLease = {
+      ownerId: params.ownerId,
+      claimToken: params.claimToken,
+      acquiredAt:
+        cur && cur.ownerId === params.ownerId && cur.claimToken === params.claimToken
+          ? cur.acquiredAt
+          : nowUtc,
+      leaseExpiresAt: expUtc,
+      updatedAt: nowUtc,
+    };
+    return true;
+  }
+
+  async renewPollerLease(params: {
+    ownerId: string;
+    claimToken: string;
+    nowUtcIso: string;
+    leaseExpiresAtUtc: string;
+  }): Promise<boolean> {
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const expUtc = toUtcIso(params.leaseExpiresAtUtc);
+    const cur = this.pollerLease;
+    if (
+      !cur ||
+      cur.ownerId !== params.ownerId ||
+      cur.claimToken !== params.claimToken ||
+      cur.leaseExpiresAt <= nowUtc
+    ) {
+      return false;
+    }
+    cur.leaseExpiresAt = expUtc;
+    cur.updatedAt = nowUtc;
+    return true;
+  }
+
+  async releasePollerLease(params: {
+    ownerId: string;
+    claimToken: string;
+  }): Promise<boolean> {
+    if (
+      !this.pollerLease ||
+      this.pollerLease.ownerId !== params.ownerId ||
+      this.pollerLease.claimToken !== params.claimToken
+    ) {
+      return false;
+    }
+    this.pollerLease = null;
+    return true;
+  }
+}
+
 export interface RepoBundle {
   journeys: JourneyRepo;
   snapshots: SnapshotRepo;
   risks: RiskRepo;
   notifications: NotificationRepo;
+  ack: AckRepo;
   budget: BudgetRepo;
   watchdog: WatchdogRepo;
   ticks: TickDedupeRepo;
+  telegram?: TelegramRepo;
 }
 
 export function createInMemoryRepos(): RepoBundle {
   const risks = new InMemoryRiskRepo();
   const notifications = new InMemoryNotificationRepo();
   const ticks = new InMemoryTickDedupeRepo();
-  const journeys = new InMemoryJourneyRepo({ risks, notifications, ticks });
+  const ack = new InMemoryAckRepo();
+  const journeys = new InMemoryJourneyRepo({ risks, notifications, ticks, ack });
   return {
     journeys,
     snapshots: new InMemorySnapshotRepo(),
     risks,
     notifications,
+    ack,
     budget: new InMemoryBudgetRepo(),
     watchdog: new InMemoryWatchdogRepo(),
     ticks,
+    telegram: new InMemoryTelegramRepo(journeys),
   };
 }

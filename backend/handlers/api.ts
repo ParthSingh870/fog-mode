@@ -5,9 +5,18 @@ import { createDynamoRepos } from '../repositories/dynamoRepo';
 import { createInMemoryRepos, type RepoBundle } from '../repositories/inMemoryRepo';
 import { resolveBudgetCycleKey } from '../repositories/timeUtils';
 import {
+  JourneyUnauthorizedError,
+  authenticateJourneyRequest,
+} from '../services/authService';
+import {
+  InvalidJourneyActionError,
   JourneyNotFoundError,
+  acknowledgeJourney,
   createJourney,
+  createTelegramBindingLink,
   getJourneyRisk,
+  listJourneyNotifications,
+  stopJourney,
 } from '../services/journeyService';
 import { evaluateWatchdogHealth } from '../services/watchdogHealth';
 
@@ -16,6 +25,7 @@ export interface ApiGatewayEventLike {
   path?: string;
   rawPath?: string;
   pathParameters?: Record<string, string | undefined> | null;
+  queryStringParameters?: Record<string, string | undefined> | null;
   headers?: Record<string, string | undefined> | null;
   body?: string | null;
   isBase64Encoded?: boolean;
@@ -154,6 +164,79 @@ export function createApiHandler(deps: ApiHandlerDeps) {
         return json(200, result);
       }
 
+      const ackMatch = /^\/journeys\/([^/]+)\/acknowledge$/.exec(reqPath);
+      if (method === 'POST' && ackMatch) {
+        const journeyId = decodeURIComponent(
+          event.pathParameters?.id ?? ackMatch[1] ?? ''
+        );
+        const journey = await authenticateJourneyRequest(
+          journeyId,
+          event.headers,
+          deps.repos,
+          (id) => new JourneyNotFoundError(id)
+        );
+        const body = parseBody(event);
+        const res = await acknowledgeJourney(journey, body, deps.repos, {
+          nowIso: deps.nowIso?.(),
+        });
+        return json(200, res);
+      }
+
+      const stopMatch = /^\/journeys\/([^/]+)\/stop$/.exec(reqPath);
+      if (method === 'POST' && stopMatch) {
+        const journeyId = decodeURIComponent(
+          event.pathParameters?.id ?? stopMatch[1] ?? ''
+        );
+        const journey = await authenticateJourneyRequest(
+          journeyId,
+          event.headers,
+          deps.repos,
+          (id) => new JourneyNotFoundError(id)
+        );
+        const res = await stopJourney(journey, deps.repos, {
+          nowIso: deps.nowIso?.(),
+        });
+        return json(200, res);
+      }
+
+      const notifMatch = /^\/journeys\/([^/]+)\/notifications$/.exec(reqPath);
+      if (method === 'GET' && notifMatch) {
+        const journeyId = decodeURIComponent(
+          event.pathParameters?.id ?? notifMatch[1] ?? ''
+        );
+        const journey = await authenticateJourneyRequest(
+          journeyId,
+          event.headers,
+          deps.repos,
+          (id) => new JourneyNotFoundError(id)
+        );
+        const rawLimit = event.queryStringParameters?.limit;
+        const parsedLimit = rawLimit !== undefined ? Number(rawLimit) : undefined;
+        const cursor = event.queryStringParameters?.cursor;
+        const res = await listJourneyNotifications(journey, deps.repos, {
+          limit: parsedLimit,
+          cursor,
+        });
+        return json(200, res);
+      }
+
+      const tgLinkMatch = /^\/journeys\/([^/]+)\/telegram\/link$/.exec(reqPath);
+      if (method === 'POST' && tgLinkMatch) {
+        const journeyId = decodeURIComponent(
+          event.pathParameters?.id ?? tgLinkMatch[1] ?? ''
+        );
+        const journey = await authenticateJourneyRequest(
+          journeyId,
+          event.headers,
+          deps.repos,
+          (id) => new JourneyNotFoundError(id)
+        );
+        const res = await createTelegramBindingLink(journey, deps.repos, {
+          nowIso: deps.nowIso?.(),
+        });
+        return json(200, res);
+      }
+
       return json(404, {
         error: {
           code: 'ROUTE_NOT_FOUND',
@@ -174,6 +257,22 @@ export function createApiHandler(deps: ApiHandlerDeps) {
           error: {
             code: 'VALIDATION_ERROR',
             message: err.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '),
+          },
+        });
+      }
+      if (err instanceof InvalidJourneyActionError) {
+        return json(400, {
+          error: {
+            code: 'INVALID_ACTION',
+            message: err.message,
+          },
+        });
+      }
+      if (err instanceof JourneyUnauthorizedError) {
+        return json(401, {
+          error: {
+            code: 'UNAUTHORIZED',
+            message: err.message,
           },
         });
       }

@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import {
-  buildExplanation,
+  buildPolicyNotificationText,
   computeAdaptivePolling,
+  decide,
   evaluate,
+  formatTelegramAlertText,
 } from '../../shared/engine';
 import {
   DEFAULT_BUDGET_LIMIT,
@@ -17,8 +19,15 @@ import {
 import type { RepoBundle } from '../repositories/inMemoryRepo';
 import { resolveBudgetCycleKey, toUtcIso } from '../repositories/timeUtils';
 import { toIstIso } from './normaliser';
-import { ClaimedIntentSink, type NotificationSink } from './notificationSink';
+import {
+  ClaimedIntentSink,
+  type NotificationSink,
+  type OutboxDeliverySink,
+} from './notificationSink';
+import { runOutboxOnce, type OutboxRunSummary } from './outboxService';
 import type { SnapshotCoordinator } from './snapshotProviders';
+import type { ITelegramClient } from './telegramClient';
+import { buildGotItCallbackData } from './telegramPollerService';
 
 export interface LogicalTick {
   tickId: string;
@@ -86,6 +95,10 @@ export interface MonitorTickDeps {
   repos: RepoBundle;
   coordinator: SnapshotCoordinator;
   notificationSink?: NotificationSink;
+  outboxSink?: OutboxDeliverySink;
+  telegramClient?: ITelegramClient;
+  /** Optional optimization to run one outbox pass outside journey leases after commits (default: true). */
+  flushOutboxAfterCommit?: boolean;
   workerId?: string;
   nowIso?: () => string;
   leaseDurationSeconds?: number;
@@ -107,6 +120,7 @@ export interface MonitorTickSummary {
   skippedLeaseContentionCount: number;
   failedCount: number;
   intentsClaimedCount: number;
+  outboxSummary?: OutboxRunSummary;
 }
 
 function makeMissingSnapshot(
@@ -321,110 +335,258 @@ export async function runMonitorTick(
         throw new Error(`Lease expired for journey ${journey.journeyId} before commit`);
       }
 
-      let nextStatus: JourneyStatus = journey.status;
-      if (evaluation.level === 'MISSED') {
-        nextStatus = 'RESOLVED_MISSED';
-      }
+      const existingNotifications = await deps.repos.notifications.listByJourney(journey.journeyId);
+      const activeEp = journey.alertState.episodeActive
+        ? journey.alertState.episodeId
+        : undefined;
+      const episodeNotifications = activeEp
+        ? existingNotifications.filter((n) => n.episode === activeEp)
+        : [];
+      const episodeSent = episodeNotifications.filter((n) => n.status === 'SENT');
+      const dashboardDeliveredAlert = episodeSent.some(
+        (n) => n.channel === 'DASHBOARD' && n.alertKind !== 'UNKNOWN_NOTICE'
+      );
+      const telegramDeliveredAlert = episodeSent.some(
+        (n) => n.channel === 'TELEGRAM' && n.alertKind !== 'UNKNOWN_NOTICE'
+      );
+      const hasDeliveredAlertInEpisode = journey.telegramChatId
+        ? dashboardDeliveredAlert || telegramDeliveredAlert
+        : dashboardDeliveredAlert;
 
-      const previousLevel = journey.lastRisk?.level ?? journey.alertState.confirmedLevel;
-      const levelChanged = previousLevel !== evaluation.level;
+      const earliestCriticalDeliveredAt = (channel: 'DASHBOARD' | 'TELEGRAM'): string | undefined =>
+        episodeSent
+          .filter(
+            (n) => n.channel === channel && n.level === 'CRITICAL' && n.alertKind === 'ESCALATION'
+          )
+          .map((n) => n.deliveredAt ?? n.sentAt)
+          .filter((ts): ts is string => Boolean(ts))
+          .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
 
-      let notificationIntent: NotificationRecord | undefined;
-      let intentText = '';
-      let intentEpisode = '';
-      if (levelChanged && evaluation.level !== 'SAFE') {
-        const explanation = buildExplanation({
-          trainANumber: journey.trainANumber,
-          trainBNumber: journey.trainBNumber,
-          interchangeStation: journey.interchangeStation,
-          requiredTransferMinutes: journey.requiredTransferMinutes,
+      const dashboardCriticalDeliveredAt = earliestCriticalDeliveredAt('DASHBOARD');
+      const telegramCriticalDeliveredAt = earliestCriticalDeliveredAt('TELEGRAM');
+      const telegramCritPermanentlyFailed = episodeNotifications.some(
+        (n) =>
+          n.channel === 'TELEGRAM' &&
+          n.level === 'CRITICAL' &&
+          n.alertKind === 'ESCALATION' &&
+          n.status === 'PERMANENT_FAILED'
+      );
+      // Never let Dashboard delivery alone start Telegram CRITICAL reminders while Telegram CRITICAL is pending/failed.
+      const criticalDeliveredAt =
+        journey.telegramChatId && !telegramCritPermanentlyFailed
+          ? telegramCriticalDeliveredAt
+          : (dashboardCriticalDeliveredAt ?? telegramCriticalDeliveredAt);
+
+      const MAX_ACK_RETRIES = 3;
+      let committed = false;
+      let commitRes:
+        | Awaited<ReturnType<typeof deps.repos.journeys.commitTickEvaluation>>
+        | undefined;
+      let finalIntent: NotificationRecord | undefined;
+      let finalNotifyLevel = evaluation.level;
+      let finalEpisodeKey = activeEp ?? 'ep_1';
+      let finalIntentText = '';
+
+      for (let ackAttempt = 0; ackAttempt < MAX_ACK_RETRIES; ackAttempt += 1) {
+        const attemptIso = currentNowIso();
+        if (Date.parse(attemptIso) >= Date.parse(leaseUntilIso)) {
+          acquiredLeaseToken = null;
+          throw new Error(`Lease expired for journey ${journey.journeyId} before commit`);
+        }
+
+        const ack = await deps.repos.ack.get(journey.journeyId);
+        const decision = decide({
+          previousState: journey.alertState,
           evaluation,
+          sourceUpdatedAtA: evaluation.sourceUpdatedAtA,
+          sourceUpdatedAtB: evaluation.sourceUpdatedAtB,
+          now: attemptIso,
+          journeyStatus: journey.status,
+          journeyCreatedAt: journey.createdAt,
+          scheduledArrivalA: evaluation.scheduledArrivalA,
+          scheduledDepartureB: evaluation.scheduledDepartureB,
+          expectedDepartureB: evaluation.etdB?.at,
+          interchangeTargetIso: evaluation.etaA?.at ?? evaluation.scheduledArrivalA,
+          ack,
+          hasDeliveredAlertInEpisode,
+          criticalDeliveredAt,
         });
-        intentEpisode = `${journey.trainADate}_${evaluation.level}`;
-        intentText = journey.language === 'hinglish' ? explanation.hinglish : explanation.en;
-        notificationIntent = {
+
+        const nextStatus: JourneyStatus = decision.closeStatus ?? journey.status;
+        const polling = computeAdaptivePolling({
+          nowIso: attemptIso,
+          interchangeTargetIso: evaluation.etaA?.at ?? evaluation.scheduledArrivalA,
+          riskLevel: evaluation.level,
+          missedCertainty: evaluation.missedCertainty,
+          journeyStatus: nextStatus,
+          usableRemaining: budgetState.usableRemaining,
+          effectiveLimit: budgetState.effectiveLimit,
+        });
+
+        let notificationIntent: NotificationRecord | undefined;
+        const notificationIntents: NotificationRecord[] = [];
+        let intentText = '';
+        if (
+          decision.shouldNotify &&
+          decision.notificationKey &&
+          decision.alertKind &&
+          decision.episodeKey &&
+          decision.notifyLevel
+        ) {
+          const msg = buildPolicyNotificationText({
+            trainANumber: journey.trainANumber,
+            trainBNumber: journey.trainBNumber,
+            interchangeStation: journey.interchangeStation,
+            requiredTransferMinutes: journey.requiredTransferMinutes,
+            evaluation,
+            alertKind: decision.alertKind,
+            reminderNumber: decision.reminderNumber,
+          });
+          intentText = journey.language === 'hinglish' ? msg.hinglish : msg.en;
+          const allowDashboardIntent =
+            (decision.alertKind !== 'REMINDER' || Boolean(dashboardCriticalDeliveredAt)) &&
+            (decision.alertKind !== 'RECOVERY' || dashboardDeliveredAlert);
+          if (allowDashboardIntent) {
+            notificationIntent = {
+              journeyId: journey.journeyId,
+              level: decision.notifyLevel,
+              episode: decision.episodeKey,
+              notificationKey: decision.notificationKey,
+              schemaVersion: 2,
+              alertKind: decision.alertKind,
+              reminderNumber: decision.reminderNumber,
+              missedCertainty: evaluation.missedCertainty,
+              status: 'PENDING',
+              channel: 'DASHBOARD',
+              messageText: intentText,
+              createdAt: attemptIso,
+              nextAttemptAt: toUtcIso(attemptIso),
+              retryCount: 0,
+              maxAttempts: 3,
+            };
+            notificationIntents.push(notificationIntent);
+          }
+
+          const allowTelegramIntent =
+            Boolean(journey.telegramChatId) &&
+            (decision.alertKind !== 'REMINDER' || Boolean(telegramCriticalDeliveredAt)) &&
+            (decision.alertKind !== 'RECOVERY' || telegramDeliveredAlert);
+          if (journey.telegramChatId && allowTelegramIntent) {
+            const tgText = formatTelegramAlertText({
+              trainANumber: journey.trainANumber,
+              trainBNumber: journey.trainBNumber,
+              interchangeStation: journey.interchangeStation,
+              requiredTransferMinutes: journey.requiredTransferMinutes,
+              evaluation,
+              alertKind: decision.alertKind,
+              language: journey.language,
+              reminderNumber: decision.reminderNumber,
+            });
+            notificationIntents.push({
+              journeyId: journey.journeyId,
+              level: decision.notifyLevel,
+              episode: decision.episodeKey,
+              notificationKey: `TG:${decision.notificationKey}`,
+              schemaVersion: 2,
+              alertKind: decision.alertKind,
+              reminderNumber: decision.reminderNumber,
+              missedCertainty: evaluation.missedCertainty,
+              callbackData: buildGotItCallbackData({
+                journeyId: journey.journeyId,
+                episode: decision.episodeKey,
+                level: decision.notifyLevel,
+              }),
+              status: 'PENDING',
+              channel: 'TELEGRAM',
+              messageText: tgText,
+              createdAt: attemptIso,
+              nextAttemptAt: toUtcIso(attemptIso),
+              retryCount: 0,
+              maxAttempts: 3,
+            });
+          }
+        }
+
+        const attemptEpochSeconds = Math.floor(Date.parse(attemptIso) / 1000);
+        commitRes = await deps.repos.journeys.commitTickEvaluation({
           journeyId: journey.journeyId,
-          level: evaluation.level,
-          episode: intentEpisode,
-          status: 'CLAIMED',
-          channel: 'DASHBOARD',
-          messageText: intentText,
-          createdAt: commitNowIso,
-          retryCount: 0,
-        };
-      }
-
-      const polling = computeAdaptivePolling({
-        nowIso: commitNowIso,
-        interchangeTargetIso: evaluation.etaA?.at ?? evaluation.scheduledArrivalA,
-        riskLevel: evaluation.level,
-        journeyStatus: nextStatus,
-        usableRemaining: budgetState.usableRemaining,
-        effectiveLimit: budgetState.effectiveLimit,
-      });
-
-      const commitEpochSeconds = Math.floor(Date.parse(commitNowIso) / 1000);
-      const commitRes = await deps.repos.journeys.commitTickEvaluation({
-        journeyId: journey.journeyId,
-        leaseToken,
-        commitNowIso,
-        resolveCommitNowIso: currentNowIso,
-        updates: {
-          alertState: {
-            ...journey.alertState,
-            confirmedLevel: evaluation.level,
-            lastFreshKey: freshKey,
+          leaseToken,
+          commitNowIso: attemptIso,
+          resolveCommitNowIso: currentNowIso,
+          expectedAckVersion: ack?.ackVersion ?? 0,
+          updates: {
+            alertState: {
+              ...decision.nextState,
+              lastFreshKey: freshKey,
+            },
+            previousRisk: journey.lastRisk,
+            lastRisk: evaluation,
+            lastCheckedAt: attemptIso,
+            lastProcessedTickId: tick.tickId,
+            lastTickScheduledAt: tick.scheduledAt,
+            nextCheckAt: polling.nextCheckAt ?? journey.nextCheckAt,
+            status: nextStatus,
+            updatedAt: attemptIso,
           },
-          previousRisk: journey.lastRisk,
-          lastRisk: evaluation,
-          lastCheckedAt: commitNowIso,
-          lastProcessedTickId: tick.tickId,
-          lastTickScheduledAt: tick.scheduledAt,
-          nextCheckAt: polling.nextCheckAt ?? journey.nextCheckAt,
-          status: nextStatus,
-          updatedAt: commitNowIso,
-        },
-        riskEntry: {
-          journeyId: journey.journeyId,
-          evaluatedAt: evaluation.evaluatedAt,
+          riskEntry: {
+            journeyId: journey.journeyId,
+            evaluatedAt: evaluation.evaluatedAt,
+            tickId: tick.tickId,
+            tickScheduledAt: tick.scheduledAt,
+            evaluation,
+            decisionReason: decision.reason,
+            alertDecision: notificationIntents.length > 0 ? 'INTENT_TRIGGERED' : 'NONE',
+            notificationIntentRequested: notificationIntents.length > 0,
+            notificationIntentStatus: notificationIntents.length > 0 ? 'PERSISTED_CLAIMED' : 'NONE',
+            delivered: false,
+            notified: false,
+          },
+          riskTtlEpochSeconds: attemptEpochSeconds + 7 * 24 * 3600,
           tickId: tick.tickId,
-          tickScheduledAt: tick.scheduledAt,
-          evaluation,
-          decisionReason: levelChanged
-            ? `LEVEL_TRANSITION_${previousLevel}_TO_${evaluation.level}`
-            : `STEADY_${evaluation.level}`,
-          alertDecision: notificationIntent ? 'INTENT_TRIGGERED' : 'NONE',
-          notificationIntentRequested: Boolean(notificationIntent),
-          notificationIntentStatus: notificationIntent ? 'PERSISTED_CLAIMED' : 'NONE',
-          delivered: false,
-          notified: false,
-        },
-        riskTtlEpochSeconds: commitEpochSeconds + 7 * 24 * 3600,
-        tickId: tick.tickId,
-        tickScheduledAtIso: tick.scheduledAt,
-        tickTtlEpochSeconds: commitEpochSeconds + 24 * 3600,
-        notificationIntent,
-      });
+          tickScheduledAtIso: tick.scheduledAt,
+          tickTtlEpochSeconds: attemptEpochSeconds + 24 * 3600,
+          notificationIntent,
+          notificationIntents,
+        });
 
-      if (!commitRes.committed) {
-        acquiredLeaseToken = null;
+        finalIntent = notificationIntent;
+        finalNotifyLevel = decision.notifyLevel ?? evaluation.level;
+        finalEpisodeKey = decision.episodeKey ?? activeEp ?? 'ep_1';
+        finalIntentText = intentText;
+
+        if (commitRes.committed) {
+          committed = true;
+          break;
+        }
+        if (commitRes.reason === 'ACK_VERSION_CONFLICT') {
+          continue;
+        }
         if (commitRes.reason === 'DUPLICATE_TICK') {
+          acquiredLeaseToken = null;
           skippedDuplicateOrStaleCount += 1;
           return;
         }
+        acquiredLeaseToken = null;
         throw new Error(`Lease rejected when committing journey ${journey.journeyId}`);
+      }
+
+      if (!committed || !commitRes) {
+        acquiredLeaseToken = null;
+        throw new Error(
+          `Failed to commit journey ${journey.journeyId} after ACK concurrency retries`
+        );
       }
       acquiredLeaseToken = null;
 
-      if (commitRes.notificationClaimed) {
+      if (commitRes.notificationClaimed && finalIntent) {
         intentsClaimedCount += 1;
         if (deps.notificationSink && !(deps.notificationSink instanceof ClaimedIntentSink)) {
           await deps.notificationSink.recordIntent({
             journeyId: journey.journeyId,
-            level: evaluation.level,
-            episode: intentEpisode,
-            messageText: intentText,
-            createdAtIso: commitNowIso,
+            level: finalNotifyLevel,
+            episode: finalEpisodeKey,
+            messageText: finalIntentText,
+            createdAtIso: finalIntent.createdAt,
           });
         }
       }
@@ -442,6 +604,16 @@ export async function runMonitorTick(
       }
     }
   });
+
+  const shouldFlushOutbox = deps.flushOutboxAfterCommit !== false;
+  const outboxSummary = shouldFlushOutbox
+    ? await runOutboxOnce({
+        repos: deps.repos,
+        sink: deps.outboxSink,
+        telegramClient: deps.telegramClient,
+        nowIso: currentNowIso,
+      })
+    : undefined;
 
   const finishedIso = currentNowIso();
   if (failedCount > 0) {
@@ -462,5 +634,6 @@ export async function runMonitorTick(
     skippedLeaseContentionCount,
     failedCount,
     intentsClaimedCount,
+    outboxSummary,
   };
 }

@@ -1,4 +1,4 @@
-import type { RiskEvaluation, RiskLevel } from '../types';
+import type { AlertKind, RiskEvaluation, RiskLevel } from '../types';
 
 export interface ExplanationContext {
   trainANumber: string;
@@ -34,7 +34,11 @@ function computeDelayMinutes(scheduledIso?: string, actualIso?: string): number 
   return Math.round((a - s) / 60_000);
 }
 
-function actionLine(level: RiskLevel, aAlreadyArrived: boolean): TemplatedExplanation {
+function actionLine(
+  level: RiskLevel,
+  aAlreadyArrived: boolean,
+  missedCertainty?: RiskEvaluation['missedCertainty']
+): TemplatedExplanation {
   switch (level) {
     case 'SAFE':
       return {
@@ -62,9 +66,15 @@ function actionLine(level: RiskLevel, aAlreadyArrived: boolean): TemplatedExplan
             hinglish: 'Aapke transfer samay ke saath connection mushkil hai. Abhi alternative trains dekhein.',
           };
     case 'MISSED':
+      if (missedCertainty === 'ESTIMATED') {
+        return {
+          en: 'Your connection may have been missed. Arrival is not yet observed while connecting train appears to have departed; verify at the station and check alternatives.',
+          hinglish: 'Aapki connecting train shayad chhoot gayi hai. Arrival abhi confirm nahi hua hai jabki agli train nikal chuki dikhti hai; station par check karein aur alternatives dekhein.',
+        };
+      }
       return {
-        en: 'Connecting train has already departed after your arrival. Check alternative trains.',
-        hinglish: 'Aapke pahunchne se pehle connecting train nikal chuki hai. Alternative trains dekhein.',
+        en: 'Your connecting train had already departed before your incoming train arrived. Check alternative trains.',
+        hinglish: 'Aapki incoming train pahunchne se pehle connecting train nikal chuki thi. Alternative trains check karein.',
       };
     case 'UNKNOWN':
       return {
@@ -212,11 +222,271 @@ export function buildExplanation(ctx: ExplanationContext): TemplatedExplanation 
 
   const availText =
     ev.availableMinutes !== undefined ? formatMinutesAndSeconds(ev.availableMinutes) : 'unknown';
+
+  // Confirmed MISSED: exact positive missed-by chronology (B departed BEFORE A arrived)
+  if (ev.level === 'MISSED' && ev.missedCertainty !== 'ESTIMATED') {
+    const etaMs = ev.etaA ? Date.parse(ev.etaA.at) : Number.NaN;
+    const etdMs = ev.etdB ? Date.parse(ev.etdB.at) : Number.NaN;
+    const arrHm = formatIstHm(ev.etaA?.at);
+    const depHm = formatIstHm(ev.etdB?.at);
+    if (!Number.isNaN(etaMs) && !Number.isNaN(etdMs) && etaMs > etdMs) {
+      const missedByText = formatMinutesAndSeconds((etaMs - etdMs) / 60_000);
+      return {
+        en: `[${ev.dataLabel}] Your connecting train ${trainBNumber} departed ${interchangeStation} at ${depHm}, ${missedByText} before your incoming train ${trainANumber} arrived at ${arrHm}. Check alternative trains.`,
+        hinglish: `[${ev.dataLabel}] Aapki connecting train ${trainBNumber} ${interchangeStation} se ${depHm} par nikal chuki thi. Aapki incoming train ${trainANumber} uske ${missedByText} baad ${arrHm} par pahunchi. Ab alternative trains check karein.`,
+      };
+    }
+    const tailMissed = actionLine('MISSED', false, 'CONFIRMED');
+    return {
+      en: `[${ev.dataLabel}] ${tailMissed.en}`,
+      hinglish: `[${ev.dataLabel}] ${tailMissed.hinglish}`,
+    };
+  }
+
+  // Estimated MISSED: cautious wording without claiming negative "You have -X min"
+  if (ev.level === 'MISSED' && ev.missedCertainty === 'ESTIMATED') {
+    const etaMs = ev.etaA ? Date.parse(ev.etaA.at) : Number.NaN;
+    const etdMs = ev.etdB ? Date.parse(ev.etdB.at) : Number.NaN;
+    const arrHm = formatIstHm(ev.etaA?.at);
+    const depHm = formatIstHm(ev.etdB?.at);
+    const gapLateText =
+      !Number.isNaN(etaMs) && !Number.isNaN(etdMs) && etaMs > etdMs
+        ? ` (${formatMinutesAndSeconds((etaMs - etdMs) / 60_000)} later)`
+        : '';
+    const tailEst = actionLine('MISSED', false, 'ESTIMATED');
+    return {
+      en: `[${ev.dataLabel}] ${trainBNumber} departed ${interchangeStation} at ${depHm}; ${trainANumber} is expected around ${arrHm}${gapLateText}. ${tailEst.en}`,
+      hinglish: `[${ev.dataLabel}] ${trainBNumber} ${interchangeStation} se ${depHm} par nikal chuki hai; ${trainANumber} lagbhag ${arrHm}${gapLateText} par pahunchne ki ummeed hai. ${tailEst.hinglish}`,
+    };
+  }
+
+  // Pre-arrival or CRITICAL with negative raw gap: never claim "You have -4 min"
+  if (ev.availableMinutes !== undefined && ev.availableMinutes < 0) {
+    const shortBy = formatMinutesAndSeconds(Math.abs(ev.availableMinutes));
+    const arrHm = formatIstHm(ev.etaA?.at);
+    const depHm = formatIstHm(ev.etdB?.at);
+    const tailNeg = actionLine(ev.level, ev.etaA?.provenance === 'observed', ev.missedCertainty);
+    return {
+      en: `[${ev.dataLabel}] ${trainBNumber} is expected to depart ${interchangeStation} at ${depHm}, ${shortBy} before ${trainANumber} arrives at ${arrHm} (you need ${requiredTransferMinutes} min). ${tailNeg.en}`,
+      hinglish: `[${ev.dataLabel}] ${trainBNumber} ${interchangeStation} se ${depHm} par nikalne ki ummeed hai, jo ${trainANumber} ke ${arrHm} arrival se ${shortBy} pehle hai (aapko ${requiredTransferMinutes} min chahiye). ${tailNeg.hinglish}`,
+    };
+  }
+
   const aArrived = ev.etaA?.provenance === 'observed' && ev.etdB?.provenance !== 'observed';
-  const tail = actionLine(ev.level, aArrived);
+  const tail = actionLine(ev.level, aArrived, ev.missedCertainty);
 
   return {
     en: `[${ev.dataLabel}] ${legAEn} ${legBEn} You have ${availText}; you need ${requiredTransferMinutes} min. ${tail.en}`,
     hinglish: `[${ev.dataLabel}] ${legAHi} ${legBHi} Aapke paas ${availText} hain; aapko ${requiredTransferMinutes} min chahiye. ${tail.hinglish}`,
   };
+}
+
+/**
+ * Deterministic policy-aware notification copy generator (English & Hinglish).
+ * Never presents MISSED_ESTIMATED as confirmed and never claims the passenger boarded on recovery.
+ */
+export function buildPolicyNotificationText(
+  ctx: ExplanationContext & { alertKind: AlertKind; reminderNumber?: number }
+): TemplatedExplanation {
+  const { evaluation: ev, trainANumber, trainBNumber, interchangeStation, alertKind } = ctx;
+
+  if (alertKind === 'RECOVERY') {
+    return {
+      en: `[${ev.dataLabel}] Confirmed connection update at ${interchangeStation}: risk between ${trainANumber} and ${trainBNumber} has recovered to SAFE. Continue monitoring platform announcements until departure.`,
+      hinglish: `[${ev.dataLabel}] ${interchangeStation} par confirmed update: ${trainANumber} aur ${trainBNumber} ka connection ab SAFE zone mein aa gaya hai. Departure tak platform announcements par dhyaan rakhein.`,
+    };
+  }
+
+  if (alertKind === 'ESTIMATED_MISSED_CLEARED') {
+    return {
+      en: `[${ev.dataLabel}] Earlier estimated missed status for ${trainANumber} -> ${trainBNumber} at ${interchangeStation} has been cleared by newer updates (transfer outcome not assumed). Check your current station timing.`,
+      hinglish: `[${ev.dataLabel}] ${interchangeStation} par ${trainANumber} -> ${trainBNumber} ke liye pehle wala estimated missed alert naye updates se clear ho gaya hai. Station par apna current timing aur platform check karein.`,
+    };
+  }
+
+  if (alertKind === 'UNKNOWN_NOTICE') {
+    return {
+      en: `[${ev.dataLabel}] Connection status between ${trainANumber} and ${trainBNumber} at ${interchangeStation} is temporarily UNKNOWN due to incomplete or stale railway data. Do not assume it is safe.`,
+      hinglish: `[${ev.dataLabel}] ${interchangeStation} par ${trainANumber} aur ${trainBNumber} ke connection ki sthiti abhi UNKNOWN hai kyunki live railway data adhura ya purana hai. Isse safe na maanein.`,
+    };
+  }
+
+  if (alertKind === 'REMINDER') {
+    const base = buildExplanation(ctx);
+    const nLabel = ctx.reminderNumber ? ` #${ctx.reminderNumber}` : '';
+    return {
+      en: `[REMINDER${nLabel}] ${base.en}`,
+      hinglish: `[REMINDER${nLabel}] ${base.hinglish}`,
+    };
+  }
+
+  return buildExplanation(ctx);
+}
+
+function formatProvenanceEventLine(
+  kind: 'arrival' | 'departure',
+  trainNumber: string,
+  point: RiskEvaluation['etaA'],
+  scheduledIso: string | undefined,
+  lang: 'en' | 'hinglish'
+): string {
+  const nounEn = kind === 'arrival' ? 'Arrival' : 'Departure';
+  const nounHi = kind === 'arrival' ? 'Arrival' : 'Departure';
+
+  if (!point) {
+    if (scheduledIso) {
+      const hm = formatIstHm(scheduledIso);
+      return lang === 'hinglish'
+        ? `Scheduled ${nounHi} (${trainNumber}): ${hm} IST (no live tracking)`
+        : `Scheduled ${nounEn} (${trainNumber}): ${hm} IST (no live tracking)`;
+    }
+    return lang === 'hinglish'
+      ? `${nounHi} (${trainNumber}): unavailable`
+      : `${nounEn} (${trainNumber}): unavailable`;
+  }
+
+  const hm = formatIstHm(point.at);
+  switch (point.provenance) {
+    case 'observed':
+      return `Actual ${lang === 'hinglish' ? nounHi : nounEn} (${trainNumber}): ${hm} IST (observed)`;
+    case 'predicted':
+      return `Expected ${lang === 'hinglish' ? nounHi : nounEn} (${trainNumber}): ${hm} IST (predicted)`;
+    case 'derived':
+      return `Estimated ${lang === 'hinglish' ? nounHi : nounEn} (${trainNumber}): ${hm} IST (derived)`;
+    case 'scheduled':
+      return `Scheduled ${lang === 'hinglish' ? nounHi : nounEn} (${trainNumber}): ${hm} IST (no live tracking)`;
+  }
+}
+
+function formatFreshnessSummary(ev: RiskEvaluation, lang: 'en' | 'hinglish'): string {
+  const updatedA = ev.sourceUpdatedAtA ? formatIstHm(ev.sourceUpdatedAtA) : 'unknown';
+  const updatedB = ev.sourceUpdatedAtB ? formatIstHm(ev.sourceUpdatedAtB) : 'unknown';
+  const ages = [ev.ageMinutesA, ev.ageMinutesB]
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    .map((v) => `${Math.max(0, Math.round(v))} min`);
+  if (lang === 'hinglish') {
+    const ageText = ages.length > 0 ? ` (${ages.join('/')} pehle)` : '';
+    return `Freshness: A ${updatedA}, B ${updatedB} IST${ageText}`;
+  }
+  const ageText = ages.length > 0 ? ` (${ages.join('/')} ago)` : '';
+  return `Freshness: A ${updatedA}, B ${updatedB} IST${ageText}`;
+}
+
+/**
+ * Rich, bounded, deterministic Telegram notification formatter (English & Hinglish).
+ * Uses provenance-accurate event labels, never shows negative available time for missed
+ * connections, includes both train numbers, station, transfer times, risk level, freshness,
+ * and LIVE/RECORDED/SIMULATED label. Never includes secrets or chat IDs.
+ */
+export function formatTelegramAlertText(
+  ctx: ExplanationContext & {
+    alertKind: AlertKind;
+    language?: 'en' | 'hinglish';
+    reminderNumber?: number;
+  }
+): string {
+  const lang = ctx.language ?? 'en';
+  const ev = ctx.evaluation;
+  const policyCopy = buildPolicyNotificationText(ctx);
+  const bodyAction = lang === 'hinglish' ? policyCopy.hinglish : policyCopy.en;
+
+  const lineA = formatProvenanceEventLine(
+    'arrival',
+    ctx.trainANumber,
+    ev.etaA,
+    ev.scheduledArrivalA,
+    lang
+  );
+  const lineB = formatProvenanceEventLine(
+    'departure',
+    ctx.trainBNumber,
+    ev.etdB,
+    ev.scheduledDepartureB,
+    lang
+  );
+
+  let transferLine: string;
+  const etaMs = ev.etaA ? Date.parse(ev.etaA.at) : Number.NaN;
+  const etdMs = ev.etdB ? Date.parse(ev.etdB.at) : Number.NaN;
+
+  if (ev.level === 'MISSED' && !Number.isNaN(etaMs) && !Number.isNaN(etdMs) && etaMs > etdMs) {
+    const missedText = formatMinutesAndSeconds((etaMs - etdMs) / 60_000);
+    if (ev.missedCertainty === 'ESTIMATED') {
+      transferLine =
+        lang === 'hinglish'
+          ? `Estimated missed by: ${missedText} | Required: ${ctx.requiredTransferMinutes} min`
+          : `Estimated Missed by: ${missedText} | Required: ${ctx.requiredTransferMinutes} min`;
+    } else {
+      transferLine = `Missed by: ${missedText} | Required: ${ctx.requiredTransferMinutes} min`;
+    }
+  } else if (
+    ev.transferState === 'ARRIVED_PROGRESS_UNKNOWN' &&
+    ev.timeUntilDepartureMinutes !== undefined
+  ) {
+    const remStr =
+      ev.timeUntilDepartureMinutes >= 0
+        ? `${formatMinutesAndSeconds(ev.timeUntilDepartureMinutes)} left before departure`
+        : `Departure overdue by ${formatMinutesAndSeconds(Math.abs(ev.timeUntilDepartureMinutes))}`;
+    const gapStr =
+      ev.availableMinutes !== undefined && ev.availableMinutes >= 0
+        ? ` (original gap ${formatMinutesAndSeconds(ev.availableMinutes)})`
+        : '';
+    transferLine =
+      lang === 'hinglish'
+        ? `Remaining: ${remStr}${gapStr} | Required: ${ctx.requiredTransferMinutes} min`
+        : `Remaining Time: ${remStr}${gapStr} | Required: ${ctx.requiredTransferMinutes} min`;
+  } else if (ev.availableMinutes !== undefined && ev.availableMinutes < 0) {
+    const shortStr = formatMinutesAndSeconds(Math.abs(ev.availableMinutes));
+    transferLine =
+      lang === 'hinglish'
+        ? `Transfer gap: 0 min (${shortStr} late) | Required: ${ctx.requiredTransferMinutes} min`
+        : `Transfer Gap: 0 min (arrives ${shortStr} after departure) | Required: ${ctx.requiredTransferMinutes} min`;
+  } else {
+    const availStr =
+      ev.availableMinutes !== undefined ? formatMinutesAndSeconds(ev.availableMinutes) : 'unknown';
+    transferLine =
+      lang === 'hinglish'
+        ? `Available: ${availStr} | Required: ${ctx.requiredTransferMinutes} min`
+        : `Available Transfer: ${availStr} | Required: ${ctx.requiredTransferMinutes} min`;
+  }
+
+  const riskBadge =
+    ev.level === 'MISSED' && ev.missedCertainty
+      ? `${ev.level} (${ev.missedCertainty})`
+      : ev.level;
+
+  const header =
+    ctx.alertKind === 'RECOVERY'
+      ? `FOG MODE RECOVERY [${ev.dataLabel}]`
+      : ctx.alertKind === 'REMINDER'
+        ? `FOG MODE REMINDER #${ctx.reminderNumber ?? 1} [${ev.dataLabel}]`
+        : `FOG MODE ALERT: ${riskBadge} [${ev.dataLabel}]`;
+
+  const freshness = formatFreshnessSummary(ev, lang);
+
+  if (lang === 'hinglish') {
+    return [
+      header,
+      `Trains: ${ctx.trainANumber} -> ${ctx.trainBNumber} @ ${ctx.interchangeStation}`,
+      lineA,
+      lineB,
+      transferLine,
+      `Risk: ${riskBadge}`,
+      freshness,
+      '',
+      bodyAction,
+    ].join('\n');
+  }
+
+  return [
+    header,
+    `Trains: ${ctx.trainANumber} -> ${ctx.trainBNumber} @ ${ctx.interchangeStation}`,
+    lineA,
+    lineB,
+    transferLine,
+    `Risk Level: ${riskBadge}`,
+    freshness,
+    '',
+    bodyAction,
+  ].join('\n');
 }

@@ -51,6 +51,15 @@ Parameters:
     NoEcho: true
     Default: ''
     Description: Production-only API key injected securely at deploy time via SSM/Secrets Manager (never hardcoded)
+  TelegramBotUsername:
+    Type: String
+    Default: FogModeAlertsBot
+    Description: Telegram bot username without @ used for deep links
+  TelegramBotToken:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: Optional Telegram bot token injected securely at deploy time via SSM/Secrets Manager (never hardcoded)
 
 Globals:
   Function:
@@ -71,6 +80,8 @@ Globals:
         SQS_ENDPOINT: !Ref SqsEndpoint
         SQS_QUEUE_URL: !Ref FogMonitorQueue
         RAILRADAR_RESET_DAY: !Ref RailRadarResetDay
+        TELEGRAM_BOT_USERNAME: !Ref TelegramBotUsername
+        TELEGRAM_BOT_TOKEN: !Ref TelegramBotToken
         AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
 
 Resources:
@@ -137,8 +148,10 @@ Resources:
             - Effect: Allow
               Action:
                 - dynamodb:ConditionCheckItem
+                - dynamodb:Query
               Resource:
                 - !GetAtt FogModeTable.Arn
+                - !Sub '${FogModeTable.Arn}/index/GSI1'
             - Effect: Allow
               Action:
                 - sqs:GetQueueAttributes
@@ -154,6 +167,26 @@ Resources:
           Properties:
             Path: /journeys/{id}/risk
             Method: get
+        AcknowledgeJourney:
+          Type: Api
+          Properties:
+            Path: /journeys/{id}/acknowledge
+            Method: post
+        StopJourney:
+          Type: Api
+          Properties:
+            Path: /journeys/{id}/stop
+            Method: post
+        ListJourneyNotifications:
+          Type: Api
+          Properties:
+            Path: /journeys/{id}/notifications
+            Method: get
+        CreateTelegramLink:
+          Type: Api
+          Properties:
+            Path: /journeys/{id}/telegram/link
+            Method: post
         GetHealth:
           Type: Api
           Properties:
@@ -180,8 +213,10 @@ Resources:
             - Effect: Allow
               Action:
                 - dynamodb:ConditionCheckItem
+                - dynamodb:Query
               Resource:
                 - !GetAtt FogModeTable.Arn
+                - !Sub '${FogModeTable.Arn}/index/GSI1'
       Events:
         MonitorTickSQS:
           Type: SQS

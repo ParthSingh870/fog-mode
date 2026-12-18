@@ -49,10 +49,14 @@ Notes:
 {
   "journeyId": "jrn_01...",
   "token": "raw_secret_token_shown_once",
-  "telegramDeepLink": "https://t.me/<bot>?start=jrn_01...",
-  "journey": { "...": "Journey public summary" }
+  "telegramDeepLink": "https://t.me/FogModeAlertsBot?start=<15m_single_use_binding_code>",
+  "telegramLinkExpiresAt": "2026-12-17T11:45:00.000Z",
+  "journey": {
+    "telegramLinked": false
+  }
 }
 ```
+> `telegramDeepLink` uses a cryptographically random, single-use binding code (`sha256` stored only, 15-minute expiry) and **never** includes the secret journey `token`.
 
 ---
 
@@ -168,39 +172,115 @@ Return validated alternative trains departing the interchange toward `destinatio
 
 ---
 
-### 6. `POST /journeys/:id/acknowledge` (token required)
-Record passenger acknowledgment ("Got it"). Suppresses duplicate alerts at or below `ackedLevel`, but **never** closes the journey.
+### 6. `POST /journeys/:id/acknowledge` (Protected — Phase 4A)
+Record passenger acknowledgment ("Got it") in separate DynamoDB item `SK = ACK`. Requires `Authorization: Bearer <token>` or `X-Journey-Token: <token>` header (query-string `?token=` is rejected with `401`). Suppresses eligible equal/lower alerts and reminders for the episode, but **never** stops monitoring, marks transfer complete, or suppresses `MISSED_CONFIRMED`.
 
-**Request body (optional):**
+**Request body (optional when an active alert >= `WATCH` exists):**
 ```json
 {
-  "level": "CRITICAL"
+  "level": "CRITICAL",
+  "episodeId": "ep_1",
+  "notificationKey": "ESCALATION:ep_1:CRITICAL:3"
 }
 ```
+- Returns `400 INVALID_ACTION` for unknown `notificationKey`, unknown `episodeId`, or attempting to escalate acknowledgement above observed alerts/risk.
 
 **Response (`200 OK`):**
 ```json
 {
   "journeyId": "jrn_01...",
-  "ackedLevel": "CRITICAL",
-  "ackedAt": "2026-12-10T17:12:00+05:30",
-  "status": "ACTIVE"
+  "ack": {
+    "journeyId": "jrn_01...",
+    "ackedLevel": "CRITICAL",
+    "ackedEpisodeId": "ep_1",
+    "ackedNotificationKey": "ESCALATION:ep_1:CRITICAL:3",
+    "ackedAt": "2026-12-17T17:04:00+05:30",
+    "ackVersion": 1,
+    "updatedAt": "2026-12-17T17:04:00+05:30"
+  },
+  "updated": true,
+  "note": "Acknowledgement recorded in SK=ACK. Transfer completion is not assumed and monitoring continues."
 }
 ```
 
 ---
 
-### 7. `POST /journeys/:id/stop` (token required)
-Explicitly stop monitoring the journey.
+### 7. `POST /journeys/:id/stop` (Protected — Phase 4A)
+Explicitly and idempotently stop monitoring the journey (`status = STOPPED_BY_USER`, removing `GSI1` keys; preserves existing terminal statuses such as `RESOLVED_MISSED_CONFIRMED` or `COMPLETED_OUTCOME_UNKNOWN`). Requires `Authorization: Bearer <token>` or `X-Journey-Token: <token>` header.
 
 **Response (`200 OK`):**
 ```json
 {
   "journeyId": "jrn_01...",
-  "status": "STOPPED",
-  "stoppedAt": "2026-12-10T17:15:00+05:30"
+  "status": "STOPPED_BY_USER",
+  "updatedAt": "2026-12-17T17:15:00+05:30",
+  "stopped": true
 }
 ```
+
+---
+
+### 7b. `GET /journeys/:id/notifications` (Protected — Phase 4A)
+Paginated, redacted notification history and Phase 4A dashboard deliveries (`limit` 1..50, default 20; optional `cursor`). Requires `Authorization: Bearer <token>` or `X-Journey-Token: <token>` header. Strips `claimToken`, `tokenHash`, and internal secrets.
+
+**Response (`200 OK`):**
+```json
+{
+  "journeyId": "jrn_01...",
+  "status": "ACTIVE",
+  "ack": null,
+  "notifications": [
+    {
+      "notificationKey": "ESCALATION:ep_1:CRITICAL:3",
+      "episode": "ep_1",
+      "level": "CRITICAL",
+      "alertKind": "ESCALATION",
+      "status": "SENT",
+      "channel": "DASHBOARD",
+      "messageText": "...",
+      "createdAt": "2026-12-17T17:03:00+05:30",
+      "sentAt": "2026-12-17T11:33:01.000Z",
+      "deliveredAt": "2026-12-17T11:33:01.000Z",
+      "retryCount": 0
+    }
+  ],
+  "dashboardNotifications": [
+    {
+      "journeyId": "jrn_01...",
+      "notificationKey": "ESCALATION:ep_1:CRITICAL:3",
+      "episode": "ep_1",
+      "level": "CRITICAL",
+      "alertKind": "ESCALATION",
+      "messageText": "...",
+      "availableAt": "2026-12-17T11:33:01.000Z",
+      "channel": "DASHBOARD",
+      "externalDeliveryStatus": "NOT_APPLICABLE_PHASE_4A"
+    }
+  ]
+}
+```
+
+---
+
+### 7c. `POST /journeys/:id/telegram/link` (Protected — Phase 4B)
+Generate a fresh 15-minute, cryptographically random, single-use Telegram deep link for an `ACTIVE` journey. Requires `Authorization: Bearer <token>` or `X-Journey-Token: <token>` header. Returns `400` if the journey is no longer `ACTIVE`. Never exposes journey tokens or `telegramChatId`.
+
+**Response (`200 OK`):**
+```json
+{
+  "journeyId": "jrn_01...",
+  "telegramDeepLink": "https://t.me/FogModeAlertsBot?start=<binding_code>",
+  "expiresAt": "2026-12-17T11:45:00.000Z",
+  "expiresInSeconds": 900
+}
+```
+
+**Supported Telegram Bot Commands (`@FogModeAlertsBot`):**
+- `/start <binding_code>` — atomically validates & consumes the single-use hashed binding code (15m TTL) and links the chat to the journey.
+- `/status` — lists linked active/recent journeys for the chat with risk levels and data labels (`LIVE | RECORDED | SIMULATED`).
+- `/stop` or `/stop <journeyId>` — stops monitoring the owned active journey (`STOPPED_BY_USER`), prompting for `<journeyId>` if multiple active journeys exist.
+- `/help` — lists available commands.
+- Inline `"Got it"` (`ack:<journeyId>:<episode>:<level>`) — verifies chat ownership, records `SK = ACK` via `acknowledgeJourney`, suppresses equal/lower repeats & CRITICAL reminders while keeping higher-severity alerts (`MISSED_CONFIRMED`) active.
 
 ---
 

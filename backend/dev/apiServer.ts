@@ -11,9 +11,12 @@ const server = createServer(async (req, res) => {
   const body = chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : null;
   const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
 
+  const queryStringParameters = Object.fromEntries(url.searchParams.entries());
   const event: ApiGatewayEventLike = {
     httpMethod: req.method ?? 'GET',
     path: url.pathname,
+    queryStringParameters:
+      Object.keys(queryStringParameters).length > 0 ? queryStringParameters : null,
     headers: Object.fromEntries(
       Object.entries(req.headers).map(([k, v]) => [k, Array.isArray(v) ? v.join(',') : v])
     ),

@@ -6,6 +6,8 @@ import { runMonitorTick, type MonitorTickDeps } from '../services/monitorService
 import { ClaimedIntentSink } from '../services/notificationSink';
 import { resolveSnapshotProvider } from '../services/providerFactory';
 import { SnapshotCoordinator } from '../services/snapshotProviders';
+import { HttpTelegramClient } from '../services/telegramClient';
+import { loadTelegramConfig } from '../services/telegramConfig';
 
 export interface SqsRecordLike {
   messageId: string;
@@ -62,10 +64,12 @@ async function buildDefaultRuntimeTickDeps(): Promise<MonitorTickDeps> {
     defaultMode: profile === 'prod' ? 'live' : 'recorded',
   });
 
+  const tgConfig = loadTelegramConfig();
   return {
     repos,
     coordinator: new SnapshotCoordinator(repos.snapshots, provider),
     notificationSink: new ClaimedIntentSink(repos.notifications),
+    telegramClient: tgConfig.enabled ? new HttpTelegramClient(tgConfig) : undefined,
     evaluationMode: provider.label === 'RECORDED' ? 'retrospective' : 'live',
   };
 }

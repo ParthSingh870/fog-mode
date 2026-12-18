@@ -134,12 +134,27 @@ function buildUnknown(
   };
 }
 
+function withSourceUpdatedAt(
+  evaluation: RiskEvaluation,
+  input: EvaluateInput
+): RiskEvaluation {
+  return {
+    ...evaluation,
+    sourceUpdatedAtA: input.trainA.sourceUpdatedAt,
+    sourceUpdatedAtB: input.trainB.sourceUpdatedAt,
+  };
+}
+
 /**
  * Pure, deterministic risk evaluator for a two-train connection at `interchangeStation`.
  * Preserves second-level precision (never rounds before classification).
  * Missing, stale, or scheduled-only information never yields SAFE.
  */
 export function evaluate(input: EvaluateInput): RiskEvaluation {
+  return withSourceUpdatedAt(evaluateCore(input), input);
+}
+
+function evaluateCore(input: EvaluateInput): RiskEvaluation {
   const mode = input.mode ?? 'live';
   const dataLabel = resolveDataLabel(input.trainA.label, input.trainB.label);
   const nowMs = parseIsoMs(input.now);
@@ -398,15 +413,18 @@ export function evaluate(input: EvaluateInput): RiskEvaluation {
     reasons.push('PLATFORM_CHANGED');
   }
 
-  // 8. Determine MISSED vs B-departed outcome unknown vs transfer-state-aware risk level
+  // 8. Determine MISSED_CONFIRMED vs MISSED_ESTIMATED vs B-departed outcome unknown vs transfer-state-aware risk level
   const bObservedDeparted = validEtdB.provenance === 'observed';
-  const aArrivalConfirmedOrFreshPredicted =
-    validEtaA.provenance === 'observed' || validEtaA.provenance === 'predicted';
+  const aObservedArrived = validEtaA.provenance === 'observed';
+  const aFreshPredictedOrDerived =
+    validEtaA.provenance === 'predicted' || validEtaA.provenance === 'derived';
 
-  if (bObservedDeparted && aArrivalConfirmedOrFreshPredicted && validEtaAMs > validEtdBMs) {
-    reasons.push('MISSED_OBSERVED');
+  if (bObservedDeparted && (aObservedArrived || aFreshPredictedOrDerived) && validEtaAMs > validEtdBMs) {
+    const missedCertainty = aObservedArrived ? ('CONFIRMED' as const) : ('ESTIMATED' as const);
+    reasons.push(missedCertainty === 'CONFIRMED' ? 'MISSED_CONFIRMED' : 'MISSED_ESTIMATED');
     return {
       level: 'MISSED',
+      missedCertainty,
       transferState: 'CONNECTING_DEPARTED',
       etaA: validEtaA,
       etdB: validEtdB,
