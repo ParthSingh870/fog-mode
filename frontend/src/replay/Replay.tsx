@@ -7,6 +7,7 @@ import { PROFILE_MINUTES, type ProfilePreset, type RiskLevel, type TimePoint } f
 import { formatMinutesAndSeconds } from '../../../shared/engine';
 import type { AssessmentFrame, Passenger, Scenario } from './engine';
 import { playback, start, visibleFrames } from './playback';
+import { Reliability } from './Reliability';
 
 const stories: Record<string, [string, string]> = {
   recovery: ['The connecting train', 'Does the timetable tell the whole story? Follow both trains and compare.'],
@@ -127,6 +128,7 @@ export function Replay({ scenarios }: { scenarios: Scenario[] }) {
     /^\d+$/.test(custom) && Number(custom) >= 1 && Number(custom) <= 240
       ? { profilePreset: 'custom', requiredTransferMinutes: Number(custom) } : null;
   const seek = (index: number) => dispatch({ type: 'seek', index });
+  const frames = passenger && visibleFrames(state, passenger);
 
   useEffect(() => {
     if (!playing) return;
@@ -151,7 +153,7 @@ export function Replay({ scenarios }: { scenarios: Scenario[] }) {
         <div>
           <label htmlFor="rp-profile">Transfer profile</label>
           <select id="rp-profile" value={profile} onChange={e => {
-            dispatch({ type: 'pause' });
+            dispatch({ type: 'profile' });
             setProfile(e.target.value as ProfilePreset);
           }}>
             {(Object.keys(profiles) as (keyof typeof profiles)[]).map(id =>
@@ -162,10 +164,14 @@ export function Replay({ scenarios }: { scenarios: Scenario[] }) {
         {profile === 'custom' && <div>
           <label htmlFor="rp-minutes">Minutes</label>
           <input id="rp-minutes" inputMode="numeric" value={custom} aria-invalid={!passenger}
-            onChange={e => { dispatch({ type: 'pause' }); setCustom(e.target.value); }} />
+            onChange={e => { dispatch({ type: 'profile' }); setCustom(e.target.value); }} />
         </div>}
       </div>
-      <p>{stories[scenario.id]?.[1]}</p>
+      <p>{stories[scenario.id]?.[1]} <a className="rp-jump" href="#rp-lab" onClick={e => {
+        e.preventDefault();
+        document.getElementById('rp-lab')?.focus();
+      }}>Try alert decisions ↓</a></p>
+      <p>Reconstructed from simulated updates. Not recorded live predictions.</p>
       <div className="rp-controls">
         <div className="rp-clock"><span>Replay clock · {date.format(Date.parse(at))}</span>
           <time dateTime={at}>{hm(at)} IST</time></div>
@@ -188,7 +194,10 @@ export function Replay({ scenarios }: { scenarios: Scenario[] }) {
         </div>
       </div>
     </section>
-    {passenger ? <Comparison frames={visibleFrames(state, passenger)} station={scenario.interchangeStation} seek={seek} />
+    {frames ? <>
+      <Comparison frames={frames} station={scenario.interchangeStation} seek={seek} />
+      <Reliability frames={frames} state={state} dispatch={dispatch} />
+    </>
       : <p className="error" role="alert">Enter a whole transfer time from 1 to 240 minutes to compare.</p>}
   </div>;
 }

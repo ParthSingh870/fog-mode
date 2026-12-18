@@ -1,4 +1,16 @@
 .replay { display: grid; gap: 20px; font-size: 15px; }
+.rp-jump { color: var(--teal); font-weight: 750; text-decoration: underline; }
+#rp-lab { scroll-margin-top: 20px; }
+.rp-lab { overflow-wrap: anywhere; line-height: 1.55; }
+.rp-lab > p, .rp-lab .rp-reason, .rp-lab h3 { margin-top: 12px; }
+.rp-lab-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+.rp-lab-actions button { justify-content: center; flex: 1 1 130px; font-size: 14px; padding: 0 5px; }
+.rp-lab-actions button:disabled { cursor: not-allowed; }
+.rp-preview { white-space: pre-line; margin-top: 16px; padding: 16px; background: #edf3fa; border-radius: 12px; }
+.rp-preview p { margin-top: 10px; }
+.rp-lab ol { margin-top: 10px; }
+.rp-lab li button { text-align: left; width: 100%; padding: 12px; border-top: 1px solid var(--line); }
+.rp-lab li button:is(:hover,[aria-current]) { background: #eff8f6; }
 .replay > *, .rp-fields > *, .rp-controls > * { min-width: 0; }
 .rp-heading, .rp-heading span, .rp-card h2, .rp-buttons, .rp-reset, .rp-train, .rp-risk {
   display: flex; align-items: center; gap: 9px;
