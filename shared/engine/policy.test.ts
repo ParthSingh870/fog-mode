@@ -724,6 +724,7 @@ describe('shared/engine decide() (Phase 4A pure alert policy)', () => {
       etdB: '2026-12-17T18:00:00+05:30',
     });
     expect(atDeadline.closeStatus).toBe('COMPLETED_OUTCOME_UNKNOWN');
+    expect(atDeadline.nextState.episodeActive).toBe(false);
     expect(atDeadline.shouldNotify).toBe(false);
     expect(POLICY_CONFIG.maxMonitoringWindowAfterDepartureMinutes).toBe(180);
   });

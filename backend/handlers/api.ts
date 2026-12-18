@@ -1,5 +1,6 @@
 import { GetQueueAttributesCommand, SQSClient } from '@aws-sdk/client-sqs';
 import { ZodError } from 'zod';
+import type { DataLabel } from '../../shared/types';
 import { createDynamoClients } from '../repositories/dynamoClient';
 import { createDynamoRepos } from '../repositories/dynamoRepo';
 import { createInMemoryRepos, type RepoBundle } from '../repositories/inMemoryRepo';
@@ -14,7 +15,9 @@ import {
   acknowledgeJourney,
   createJourney,
   createTelegramBindingLink,
+  getJourneyHistory,
   getJourneyRisk,
+  getJourneySummary,
   listJourneyNotifications,
   stopJourney,
 } from '../services/journeyService';
@@ -83,13 +86,31 @@ export interface ApiHandlerDeps {
   repos: RepoBundle;
   storageMode?: 'in-memory' | 'dynamodb';
   nowIso?: () => string;
+  resolveNowIsoForJourney?: (journeyId: string) => string | undefined;
+  resolveReposForJourney?: (journeyId: string) => RepoBundle | undefined;
   allowLocalRecordedFallback?: boolean;
   allowSimulatedFallback?: boolean;
   privateSamplesDir?: string;
+  defaultDataMode?: DataLabel;
+  strictDataMode?: DataLabel;
+  mockTelegramLink?: boolean;
   getQueueDepth?: () => Promise<number | undefined>;
 }
 
 export function createApiHandler(deps: ApiHandlerDeps) {
+  const isMockTelegramEnabled = (): boolean => {
+    const profile = (process.env.FOGMODE_PROFILE ?? 'demo').trim().toLowerCase();
+    if (profile === 'prod') return false;
+    if (deps.mockTelegramLink !== undefined) return deps.mockTelegramLink;
+    return (process.env.FOGMODE_MOCK_TELEGRAM ?? '').trim().toLowerCase() === 'true';
+  };
+
+  const nowIsoForJourney = (journeyId: string): string | undefined =>
+    deps.resolveNowIsoForJourney?.(journeyId) ?? deps.nowIso?.();
+
+  const reposForJourney = (journeyId: string): RepoBundle =>
+    deps.resolveReposForJourney?.(journeyId) ?? deps.repos;
+
   return async function handleApiRequest(
     event: ApiGatewayEventLike
   ): Promise<ApiGatewayResult> {
@@ -145,8 +166,46 @@ export function createApiHandler(deps: ApiHandlerDeps) {
         const body = parseBody(event);
         const created = await createJourney(body, deps.repos, {
           nowIso: deps.nowIso?.(),
+          defaultDataMode: deps.defaultDataMode,
+          strictDataMode: deps.strictDataMode,
+          mockMode: isMockTelegramEnabled(),
+          profile: process.env.FOGMODE_PROFILE,
         });
         return json(201, created);
+      }
+
+      const summaryMatch = /^\/journeys\/([^/]+)$/.exec(reqPath);
+      if (method === 'GET' && summaryMatch) {
+        const journeyId = decodeURIComponent(
+          event.pathParameters?.id ?? summaryMatch[1] ?? ''
+        );
+        const result = await getJourneySummary(journeyId, reposForJourney(journeyId), {
+          nowIso: nowIsoForJourney(journeyId),
+          allowLocalRecordedFallback: deps.allowLocalRecordedFallback,
+          privateSamplesDir: deps.privateSamplesDir,
+          profile: process.env.FOGMODE_PROFILE,
+        });
+        return json(200, result);
+      }
+
+      const historyMatch = /^\/journeys\/([^/]+)\/history$/.exec(reqPath);
+      if (method === 'GET' && historyMatch) {
+        const journeyId = decodeURIComponent(
+          event.pathParameters?.id ?? historyMatch[1] ?? ''
+        );
+        const rawLimit = event.queryStringParameters?.limit;
+        let parsedLimit: number | undefined;
+        if (rawLimit !== undefined) {
+          parsedLimit = Number(rawLimit);
+          if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+            throw new InvalidJourneyActionError('limit must be an integer between 1 and 100');
+          }
+        }
+        const result = await getJourneyHistory(journeyId, reposForJourney(journeyId), {
+          nowIso: nowIsoForJourney(journeyId),
+          limit: parsedLimit,
+        });
+        return json(200, result);
       }
 
       const riskMatch = /^\/journeys\/([^/]+)\/risk$/.exec(reqPath);
@@ -154,8 +213,8 @@ export function createApiHandler(deps: ApiHandlerDeps) {
         const journeyId = decodeURIComponent(
           event.pathParameters?.id ?? riskMatch[1] ?? ''
         );
-        const result = await getJourneyRisk(journeyId, deps.repos, {
-          nowIso: deps.nowIso?.(),
+        const result = await getJourneyRisk(journeyId, reposForJourney(journeyId), {
+          nowIso: nowIsoForJourney(journeyId),
           allowLocalRecordedFallback: deps.allowLocalRecordedFallback,
           allowSimulatedFallback: deps.allowSimulatedFallback,
           privateSamplesDir: deps.privateSamplesDir,
@@ -177,7 +236,7 @@ export function createApiHandler(deps: ApiHandlerDeps) {
         );
         const body = parseBody(event);
         const res = await acknowledgeJourney(journey, body, deps.repos, {
-          nowIso: deps.nowIso?.(),
+          nowIso: nowIsoForJourney(journeyId),
         });
         return json(200, res);
       }
@@ -194,7 +253,7 @@ export function createApiHandler(deps: ApiHandlerDeps) {
           (id) => new JourneyNotFoundError(id)
         );
         const res = await stopJourney(journey, deps.repos, {
-          nowIso: deps.nowIso?.(),
+          nowIso: nowIsoForJourney(journeyId),
         });
         return json(200, res);
       }
@@ -232,7 +291,9 @@ export function createApiHandler(deps: ApiHandlerDeps) {
           (id) => new JourneyNotFoundError(id)
         );
         const res = await createTelegramBindingLink(journey, deps.repos, {
-          nowIso: deps.nowIso?.(),
+          nowIso: nowIsoForJourney(journeyId),
+          mockMode: isMockTelegramEnabled(),
+          profile: process.env.FOGMODE_PROFILE,
         });
         return json(200, res);
       }
