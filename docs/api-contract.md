@@ -1,7 +1,7 @@
 # Fog Mode API Contract
 
-Base URL (local dev): `http://127.0.0.1:3001` (`npm run api:dev`) or `http://127.0.0.1:3000` (`sam local start-api`).
-All handlers share identical Zod schemas and JSON envelopes.
+Base URL (local dev): `http://127.0.0.1:3001` (`npm run dev:stack` or `npm run api:dev`) or `http://127.0.0.1:3000` (`sam local start-api`).
+All handlers share identical Zod schemas, CORS headers (`GET,POST,OPTIONS`, `Content-Type`, `Authorization`, `X-Journey-Token`), and JSON envelopes.
 
 ## Common Conventions
 
@@ -61,7 +61,7 @@ Notes:
 ---
 
 ### 2. `GET /journeys/:id`
-Return current journey state, both train summaries at the interchange (with `label`, `provenance`, `sourceUpdatedAt`, `ageMinutes`), and optional weather context chip.
+Return explicit allowlisted public journey summary: journey details, lifecycle state, `currentRisk` (`evaluation` + `explanation`), and both train summaries at the interchange (`label`, `sourceUpdatedAt`, `ageMinutes`, safe `interchangeCall`). Never exposes `token`, `tokenHash`, `telegramChatId`, binding codes, claim/lease tokens, internal errors, or private ACK/notification message payloads. (Optional weather chip is deferred to Phase 5.)
 
 **Response (`200 OK`):**
 ```json
@@ -76,27 +76,55 @@ Return current journey state, both train summaries at the interchange (with `lab
     "requiredTransferMinutes": 25,
     "profilePreset": "luggage",
     "language": "en",
+    "dataMode": "SIMULATED",
     "status": "ACTIVE",
-    "nextCheckAt": "2026-12-10T11:30:00+05:30"
+    "telegramLinked": false,
+    "nextCheckAt": "2026-12-10T11:30:00+05:30",
+    "createdAt": "2026-12-10T11:15:00+05:30",
+    "updatedAt": "2026-12-10T11:15:00+05:30"
+  },
+  "lifecycle": {
+    "status": "ACTIVE",
+    "confirmedLevel": "WATCH",
+    "episodeId": "ep_1",
+    "episodeActive": true,
+    "remindersSentCount": 0
+  },
+  "currentRisk": {
+    "evaluation": {
+      "level": "WATCH",
+      "dataLabel": "SIMULATED",
+      "evaluatedAt": "2026-12-10T11:30:00+05:30",
+      "stale": false
+    },
+    "explanation": {
+      "en": "...",
+      "hinglish": "..."
+    }
   },
   "trainASummary": {
-    "label": "RECORDED",
+    "trainNumber": "12367",
+    "startDate": "2026-12-10",
+    "label": "SIMULATED",
     "sourceUpdatedAt": "2026-12-10T17:27:48+05:30",
     "ageMinutes": 2,
-    "interchangeCall": { "...": "StationCall" }
+    "interchangeCall": {
+      "stationCode": "PNBE",
+      "scheduledArrival": "2026-12-10T16:48:00+05:30",
+      "arrival": { "at": "2026-12-10T17:27:48+05:30", "provenance": "observed" }
+    }
   },
   "trainBSummary": {
-    "label": "RECORDED",
+    "trainNumber": "20801",
+    "startDate": "2026-12-10",
+    "label": "SIMULATED",
     "sourceUpdatedAt": "2026-12-10T18:08:43+05:30",
     "ageMinutes": 1,
-    "interchangeCall": { "...": "StationCall" }
-  },
-  "weather": {
-    "stationCode": "PNBE",
-    "lowVisibility": true,
-    "source": "open-meteo",
-    "provenance": "archived-model",
-    "disclaimer": "Low visibility forecast near Patna Jn. Railway updates may change."
+    "interchangeCall": {
+      "stationCode": "PNBE",
+      "scheduledDeparture": "2026-12-10T17:30:00+05:30",
+      "departure": { "at": "2026-12-10T18:08:43+05:30", "provenance": "predicted" }
+    }
   }
 }
 ```
@@ -133,14 +161,51 @@ Return latest `RiskEvaluation`, naive Train-A-only comparison, and templated exp
 ---
 
 ### 4. `GET /journeys/:id/history`
-Return chronological risk evaluations, policy transitions, and notification records (audit trail).
+Return chronological (`oldest -> newest`) public risk transitions (`history`) and allowlisted notification decision summaries (`notifications`).
+- **Query parameter (`?limit=`):** optional integer clamped to `1..100` (default: `50`). When more than `limit` risk evaluations exist, returns the **latest `limit`** entries ordered chronologically (`oldest -> newest`); `notifications` are similarly capped at up to `100` entries.
+- **Privacy allowlist:** Excludes protected notification `messageText`, `ack` metadata, tokens, `telegramChatId`, `telegramMessageId`, `claimToken`, and internal delivery error details (full notification records remain on token-protected `GET /journeys/:id/notifications`).
 
 **Response (`200 OK`):**
 ```json
 {
   "journeyId": "jrn_01...",
-  "history": [],
-  "notifications": []
+  "status": "ACTIVE",
+  "dataMode": "SIMULATED",
+  "history": [
+    {
+      "evaluatedAt": "2026-12-18T12:15:00+05:30",
+      "level": "WATCH",
+      "missedCertainty": null,
+      "transferState": "BEFORE_ARRIVAL",
+      "connectionGapMinutes": 47,
+      "availableMinutes": 47,
+      "timeUntilDepartureMinutes": 100,
+      "marginMinutes": 22,
+      "totalBufferMinutes": 8.65,
+      "pessimisticMarginMinutes": 13.35,
+      "reasons": ["BOTH_TRAINS_DELAYED", "WATCH_BUFFER_TIGHT"],
+      "dataLabel": "SIMULATED",
+      "stale": false,
+      "decisionReason": "WATCH_TWO_FRESH_CONFIRMATIONS",
+      "alertDecision": "INTENT_TRIGGERED",
+      "notificationIntentStatus": "PERSISTED_CLAIMED",
+      "notified": false
+    }
+  ],
+  "notifications": [
+    {
+      "episode": "ep_1",
+      "level": "WATCH",
+      "alertKind": "ESCALATION",
+      "missedCertainty": null,
+      "reminderNumber": null,
+      "channel": "DASHBOARD",
+      "status": "SENT",
+      "createdAt": "2026-12-18T12:15:00+05:30",
+      "sentAt": "2026-12-18T06:45:01.000Z",
+      "suppressedReason": null
+    }
+  ]
 }
 ```
 
@@ -262,8 +327,9 @@ Paginated, redacted notification history and Phase 4A dashboard deliveries (`lim
 
 ---
 
-### 7c. `POST /journeys/:id/telegram/link` (Protected — Phase 4B)
+### 7c. `POST /journeys/:id/telegram/link` (Protected — Phase 4B / Dev Mock)
 Generate a fresh 15-minute, cryptographically random, single-use Telegram deep link for an `ACTIVE` journey. Requires `Authorization: Bearer <token>` or `X-Journey-Token: <token>` header. Returns `400` if the journey is no longer `ACTIVE`. Never exposes journey tokens or `telegramChatId`.
+In credential-free `dev:stack` (`SIMULATED`) mode, preserves all response fields cleanly and returns `"mock": true` with a nonfunctional placeholder link (`?start=mock_dev_link_not_active`) without writing real binding codes.
 
 **Response (`200 OK`):**
 ```json

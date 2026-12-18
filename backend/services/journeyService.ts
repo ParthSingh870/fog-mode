@@ -133,16 +133,19 @@ const TELEGRAM_BINDING_TTL_SECONDS = 15 * 60;
 export async function createTelegramBindingLink(
   journey: Journey,
   repos: RepoBundle,
-  options: { nowIso?: string; botUsername?: string } = {}
+  options: {
+    nowIso?: string;
+    botUsername?: string;
+    mockMode?: boolean;
+    profile?: string;
+  } = {}
 ): Promise<{
   journeyId: string;
   telegramDeepLink: string;
   expiresAt: string;
   expiresInSeconds: number;
+  mock?: boolean;
 }> {
-  if (!repos.telegram) {
-    throw new InvalidJourneyActionError('Telegram binding repository is unavailable.');
-  }
   if (journey.status !== 'ACTIVE') {
     throw new InvalidJourneyActionError(
       `Cannot link Telegram to a journey with status ${journey.status}.`
@@ -151,6 +154,26 @@ export async function createTelegramBindingLink(
   const nowIso = toIstIso(options.nowIso ?? new Date().toISOString());
   const nowMs = Date.parse(nowIso);
   const expiresAtIso = new Date(nowMs + TELEGRAM_BINDING_TTL_SECONDS * 1000).toISOString();
+  const profile = (options.profile ?? process.env.FOGMODE_PROFILE ?? 'demo').trim().toLowerCase();
+  const cfg = loadTelegramConfig();
+  const botUsername = (options.botUsername ?? cfg.botUsername).replace(/^@/, '');
+
+  if (options.mockMode) {
+    if (profile === 'prod') {
+      throw new InvalidJourneyActionError('Mock Telegram linking is disallowed in prod profile.');
+    }
+    return {
+      journeyId: journey.journeyId,
+      telegramDeepLink: `https://t.me/${botUsername}?start=mock_dev_link_not_active`,
+      expiresAt: expiresAtIso,
+      expiresInSeconds: TELEGRAM_BINDING_TTL_SECONDS,
+      mock: true,
+    };
+  }
+
+  if (!repos.telegram) {
+    throw new InvalidJourneyActionError('Telegram binding repository is unavailable.');
+  }
   const ttlEpochSeconds = Math.floor(nowMs / 1000) + TELEGRAM_BINDING_TTL_SECONDS + 300;
   const rawCode = randomBytes(18).toString('base64url');
   const codeHash = hashToken(rawCode);
@@ -163,8 +186,6 @@ export async function createTelegramBindingLink(
     ttlEpochSeconds,
   });
 
-  const cfg = loadTelegramConfig();
-  const botUsername = (options.botUsername ?? cfg.botUsername).replace(/^@/, '');
   return {
     journeyId: journey.journeyId,
     telegramDeepLink: `https://t.me/${botUsername}?start=${rawCode}`,
@@ -176,15 +197,38 @@ export async function createTelegramBindingLink(
 export async function createJourney(
   rawInput: unknown,
   repos: RepoBundle,
-  options: { nowIso?: string; botUsername?: string } = {}
+  options: {
+    nowIso?: string;
+    botUsername?: string;
+    defaultDataMode?: DataLabel;
+    strictDataMode?: DataLabel;
+    mockMode?: boolean;
+    profile?: string;
+  } = {}
 ): Promise<{
   journeyId: string;
   token: string;
   telegramDeepLink: string;
   telegramLinkExpiresAt?: string;
+  mock?: boolean;
   journey: PublicJourneySummary;
 }> {
+  const hasExplicitDataMode =
+    typeof rawInput === 'object' &&
+    rawInput !== null &&
+    'dataMode' in rawInput &&
+    (rawInput as { dataMode?: unknown }).dataMode !== undefined;
   const input = CreateJourneyInputSchema.parse(rawInput);
+
+  if (options.strictDataMode && hasExplicitDataMode && input.dataMode !== options.strictDataMode) {
+    throw new InvalidJourneyActionError(
+      `This environment operates exclusively in ${options.strictDataMode} mode; "${input.dataMode}" is not allowed.`
+    );
+  }
+  const effectiveDataMode: DataLabel =
+    options.strictDataMode ??
+    (hasExplicitDataMode ? input.dataMode : (options.defaultDataMode ?? input.dataMode));
+
   const nowIso = toIstIso(options.nowIso ?? new Date().toISOString());
 
   const requiredTransferMinutes =
@@ -207,7 +251,7 @@ export async function createJourney(
     requiredTransferMinutes,
     profilePreset: input.profilePreset,
     language: input.language,
-    dataMode: input.dataMode,
+    dataMode: effectiveDataMode,
     status: 'ACTIVE',
     nextCheckAt: nowIso,
     alertState: {
@@ -222,13 +266,14 @@ export async function createJourney(
 
   await repos.journeys.create(journey);
 
-  if (repos.telegram) {
+  if (options.mockMode || repos.telegram) {
     const link = await createTelegramBindingLink(journey, repos, options);
     return {
       journeyId,
       token: rawToken,
       telegramDeepLink: link.telegramDeepLink,
       telegramLinkExpiresAt: link.expiresAt,
+      ...(link.mock ? { mock: true } : {}),
       journey: toPublicJourney(journey),
     };
   }
@@ -580,5 +625,282 @@ export async function listJourneyNotifications(
     notifications,
     dashboardNotifications: dash.items,
     nextCursor: page.nextCursor,
+  };
+}
+
+export interface PublicStationCallSummary {
+  stationCode: string;
+  scheduledArrival?: string;
+  scheduledDeparture?: string;
+  arrival?: { at: string; provenance: string };
+  departure?: { at: string; provenance: string };
+  reportedArrivalDelayMinutes?: number;
+  reportedDepartureDelayMinutes?: number;
+  reportedDelayMinutes?: number;
+  platform?: string;
+  scheduledPlatform?: string;
+  cancelled?: boolean;
+  terminated?: boolean;
+}
+
+export interface PublicTrainSummary {
+  trainNumber: string;
+  startDate: string;
+  label: DataLabel;
+  sourceUpdatedAt: string | null;
+  ageMinutes: number | null;
+  interchangeCall: PublicStationCallSummary | null;
+}
+
+export interface PublicJourneyDetailResult {
+  journey: PublicJourneySummary;
+  lifecycle: {
+    status: Journey['status'];
+    confirmedLevel: RiskLevel;
+    episodeId: string | null;
+    episodeActive: boolean;
+    remindersSentCount: number;
+  };
+  currentRisk: {
+    evaluation: RiskEvaluation;
+    explanation: TemplatedExplanation;
+  };
+  trainASummary: PublicTrainSummary;
+  trainBSummary: PublicTrainSummary;
+}
+
+function toPublicStationCall(
+  snapshot: TrainSnapshot | null,
+  stationCode: string
+): PublicStationCallSummary | null {
+  if (!snapshot) return null;
+  const call = snapshot.calls.find(
+    (c) => c.stationCode.trim().toUpperCase() === stationCode.trim().toUpperCase()
+  );
+  if (!call) return null;
+  return {
+    stationCode: call.stationCode,
+    scheduledArrival: call.scheduledArrival,
+    scheduledDeparture: call.scheduledDeparture,
+    arrival: call.arrival ? { at: call.arrival.at, provenance: call.arrival.provenance } : undefined,
+    departure: call.departure
+      ? { at: call.departure.at, provenance: call.departure.provenance }
+      : undefined,
+    reportedArrivalDelayMinutes: call.reportedArrivalDelayMinutes,
+    reportedDepartureDelayMinutes: call.reportedDepartureDelayMinutes,
+    reportedDelayMinutes: call.reportedDelayMinutes,
+    platform: call.platform,
+    scheduledPlatform: call.scheduledPlatform,
+    cancelled: call.cancelled,
+    terminated: call.terminated,
+  };
+}
+
+function computeAgeMinutes(sourceUpdatedAt: string | undefined, nowIso: string): number | null {
+  if (!sourceUpdatedAt) return null;
+  const srcMs = Date.parse(sourceUpdatedAt);
+  const nowMs = Date.parse(nowIso);
+  if (Number.isNaN(srcMs) || Number.isNaN(nowMs)) return null;
+  return Math.max(0, Number(((nowMs - srcMs) / 60_000).toFixed(2)));
+}
+
+/**
+ * Public allowlisted summary DTO for `GET /journeys/:id`.
+ * Never exposes tokens, token hashes, binding codes, chat/message IDs, claim/lease tokens,
+ * internal delivery errors, or private acknowledgement/notification payloads.
+ */
+export async function getJourneySummary(
+  journeyId: string,
+  repos: RepoBundle,
+  options: {
+    nowIso?: string;
+    allowLocalRecordedFallback?: boolean;
+    privateSamplesDir?: string;
+    profile?: string;
+  } = {}
+): Promise<PublicJourneyDetailResult> {
+  const cleanId = journeyId.trim();
+  const journey = await repos.journeys.getById(cleanId);
+  if (!journey) {
+    throw new JourneyNotFoundError(cleanId);
+  }
+
+  const nowIso = toIstIso(options.nowIso ?? new Date().toISOString());
+  const nowEpochSeconds = Math.floor(Date.parse(nowIso) / 1000);
+  const mode: DataLabel = journey.dataMode ?? journey.lastRisk?.dataLabel ?? 'LIVE';
+  const [snapA, snapB] = await Promise.all([
+    repos.snapshots.get(journey.trainANumber, journey.trainADate, mode, nowEpochSeconds),
+    repos.snapshots.get(journey.trainBNumber, journey.trainBDate, mode, nowEpochSeconds),
+  ]);
+
+  let currentEval: RiskEvaluation;
+  let currentExplanation: TemplatedExplanation;
+  if (journey.lastRisk) {
+    currentEval = journey.lastRisk;
+    currentExplanation = buildExplanation({
+      trainANumber: journey.trainANumber,
+      trainBNumber: journey.trainBNumber,
+      interchangeStation: journey.interchangeStation,
+      requiredTransferMinutes: journey.requiredTransferMinutes,
+      evaluation: currentEval,
+    });
+  } else {
+    const riskRes = await getJourneyRisk(cleanId, repos, options);
+    currentEval = riskRes.evaluation;
+    currentExplanation = riskRes.explanation;
+  }
+
+  const sourceUpdatedAtA = snapA?.sourceUpdatedAt ?? currentEval.sourceUpdatedAtA;
+  const sourceUpdatedAtB = snapB?.sourceUpdatedAt ?? currentEval.sourceUpdatedAtB;
+
+  return {
+    journey: toPublicJourney(journey),
+    lifecycle: {
+      status: journey.status,
+      confirmedLevel: journey.alertState.confirmedLevel,
+      episodeId: journey.alertState.episodeId ?? null,
+      episodeActive: Boolean(journey.alertState.episodeActive),
+      remindersSentCount: journey.alertState.reminders,
+    },
+    currentRisk: {
+      evaluation: currentEval,
+      explanation: currentExplanation,
+    },
+    trainASummary: {
+      trainNumber: journey.trainANumber,
+      startDate: journey.trainADate,
+      label: snapA?.label ?? mode,
+      sourceUpdatedAt: sourceUpdatedAtA ?? null,
+      ageMinutes:
+        currentEval.ageMinutesA !== undefined
+          ? currentEval.ageMinutesA
+          : computeAgeMinutes(sourceUpdatedAtA, nowIso),
+      interchangeCall: toPublicStationCall(snapA, journey.interchangeStation),
+    },
+    trainBSummary: {
+      trainNumber: journey.trainBNumber,
+      startDate: journey.trainBDate,
+      label: snapB?.label ?? mode,
+      sourceUpdatedAt: sourceUpdatedAtB ?? null,
+      ageMinutes:
+        currentEval.ageMinutesB !== undefined
+          ? currentEval.ageMinutesB
+          : computeAgeMinutes(sourceUpdatedAtB, nowIso),
+      interchangeCall: toPublicStationCall(snapB, journey.interchangeStation),
+    },
+  };
+}
+
+export interface PublicRiskHistoryItem {
+  evaluatedAt: string;
+  level: RiskLevel;
+  missedCertainty: MissedCertainty | null;
+  transferState: RiskEvaluation['transferState'] | null;
+  connectionGapMinutes: number | null;
+  availableMinutes: number | null;
+  timeUntilDepartureMinutes: number | null;
+  marginMinutes: number | null;
+  totalBufferMinutes: number | null;
+  pessimisticMarginMinutes: number | null;
+  reasons: RiskEvaluation['reasons'];
+  dataLabel: DataLabel;
+  stale: boolean;
+  decisionReason: string;
+  alertDecision: 'NONE' | 'INTENT_TRIGGERED';
+  notificationIntentStatus: 'NONE' | 'PERSISTED_CLAIMED' | 'ALREADY_EXISTS' | 'FAILED';
+  notified: boolean;
+}
+
+export interface PublicNotificationDecisionSummary {
+  episode: string;
+  level: RiskLevel;
+  alertKind: AlertKind | null;
+  missedCertainty: MissedCertainty | null;
+  reminderNumber: number | null;
+  channel: 'TELEGRAM' | 'DASHBOARD';
+  status: NotificationOutboxStatus | 'ACKED';
+  createdAt: string;
+  sentAt: string | null;
+  suppressedReason: string | null;
+}
+
+export interface PublicJourneyHistoryResult {
+  journeyId: string;
+  status: Journey['status'];
+  dataMode: DataLabel;
+  history: PublicRiskHistoryItem[];
+  notifications: PublicNotificationDecisionSummary[];
+}
+
+/**
+ * Public allowlisted history DTO for `GET /journeys/:id/history`.
+ * Excludes all secrets, tokens, chat/message IDs, claim/lease tokens, internal errors,
+ * private ACK metadata, and protected messageText payloads.
+ */
+export async function getJourneyHistory(
+  journeyId: string,
+  repos: RepoBundle,
+  options: { nowIso?: string; limit?: number } = {}
+): Promise<PublicJourneyHistoryResult> {
+  const cleanId = journeyId.trim();
+  const journey = await repos.journeys.getById(cleanId);
+  if (!journey) {
+    throw new JourneyNotFoundError(cleanId);
+  }
+
+  const nowIso = toIstIso(options.nowIso ?? new Date().toISOString());
+  const nowEpochSeconds = Math.floor(Date.parse(nowIso) / 1000);
+  const limit = Math.min(100, Math.max(1, options.limit ?? 50));
+
+  const [rawHistory, rawNotifications] = await Promise.all([
+    repos.risks.listByJourney(cleanId, limit, nowEpochSeconds),
+    repos.notifications.listByJourney(cleanId),
+  ]);
+
+  const sortedHistory = [...rawHistory].sort(
+    (a, b) => Date.parse(a.evaluatedAt) - Date.parse(b.evaluatedAt)
+  );
+  const history: PublicRiskHistoryItem[] = sortedHistory.map((entry) => ({
+    evaluatedAt: entry.evaluatedAt,
+    level: entry.evaluation.level,
+    missedCertainty: entry.evaluation.missedCertainty ?? null,
+    transferState: entry.evaluation.transferState ?? null,
+    connectionGapMinutes: entry.evaluation.connectionGapMinutes ?? null,
+    availableMinutes: entry.evaluation.availableMinutes ?? null,
+    timeUntilDepartureMinutes: entry.evaluation.timeUntilDepartureMinutes ?? null,
+    marginMinutes: entry.evaluation.marginMinutes ?? null,
+    totalBufferMinutes: entry.evaluation.totalBufferMinutes ?? null,
+    pessimisticMarginMinutes: entry.evaluation.pessimisticMarginMinutes ?? null,
+    reasons: [...entry.evaluation.reasons],
+    dataLabel: entry.evaluation.dataLabel,
+    stale: entry.evaluation.stale,
+    decisionReason: entry.decisionReason,
+    alertDecision: entry.alertDecision ?? 'NONE',
+    notificationIntentStatus: entry.notificationIntentStatus ?? 'NONE',
+    notified: entry.notified,
+  }));
+
+  const sortedNotifs = [...rawNotifications].sort(
+    (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+  );
+  const notifications: PublicNotificationDecisionSummary[] = sortedNotifs.map((n) => ({
+    episode: n.episode,
+    level: n.level,
+    alertKind: n.alertKind ?? null,
+    missedCertainty: n.missedCertainty ?? null,
+    reminderNumber: n.reminderNumber ?? null,
+    channel: n.channel,
+    status: n.status,
+    createdAt: n.createdAt,
+    sentAt: n.sentAt ?? null,
+    suppressedReason: n.suppressedReason ?? null,
+  }));
+
+  return {
+    journeyId: journey.journeyId,
+    status: journey.status,
+    dataMode: journey.dataMode ?? 'LIVE',
+    history,
+    notifications,
   };
 }
