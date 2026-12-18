@@ -1,6 +1,8 @@
 import { evaluateNaiveAOnly } from '../../../shared/engine';
 import { PROFILE_MINUTES, type RiskLevel } from '../../../shared/types';
 import { replay, type AssessmentFrame, type Passenger, type Scenario } from '../../src/replay/engine';
+import { compareDecisions, warningLevels } from './notifications';
+import { decisionMetrics } from './decisionMetrics';
 
 export interface Experiment {
   scenario: Scenario;
@@ -9,7 +11,6 @@ export interface Experiment {
 }
 
 const methods = ['naive', 'marginOnly', 'fogMode'] as const;
-const warningLevels: RiskLevel[] = ['AT_RISK', 'CRITICAL', 'MISSED'];
 type Method = typeof methods[number];
 const presets: Passenger[] = (Object.keys(PROFILE_MINUTES) as (keyof typeof PROFILE_MINUTES)[])
   .map(profilePreset => ({ profilePreset }));
@@ -36,6 +37,7 @@ function state(level: RiskLevel) {
 function score({ scenario, cutoff, outcome }: Experiment, passenger: Passenger) {
   const frames = replay(scenario, passenger, { now: () => cutoff });
   const timeline = frames.map(assess);
+  const decisions = compareDecisions(frames, timeline);
   const required = frames[0]!.requiredTransferMinutes;
   // Only the scorer sees the held-out ending. Never select a replay cutoff from it.
   let feasible: boolean | null = null;
@@ -51,7 +53,7 @@ function score({ scenario, cutoff, outcome }: Experiment, passenger: Passenger) 
     }
     feasible = departure - arrival >= required * 60_000;
   }
-  return { scenario: scenario.id, passenger, required, cutoff, outcome, feasible, timeline };
+  return { scenario: scenario.id, passenger, required, cutoff, outcome, feasible, timeline, ...decisions };
 }
 
 function summarize(rows: ReturnType<typeof score>[], method: Method) {
@@ -87,7 +89,8 @@ export function backtest(experiments: Experiment[], passengers: Passenger[] = pr
     feasible: rows.filter(row => row.feasible === true).length,
     infeasible: rows.filter(row => row.feasible === false).length,
     framesPerMethod: frames, adjacentPairs: frames - rows.length,
-    policy: { available: true, evaluated: false, notifications: null, alertChurn: null },
+    policy: { available: true, evaluated: true, receiptAssumption: 'instant simulated dashboard',
+      actualDeliveries: null, ...decisionMetrics(rows) },
     metrics: methods.map(method => summarize(rows, method)), rows,
   };
 }

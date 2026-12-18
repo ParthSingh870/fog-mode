@@ -18,9 +18,293 @@
   "adjacentPairs": 80,
   "policy": {
     "available": true,
-    "evaluated": false,
-    "notifications": null,
-    "alertChurn": null
+    "evaluated": true,
+    "receiptAssumption": "instant simulated dashboard",
+    "actualDeliveries": null,
+    "metrics": [
+      {
+        "strategy": "naive",
+        "total": 29,
+        "actionable": 29,
+        "repeated": 0,
+        "watch": 0,
+        "unknown": 0,
+        "recoveries": 0,
+        "churn": 0,
+        "missed": 4,
+        "feasibleWarned": 12,
+        "feasibleDecisions": 14,
+        "detections": 26,
+        "delay": {
+          "n": 26,
+          "minutes": 0
+        },
+        "arrival": {
+          "n": 12,
+          "minutes": 25.5
+        },
+        "departure": {
+          "n": 12,
+          "minutes": 48.166666666666664
+        },
+        "matchedArrival": {
+          "n": 10,
+          "minutes": 31.2
+        },
+        "matchedDeparture": {
+          "n": 10,
+          "minutes": 52.6
+        }
+      },
+      {
+        "strategy": "marginOnly",
+        "total": 35,
+        "actionable": 31,
+        "repeated": 0,
+        "watch": 0,
+        "unknown": 0,
+        "recoveries": 4,
+        "churn": 4,
+        "missed": 3,
+        "feasibleWarned": 11,
+        "feasibleDecisions": 16,
+        "detections": 26,
+        "delay": {
+          "n": 26,
+          "minutes": 0
+        },
+        "arrival": {
+          "n": 13,
+          "minutes": 21.46153846153846
+        },
+        "departure": {
+          "n": 13,
+          "minutes": 43.69230769230769
+        },
+        "matchedArrival": {
+          "n": 10,
+          "minutes": 30
+        },
+        "matchedDeparture": {
+          "n": 10,
+          "minutes": 51.4
+        }
+      },
+      {
+        "strategy": "fogMode",
+        "total": 39,
+        "actionable": 36,
+        "repeated": 0,
+        "watch": 0,
+        "unknown": 0,
+        "recoveries": 3,
+        "churn": 3,
+        "missed": 2,
+        "feasibleWarned": 13,
+        "feasibleDecisions": 18,
+        "detections": 30,
+        "delay": {
+          "n": 30,
+          "minutes": 0
+        },
+        "arrival": {
+          "n": 14,
+          "minutes": 23.142857142857142
+        },
+        "departure": {
+          "n": 14,
+          "minutes": 45.285714285714285
+        },
+        "matchedArrival": {
+          "n": 10,
+          "minutes": 30.5
+        },
+        "matchedDeparture": {
+          "n": 10,
+          "minutes": 51.9
+        }
+      },
+      {
+        "strategy": "policy",
+        "total": 50,
+        "actionable": 37,
+        "repeated": 11,
+        "watch": 8,
+        "unknown": 5,
+        "recoveries": 0,
+        "churn": 0,
+        "missed": 4,
+        "feasibleWarned": 11,
+        "feasibleDecisions": 17,
+        "detections": 30,
+        "delay": {
+          "n": 24,
+          "minutes": 1.5416666666666667
+        },
+        "arrival": {
+          "n": 12,
+          "minutes": 22.583333333333332
+        },
+        "departure": {
+          "n": 12,
+          "minutes": 44.25
+        },
+        "matchedArrival": {
+          "n": 10,
+          "minutes": 29.1
+        },
+        "matchedDeparture": {
+          "n": 10,
+          "minutes": 50.5
+        }
+      }
+    ],
+    "infeasible": [
+      {
+        "scenario": "first-delayed",
+        "profile": "luggage",
+        "required": 25,
+        "detectedAt": "2026-12-17T11:05:00.000Z",
+        "firstAt": "2026-12-17T11:05:00.000Z",
+        "delay": 0,
+        "matched": true
+      },
+      {
+        "scenario": "first-delayed",
+        "profile": "family",
+        "required": 30,
+        "detectedAt": "2026-12-17T11:00:00.000Z",
+        "firstAt": "2026-12-17T11:05:00.000Z",
+        "delay": 5,
+        "matched": true
+      },
+      {
+        "scenario": "first-delayed",
+        "profile": "senior",
+        "required": 35,
+        "detectedAt": "2026-12-17T11:00:00.000Z",
+        "firstAt": "2026-12-17T11:05:00.000Z",
+        "delay": 5,
+        "matched": true
+      },
+      {
+        "scenario": "first-delayed",
+        "profile": "extra_mobility",
+        "required": 45,
+        "detectedAt": "2026-12-17T11:00:00.000Z",
+        "firstAt": "2026-12-17T11:00:00.000Z",
+        "delay": 0,
+        "matched": true
+      },
+      {
+        "scenario": "profiles",
+        "profile": "family",
+        "required": 30,
+        "detectedAt": null,
+        "firstAt": null,
+        "delay": null,
+        "matched": false
+      },
+      {
+        "scenario": "profiles",
+        "profile": "senior",
+        "required": 35,
+        "detectedAt": null,
+        "firstAt": null,
+        "delay": null,
+        "matched": false
+      },
+      {
+        "scenario": "profiles",
+        "profile": "extra_mobility",
+        "required": 45,
+        "detectedAt": "2026-12-17T11:23:00.000Z",
+        "firstAt": null,
+        "delay": null,
+        "matched": false
+      },
+      {
+        "scenario": "infeasible",
+        "profile": "luggage",
+        "required": 25,
+        "detectedAt": "2026-12-17T11:29:00.000Z",
+        "firstAt": "2026-12-17T11:31:00.000Z",
+        "delay": 2,
+        "matched": false
+      },
+      {
+        "scenario": "infeasible",
+        "profile": "family",
+        "required": 30,
+        "detectedAt": "2026-12-17T11:29:00.000Z",
+        "firstAt": "2026-12-17T11:29:00.000Z",
+        "delay": 0,
+        "matched": false
+      },
+      {
+        "scenario": "infeasible",
+        "profile": "senior",
+        "required": 35,
+        "detectedAt": "2026-12-17T11:29:00.000Z",
+        "firstAt": "2026-12-17T11:29:00.000Z",
+        "delay": 0,
+        "matched": true
+      },
+      {
+        "scenario": "infeasible",
+        "profile": "extra_mobility",
+        "required": 45,
+        "detectedAt": "2026-12-17T11:23:00.000Z",
+        "firstAt": "2026-12-17T11:27:00.000Z",
+        "delay": 4,
+        "matched": true
+      },
+      {
+        "scenario": "twin-late",
+        "profile": "luggage",
+        "required": 25,
+        "detectedAt": "2026-12-17T11:00:00.000Z",
+        "firstAt": null,
+        "delay": null,
+        "matched": false
+      },
+      {
+        "scenario": "twin-late",
+        "profile": "family",
+        "required": 30,
+        "detectedAt": "2026-12-17T11:00:00.000Z",
+        "firstAt": "2026-12-17T11:00:00.000Z",
+        "delay": 0,
+        "matched": true
+      },
+      {
+        "scenario": "twin-late",
+        "profile": "senior",
+        "required": 35,
+        "detectedAt": "2026-12-17T11:00:00.000Z",
+        "firstAt": "2026-12-17T11:00:00.000Z",
+        "delay": 0,
+        "matched": true
+      },
+      {
+        "scenario": "twin-late",
+        "profile": "extra_mobility",
+        "required": 45,
+        "detectedAt": "2026-12-17T11:00:00.000Z",
+        "firstAt": "2026-12-17T11:00:00.000Z",
+        "delay": 0,
+        "matched": true
+      },
+      {
+        "scenario": "twin-on-time",
+        "profile": "extra_mobility",
+        "required": 45,
+        "detectedAt": "2026-12-17T11:00:00.000Z",
+        "firstAt": "2026-12-17T11:00:00.000Z",
+        "delay": 0,
+        "matched": true
+      }
+    ]
   },
   "metrics": [
     {
@@ -81,7 +365,44 @@
           "marginOnly": "SAFE",
           "fogMode": "WATCH"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "WATCH_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:WATCH:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [],
+        "marginOnly": [],
+        "fogMode": [],
+        "policy": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "WATCH",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:WATCH:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "both-delayed",
@@ -109,7 +430,50 @@
           "marginOnly": "WATCH",
           "fogMode": "WATCH"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "WATCH_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:WATCH:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [],
+        "fogMode": [],
+        "policy": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "WATCH",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:WATCH:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "both-delayed",
@@ -137,7 +501,56 @@
           "marginOnly": "WATCH",
           "fogMode": "WATCH"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "WATCH_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:WATCH:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "WATCH",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:WATCH:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "both-delayed",
@@ -165,7 +578,67 @@
           "marginOnly": "WATCH",
           "fogMode": "AT_RISK"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "AT_RISK",
+          "reason": "AT_RISK_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:AT_RISK:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:AT_RISK:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "both-delayed",
@@ -193,7 +666,70 @@
           "marginOnly": "AT_RISK",
           "fogMode": "CRITICAL"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_REMINDER_1",
+          "shouldNotify": true,
+          "key": "REMINDER:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "REMINDER",
+            "key": "REMINDER:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "first-delayed",
@@ -221,7 +757,62 @@
           "marginOnly": "AT_RISK",
           "fogMode": "CRITICAL"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "first-delayed",
@@ -249,7 +840,62 @@
           "marginOnly": "CRITICAL",
           "fogMode": "CRITICAL"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "first-delayed",
@@ -277,7 +923,67 @@
           "marginOnly": "CRITICAL",
           "fogMode": "CRITICAL"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "first-delayed",
@@ -305,7 +1011,77 @@
           "marginOnly": "CRITICAL",
           "fogMode": "CRITICAL"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "first-delayed",
@@ -333,7 +1109,70 @@
           "marginOnly": "CRITICAL",
           "fogMode": "CRITICAL"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_REMINDER_1",
+          "shouldNotify": true,
+          "key": "REMINDER:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "REMINDER",
+            "key": "REMINDER:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "recovery",
@@ -367,7 +1206,82 @@
           "marginOnly": "SAFE",
           "fogMode": "SAFE"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:10:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "AWAITING_RECOVERY_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:10:00.000Z",
+            "level": "SAFE",
+            "kind": "RECOVERY"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:10:00.000Z",
+            "level": "SAFE",
+            "kind": "RECOVERY"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "recovery",
@@ -401,7 +1315,82 @@
           "marginOnly": "SAFE",
           "fogMode": "SAFE"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:10:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "AWAITING_RECOVERY_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:10:00.000Z",
+            "level": "SAFE",
+            "kind": "RECOVERY"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:10:00.000Z",
+            "level": "SAFE",
+            "kind": "RECOVERY"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "recovery",
@@ -435,7 +1424,87 @@
           "marginOnly": "SAFE",
           "fogMode": "SAFE"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:10:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "AWAITING_RECOVERY_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:10:00.000Z",
+            "level": "SAFE",
+            "kind": "RECOVERY"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:10:00.000Z",
+            "level": "SAFE",
+            "kind": "RECOVERY"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "recovery",
@@ -469,7 +1538,92 @@
           "marginOnly": "SAFE",
           "fogMode": "WATCH"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:10:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "AWAITING_RECOVERY_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:10:00.000Z",
+            "level": "SAFE",
+            "kind": "RECOVERY"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "recovery",
@@ -503,7 +1657,80 @@
           "marginOnly": "WATCH",
           "fogMode": "WATCH"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:05:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_REMINDER_1",
+          "shouldNotify": true,
+          "key": "REMINDER:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:10:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "AWAITING_RECOVERY_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:05:00.000Z",
+            "level": "CRITICAL",
+            "kind": "REMINDER",
+            "key": "REMINDER:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "profiles",
@@ -537,7 +1764,45 @@
           "marginOnly": "SAFE",
           "fogMode": "SAFE"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:23:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "INITIAL_BASELINE_SAFE",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
+          "risk": "SAFE",
+          "fresh": false,
+          "confirmed": "SAFE",
+          "reason": "STEADY_SAFE",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:35:00.000Z",
+          "risk": "SAFE",
+          "fresh": false,
+          "confirmed": "SAFE",
+          "reason": "STEADY_SAFE",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [],
+        "marginOnly": [],
+        "fogMode": [],
+        "policy": []
+      }
     },
     {
       "scenario": "profiles",
@@ -571,7 +1836,45 @@
           "marginOnly": "WATCH",
           "fogMode": "WATCH"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:23:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
+          "risk": "WATCH",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:35:00.000Z",
+          "risk": "WATCH",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [],
+        "marginOnly": [],
+        "fogMode": [],
+        "policy": []
+      }
     },
     {
       "scenario": "profiles",
@@ -605,7 +1908,45 @@
           "marginOnly": "WATCH",
           "fogMode": "WATCH"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:23:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
+          "risk": "WATCH",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:35:00.000Z",
+          "risk": "WATCH",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [],
+        "marginOnly": [],
+        "fogMode": [],
+        "policy": []
+      }
     },
     {
       "scenario": "profiles",
@@ -639,7 +1980,51 @@
           "marginOnly": "WATCH",
           "fogMode": "WATCH"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:23:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
+          "risk": "WATCH",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:35:00.000Z",
+          "risk": "WATCH",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:23:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [],
+        "fogMode": [],
+        "policy": []
+      }
     },
     {
       "scenario": "profiles",
@@ -673,7 +2058,63 @@
           "marginOnly": "AT_RISK",
           "fogMode": "AT_RISK"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:23:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:35:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:23:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:23:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:23:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": []
+      }
     },
     {
       "scenario": "stale",
@@ -703,7 +2144,54 @@
           "marginOnly": "WATCH",
           "fogMode": "UNKNOWN"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:15:00.000Z",
+          "risk": "WATCH",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:16:00.000Z",
+          "risk": "UNKNOWN",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "ENTERED_UNKNOWN_HIGH_RISK_OR_NEAR_INTERCHANGE",
+          "shouldNotify": true,
+          "key": "UNKNOWN:pre:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [],
+        "marginOnly": [],
+        "fogMode": [],
+        "policy": [
+          {
+            "at": "2026-12-17T11:16:00.000Z",
+            "level": "UNKNOWN",
+            "kind": "UNKNOWN_NOTICE",
+            "key": "UNKNOWN:pre:1",
+            "episode": "pre"
+          }
+        ]
+      }
     },
     {
       "scenario": "stale",
@@ -733,7 +2221,54 @@
           "marginOnly": "WATCH",
           "fogMode": "UNKNOWN"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:15:00.000Z",
+          "risk": "WATCH",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:16:00.000Z",
+          "risk": "UNKNOWN",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "ENTERED_UNKNOWN_HIGH_RISK_OR_NEAR_INTERCHANGE",
+          "shouldNotify": true,
+          "key": "UNKNOWN:pre:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [],
+        "marginOnly": [],
+        "fogMode": [],
+        "policy": [
+          {
+            "at": "2026-12-17T11:16:00.000Z",
+            "level": "UNKNOWN",
+            "kind": "UNKNOWN_NOTICE",
+            "key": "UNKNOWN:pre:1",
+            "episode": "pre"
+          }
+        ]
+      }
     },
     {
       "scenario": "stale",
@@ -763,7 +2298,60 @@
           "marginOnly": "WATCH",
           "fogMode": "UNKNOWN"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:15:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:16:00.000Z",
+          "risk": "UNKNOWN",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "ENTERED_UNKNOWN_HIGH_RISK_OR_NEAR_INTERCHANGE",
+          "shouldNotify": true,
+          "key": "UNKNOWN:pre:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [],
+        "marginOnly": [],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:16:00.000Z",
+            "level": "UNKNOWN",
+            "kind": "UNKNOWN_NOTICE",
+            "key": "UNKNOWN:pre:1",
+            "episode": "pre"
+          }
+        ]
+      }
     },
     {
       "scenario": "stale",
@@ -793,7 +2381,72 @@
           "marginOnly": "AT_RISK",
           "fogMode": "UNKNOWN"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:15:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:16:00.000Z",
+          "risk": "UNKNOWN",
+          "fresh": false,
+          "confirmed": "UNKNOWN",
+          "reason": "ENTERED_UNKNOWN_HIGH_RISK_OR_NEAR_INTERCHANGE",
+          "shouldNotify": true,
+          "key": "UNKNOWN:pre:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:16:00.000Z",
+            "level": "UNKNOWN",
+            "kind": "UNKNOWN_NOTICE",
+            "key": "UNKNOWN:pre:1",
+            "episode": "pre"
+          }
+        ]
+      }
     },
     {
       "scenario": "stale",
@@ -823,7 +2476,88 @@
           "marginOnly": "CRITICAL",
           "fogMode": "UNKNOWN"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:15:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": false,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_REMINDER_1",
+          "shouldNotify": true,
+          "key": "REMINDER:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:16:00.000Z",
+          "risk": "UNKNOWN",
+          "fresh": false,
+          "confirmed": "CRITICAL",
+          "reason": "ENTERED_UNKNOWN_HIGH_RISK_OR_NEAR_INTERCHANGE",
+          "shouldNotify": true,
+          "key": "UNKNOWN:ep_1:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:15:00.000Z",
+            "level": "CRITICAL",
+            "kind": "REMINDER",
+            "key": "REMINDER:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:16:00.000Z",
+            "level": "UNKNOWN",
+            "kind": "UNKNOWN_NOTICE",
+            "key": "UNKNOWN:ep_1:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "infeasible",
@@ -893,7 +2627,134 @@
           "marginOnly": "AT_RISK",
           "fogMode": "AT_RISK"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:20:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "INITIAL_BASELINE_SAFE",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:23:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "STEADY_SAFE",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
+          "risk": "SAFE",
+          "fresh": false,
+          "confirmed": "SAFE",
+          "reason": "STEADY_SAFE",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "STEADY_SAFE",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:29:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:31:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "WATCH_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:WATCH:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:39:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "AT_RISK",
+          "reason": "AT_RISK_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:AT_RISK:2",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:40:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": false,
+          "confirmed": "AT_RISK",
+          "reason": "STEADY_AT_RISK",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:33:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:33:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:31:00.000Z",
+            "level": "WATCH",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:WATCH:1",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:39:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:AT_RISK:2",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "infeasible",
@@ -963,7 +2824,160 @@
           "marginOnly": "CRITICAL",
           "fogMode": "CRITICAL"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:20:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "INITIAL_BASELINE_SAFE",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:23:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
+          "risk": "WATCH",
+          "fresh": false,
+          "confirmed": "SAFE",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "WATCH_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:WATCH:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:29:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:31:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "AT_RISK",
+          "reason": "AT_RISK_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:AT_RISK:2",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:3",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:39:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_REMINDER_1",
+          "shouldNotify": true,
+          "key": "REMINDER:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:40:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": false,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_PERSISTING",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:29:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:33:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:29:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:33:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:27:00.000Z",
+            "level": "WATCH",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:WATCH:1",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:31:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:AT_RISK:2",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:33:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:3",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:39:00.000Z",
+            "level": "CRITICAL",
+            "kind": "REMINDER",
+            "key": "REMINDER:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "infeasible",
@@ -1033,7 +3047,155 @@
           "marginOnly": "CRITICAL",
           "fogMode": "CRITICAL"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:20:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "INITIAL_BASELINE_SAFE",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:23:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
+          "risk": "WATCH",
+          "fresh": false,
+          "confirmed": "SAFE",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "WATCH_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:WATCH:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:29:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:2",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:31:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_PERSISTING",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_PERSISTING",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:39:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_REMINDER_1",
+          "shouldNotify": true,
+          "key": "REMINDER:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:40:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": false,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_REMINDER_2",
+          "shouldNotify": true,
+          "key": "REMINDER:ep_1:CRITICAL:2",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:29:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:33:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:29:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:27:00.000Z",
+            "level": "WATCH",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:WATCH:1",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:29:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:2",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:39:00.000Z",
+            "level": "CRITICAL",
+            "kind": "REMINDER",
+            "key": "REMINDER:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:40:00.000Z",
+            "level": "CRITICAL",
+            "kind": "REMINDER",
+            "key": "REMINDER:ep_1:CRITICAL:2",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "infeasible",
@@ -1103,7 +3265,156 @@
           "marginOnly": "CRITICAL",
           "fogMode": "CRITICAL"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:20:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:23:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "WATCH_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:WATCH:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
+          "risk": "WATCH",
+          "fresh": false,
+          "confirmed": "WATCH",
+          "reason": "STEADY_WATCH",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "STEADY_WATCH",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:29:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:2",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:31:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_PERSISTING",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_PERSISTING",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:39:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_REMINDER_1",
+          "shouldNotify": true,
+          "key": "REMINDER:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:40:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": false,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_REMINDER_2",
+          "shouldNotify": true,
+          "key": "REMINDER:ep_1:CRITICAL:2",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:20:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:29:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:29:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:23:00.000Z",
+            "level": "WATCH",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:WATCH:1",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:29:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:2",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:39:00.000Z",
+            "level": "CRITICAL",
+            "kind": "REMINDER",
+            "key": "REMINDER:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:40:00.000Z",
+            "level": "CRITICAL",
+            "kind": "REMINDER",
+            "key": "REMINDER:ep_1:CRITICAL:2",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "infeasible",
@@ -1173,7 +3484,174 @@
           "marginOnly": "CRITICAL",
           "fogMode": "CRITICAL"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:20:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:23:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "WATCH_CONFIRMED_WITH_AT_RISK_SECOND_TICK",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:WATCH:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": false,
+          "confirmed": "WATCH",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "AT_RISK",
+          "reason": "AT_RISK_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:AT_RISK:2",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:29:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:3",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:31:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_PERSISTING",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_PERSISTING",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:39:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_REMINDER_1",
+          "shouldNotify": true,
+          "key": "REMINDER:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:40:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": false,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_REMINDER_2",
+          "shouldNotify": true,
+          "key": "REMINDER:ep_1:CRITICAL:2",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:20:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:23:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:29:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:23:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          },
+          {
+            "at": "2026-12-17T11:29:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:23:00.000Z",
+            "level": "WATCH",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:WATCH:1",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:27:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:AT_RISK:2",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:29:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:3",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:39:00.000Z",
+            "level": "CRITICAL",
+            "kind": "REMINDER",
+            "key": "REMINDER:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          },
+          {
+            "at": "2026-12-17T11:40:00.000Z",
+            "level": "CRITICAL",
+            "kind": "REMINDER",
+            "key": "REMINDER:ep_1:CRITICAL:2",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "twin-late",
@@ -1195,7 +3673,25 @@
           "marginOnly": "WATCH",
           "fogMode": "WATCH"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [],
+        "marginOnly": [],
+        "fogMode": [],
+        "policy": []
+      }
     },
     {
       "scenario": "twin-late",
@@ -1217,7 +3713,31 @@
           "marginOnly": "WATCH",
           "fogMode": "AT_RISK"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [],
+        "marginOnly": [],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": []
+      }
     },
     {
       "scenario": "twin-late",
@@ -1239,7 +3759,52 @@
           "marginOnly": "AT_RISK",
           "fogMode": "CRITICAL"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "twin-late",
@@ -1261,7 +3826,52 @@
           "marginOnly": "AT_RISK",
           "fogMode": "CRITICAL"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "twin-late",
@@ -1283,7 +3893,52 @@
           "marginOnly": "CRITICAL",
           "fogMode": "CRITICAL"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "twin-on-time",
@@ -1305,7 +3960,25 @@
           "marginOnly": "WATCH",
           "fogMode": "WATCH"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [],
+        "marginOnly": [],
+        "fogMode": [],
+        "policy": []
+      }
     },
     {
       "scenario": "twin-on-time",
@@ -1327,7 +4000,31 @@
           "marginOnly": "WATCH",
           "fogMode": "AT_RISK"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "UNKNOWN",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [],
+        "marginOnly": [],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": []
+      }
     },
     {
       "scenario": "twin-on-time",
@@ -1349,7 +4046,52 @@
           "marginOnly": "AT_RISK",
           "fogMode": "CRITICAL"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "twin-on-time",
@@ -1371,7 +4113,52 @@
           "marginOnly": "AT_RISK",
           "fogMode": "CRITICAL"
         }
-      ]
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "AT_RISK",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
     },
     {
       "scenario": "twin-on-time",
@@ -1392,8 +4179,563 @@
           "naive": "CRITICAL",
           "marginOnly": "CRITICAL",
           "fogMode": "CRITICAL"
+        }
+      ],
+      "policyTrace": [
+        {
+          "at": "2026-12-17T11:00:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ],
+      "decisions": {
+        "naive": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "marginOnly": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "fogMode": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION"
+          }
+        ],
+        "policy": [
+          {
+            "at": "2026-12-17T11:00:00.000Z",
+            "level": "CRITICAL",
+            "kind": "ESCALATION",
+            "key": "ESCALATION:ep_1:CRITICAL:1",
+            "episode": "ep_1"
+          }
+        ]
+      }
+    }
+  ],
+  "lifecycle": {
+    "label": "SIMULATED",
+    "profile": "luggage",
+    "ack": {
+      "journeyId": "simulated-lifecycle",
+      "ackedEpisodeId": "ep_1",
+      "ackedLevel": "CRITICAL",
+      "ackedAt": "2026-12-17T17:04:00+05:30",
+      "updatedAt": "2026-12-17T17:04:00+05:30",
+      "ackVersion": 1
+    },
+    "acknowledged": {
+      "events": [
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "level": "WATCH",
+          "kind": "ESCALATION",
+          "key": "ESCALATION:ep_1:WATCH:1",
+          "episode": "ep_1"
+        },
+        {
+          "at": "2026-12-17T11:31:00.000Z",
+          "level": "AT_RISK",
+          "kind": "ESCALATION",
+          "key": "ESCALATION:ep_1:AT_RISK:2",
+          "episode": "ep_1"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "level": "CRITICAL",
+          "kind": "ESCALATION",
+          "key": "ESCALATION:ep_1:CRITICAL:3",
+          "episode": "ep_1"
+        },
+        {
+          "at": "2026-12-17T11:43:00.000Z",
+          "level": "SAFE",
+          "kind": "RECOVERY",
+          "key": "RECOVERY:ep_1:SAFE",
+          "episode": "ep_1"
+        },
+        {
+          "at": "2026-12-17T11:47:00.000Z",
+          "level": "WATCH",
+          "kind": "ESCALATION",
+          "key": "ESCALATION:ep_2:WATCH:1",
+          "episode": "ep_2"
+        }
+      ],
+      "trace": [
+        {
+          "at": "2026-12-17T11:20:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "INITIAL_BASELINE_SAFE",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:23:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
+          "risk": "WATCH",
+          "fresh": false,
+          "confirmed": "SAFE",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "WATCH_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:WATCH:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:29:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:31:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "AT_RISK",
+          "reason": "AT_RISK_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:AT_RISK:2",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:3",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:39:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_REMINDER_SUPPRESSED_BY_ACK",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:41:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "AWAITING_RECOVERY_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:43:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "CONFIRMED_RECOVERY_TO_SAFE",
+          "shouldNotify": true,
+          "key": "RECOVERY:ep_1:SAFE",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:45:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:47:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "WATCH_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_2:WATCH:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ]
+    },
+    "unacknowledged": {
+      "events": [
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "level": "WATCH",
+          "kind": "ESCALATION",
+          "key": "ESCALATION:ep_1:WATCH:1",
+          "episode": "ep_1"
+        },
+        {
+          "at": "2026-12-17T11:31:00.000Z",
+          "level": "AT_RISK",
+          "kind": "ESCALATION",
+          "key": "ESCALATION:ep_1:AT_RISK:2",
+          "episode": "ep_1"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "level": "CRITICAL",
+          "kind": "ESCALATION",
+          "key": "ESCALATION:ep_1:CRITICAL:3",
+          "episode": "ep_1"
+        },
+        {
+          "at": "2026-12-17T11:39:00.000Z",
+          "level": "CRITICAL",
+          "kind": "REMINDER",
+          "key": "REMINDER:ep_1:CRITICAL:1",
+          "episode": "ep_1"
+        },
+        {
+          "at": "2026-12-17T11:43:00.000Z",
+          "level": "SAFE",
+          "kind": "RECOVERY",
+          "key": "RECOVERY:ep_1:SAFE",
+          "episode": "ep_1"
+        },
+        {
+          "at": "2026-12-17T11:47:00.000Z",
+          "level": "WATCH",
+          "kind": "ESCALATION",
+          "key": "ESCALATION:ep_2:WATCH:1",
+          "episode": "ep_2"
+        }
+      ],
+      "trace": [
+        {
+          "at": "2026-12-17T11:20:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "INITIAL_BASELINE_SAFE",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:23:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
+          "risk": "WATCH",
+          "fresh": false,
+          "confirmed": "SAFE",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "WATCH_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:WATCH:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:29:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:31:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "AT_RISK",
+          "reason": "AT_RISK_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:AT_RISK:2",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:3",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:39:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_REMINDER_1",
+          "shouldNotify": true,
+          "key": "REMINDER:ep_1:CRITICAL:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:41:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "AWAITING_RECOVERY_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:43:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "CONFIRMED_RECOVERY_TO_SAFE",
+          "shouldNotify": true,
+          "key": "RECOVERY:ep_1:SAFE",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:45:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:47:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "WATCH_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_2:WATCH:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        }
+      ]
+    },
+    "noReceipt": {
+      "events": [
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "level": "WATCH",
+          "kind": "ESCALATION",
+          "key": "ESCALATION:ep_1:WATCH:1",
+          "episode": "ep_1"
+        },
+        {
+          "at": "2026-12-17T11:31:00.000Z",
+          "level": "AT_RISK",
+          "kind": "ESCALATION",
+          "key": "ESCALATION:ep_1:AT_RISK:2",
+          "episode": "ep_1"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "level": "CRITICAL",
+          "kind": "ESCALATION",
+          "key": "ESCALATION:ep_1:CRITICAL:3",
+          "episode": "ep_1"
+        },
+        {
+          "at": "2026-12-17T11:47:00.000Z",
+          "level": "WATCH",
+          "kind": "ESCALATION",
+          "key": "ESCALATION:ep_2:WATCH:1",
+          "episode": "ep_2"
+        }
+      ],
+      "trace": [
+        {
+          "at": "2026-12-17T11:20:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "INITIAL_BASELINE_SAFE",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:23:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:25:00.000Z",
+          "risk": "WATCH",
+          "fresh": false,
+          "confirmed": "SAFE",
+          "reason": "CACHED_READ_NO_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:27:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "WATCH_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:WATCH:1",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:29:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:31:00.000Z",
+          "risk": "AT_RISK",
+          "fresh": true,
+          "confirmed": "AT_RISK",
+          "reason": "AT_RISK_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:AT_RISK:2",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:33:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "CRITICAL_IMMEDIATE_ESCALATION",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_1:CRITICAL:3",
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:39:00.000Z",
+          "risk": "CRITICAL",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "REMINDER_WAITING_FOR_ORIGINAL_DELIVERY",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:41:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "CRITICAL",
+          "reason": "AWAITING_RECOVERY_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:43:00.000Z",
+          "risk": "SAFE",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "CONFIRMED_RECOVERY_TO_SAFE_NO_PRIOR_CHANNEL_ALERT",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:45:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "SAFE",
+          "reason": "AWAITING_SECOND_FRESH_CONFIRMATION",
+          "shouldNotify": false,
+          "duplicate": false,
+          "status": "ACTIVE"
+        },
+        {
+          "at": "2026-12-17T11:47:00.000Z",
+          "risk": "WATCH",
+          "fresh": true,
+          "confirmed": "WATCH",
+          "reason": "WATCH_TWO_FRESH_CONFIRMATIONS",
+          "shouldNotify": true,
+          "key": "ESCALATION:ep_2:WATCH:1",
+          "duplicate": false,
+          "status": "ACTIVE"
         }
       ]
     }
-  ]
+  }
 }

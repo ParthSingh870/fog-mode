@@ -18,13 +18,16 @@ test('all five presets use every scenario, with deterministic JSON and Markdown'
   assert.equal(result.feasible + result.infeasible + result.excluded, result.combinations);
   assert.deepEqual(result.excludedScenarios, ['stale']);
   assert.equal(result.excluded, 5);
-  assert.equal(result.policy.notifications, null);
-  assert.equal(result.policy.alertChurn, null);
+  assert.equal(result.policy.actualDeliveries, null);
+  assert.equal(result.policy.metrics.length, 4);
+  assert.ok(result.policy.metrics.every(m => m.total === m.actionable + m.watch + m.unknown + m.recoveries));
 });
 
 test('changing held-out outcomes changes scoring but cannot affect any method', () => {
   const r = backtest([get('twin-late'), get('twin-on-time')], luggage);
   assert.deepEqual(r.rows[0]!.timeline, r.rows[1]!.timeline);
+  assert.deepEqual(r.rows[0]!.decisions, r.rows[1]!.decisions);
+  assert.deepEqual(r.rows[0]!.policyTrace, r.rows[1]!.policyTrace);
   assert.deepEqual(r.rows.map(row => row.feasible), [false, true]);
   const raw = r.metrics.find(m => m.method === 'marginOnly')!;
   const fog = r.metrics.find(m => m.method === 'fogMode')!;
@@ -39,7 +42,7 @@ test('changing held-out outcomes changes scoring but cannot affect any method', 
 test('Phase 4 cached profile misses remain visible without leaking later lifecycle events', () => {
   const r = backtest(cases());
   assert.equal(r.framesPerMethod, 120);
-  assert.equal(r.policy.evaluated, false);
+  assert.equal(r.policy.evaluated, true);
   const misses = r.rows.filter(row => row.feasible === false &&
     !row.timeline.some(check => r.warningLevels.includes(check.fogMode)));
   assert.deepEqual(misses.map(row => [row.scenario, row.passenger.profilePreset]),
