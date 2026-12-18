@@ -1,4 +1,4 @@
-# Fog Mode frontend — M1
+# Fog Mode frontend
 
 Check a two-train connection using the existing Fog Mode API and risk engine. The default demo is **SIMULATED**, not a tracking or notification service.
 
@@ -28,7 +28,13 @@ Open [Fog Mode](http://127.0.0.1:5173/). Vite proxies `/api/` to the local demo 
 2. The simulated clock is fixed at 17:05 IST. Arrival was observed at 16:50 and departure is predicted for 17:21. The original gap is 31 minutes, but only 16 minutes remain. Transfer progress is unknown.
 3. Return to Setup and try a different profile or enter 1–240 whole minutes under Custom. Submitting creates a new journey and runs the same backend evaluation. Other train/date/station combinations may have incomplete data.
 
-Setup validates numbers, origin dates and station codes. Monitor displays the assessment, suggested action, timing provenance, update ages and explanation. Replay is a pending page without playback controls.
+Setup validates numbers, origin dates and station codes. Monitor displays the assessment, suggested action, timing provenance, update ages and explanation.
+
+## Interactive Replay (M3)
+
+For Replay alone, only the frontend terminal is needed. Open [Replay](http://127.0.0.1:5173/#replay), keep **The connecting train** and **Luggage**, then press **Play**. Compare the scheduled departure with the latest estimate at each step. Use the slider or a previous timeline row to seek and pause. Changes to the transfer profile recalculate the visible history at the same clock time.
+
+The six simulations use receipt and clock steps, not real-time intervals. At 1× each step lasts four seconds. The browser evaluates synthetic inputs locally; Replay does not fetch live data or simulate notification delivery.
 
 ## Configuration and checks
 

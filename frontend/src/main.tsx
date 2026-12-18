@@ -5,8 +5,14 @@ import { describeError, journeyApi, readMode, type PublicJourneySummary } from '
 import { blank, demo } from './journey';
 import { Setup } from './Setup';
 import { Monitor } from './Monitor';
+import { Replay } from './replay/Replay';
+import type { Scenario } from './replay/engine';
 import '@fontsource-variable/plus-jakarta-sans';
 import './styles.css';
+import './replay/replay.css';
+
+declare const __REPLAY_SCENARIOS__: Scenario[];
+const scenarios = __REPLAY_SCENARIOS__;
 
 const pages = [['setup', 'Setup', Route], ['monitor', 'Monitor', Activity], ['replay', 'Replay', History]] as const;
 const currentPage = () => pages.find(([id]) => location.hash === '#' + id)?.[0] ?? 'setup';
@@ -19,7 +25,8 @@ function App({ mode }: { mode: PublicJourneySummary['dataMode'] }) {
   const [failure, setFailure] = useState('');
   const request = useRef<AbortController | null>(null);
   const main = useRef<HTMLElement>(null);
-  const ModeIcon = mode === 'SIMULATED' ? FlaskConical : mode === 'RECORDED' ? History : Radio;
+  const source = page === 'replay' ? 'SIMULATED' : mode;
+  const ModeIcon = source === 'SIMULATED' ? FlaskConical : source === 'RECORDED' ? History : Radio;
 
   useEffect(() => {
     function navigate() {
@@ -62,7 +69,7 @@ function App({ mode }: { mode: PublicJourneySummary['dataMode'] }) {
         {pages.map(([id, label, Icon]) => <a key={id} href={'#' + id}
           aria-current={page === id ? 'page' : undefined}><Icon size={18} aria-hidden />{label}</a>)}
       </nav>
-      <span className="mode"><ModeIcon size={15} aria-hidden />{mode}</span>
+      <span className="mode"><ModeIcon size={15} aria-hidden />{source}</span>
     </div></header>
     <main className="shell" ref={main} tabIndex={-1}>
       {page === 'setup' ? <Setup values={values} update={next => {
@@ -70,11 +77,10 @@ function App({ mode }: { mode: PublicJourneySummary['dataMode'] }) {
         setFailure('');
         if (pending) { request.current?.abort(); setPending(false); }
       }} mode={mode} pending={pending} failure={failure} submit={start} /> :
-        page === 'monitor' && journey ? <Monitor journey={journey} api={api} /> :
+        page === 'replay' ? <Replay scenarios={scenarios} /> :
+        journey ? <Monitor journey={journey} api={api} /> :
           <div className="panel empty">
-            {page === 'replay' ? <><History aria-hidden /><h1>Replay is coming later</h1>
-              <p>Historical journey playback is not available yet.</p></> :
-              <><TrainFront aria-hidden /><h1>No journey selected</h1><p>Set up your two trains to check the connection.</p></>}
+            <TrainFront aria-hidden /><h1>No journey selected</h1><p>Set up your two trains to check the connection.</p>
             <a className="primary" href="#setup">Go to setup</a>
           </div>}
     </main>
