@@ -732,3 +732,37 @@ describe('shared/engine messages', () => {
     expect(postImpMsg.hinglish).toContain('transfer progress confirm nahi hai');
   });
 });
+
+describe('post-arrival passenger guidance', () => {
+  it('uses the profile duration with a 30-minute floor for explanation and recovery wording', () => {
+    for (const [required, remaining, caution] of [
+      [15, 29, true], [25, 30, false], [30, 30, false],
+      [35, 32, true], [35, 35, false], [45, 40, true],
+      [45, 45, false], [60, 50, true], [60, 61, false],
+    ] as const) {
+      const departure = '2026-12-19T12:00:00+05:30';
+      const evaluation: RiskEvaluation = {
+        level: 'SAFE', transferState: 'ARRIVED_PROGRESS_UNKNOWN',
+        etaA: { at: '2026-12-19T10:00:00+05:30', provenance: 'observed' },
+        etdB: { at: departure, provenance: 'predicted' },
+        timeUntilDepartureMinutes: remaining, availableMinutes: 120,
+        evaluatedAt: new Date(Date.parse(departure) - remaining * 60_000).toISOString(),
+        stale: false, dataLabel: 'SIMULATED', reasons: ['TRANSFER_PROGRESS_UNKNOWN'],
+      };
+      const ctx = {
+        evaluation, requiredTransferMinutes: required, trainANumber: '99201',
+        trainBNumber: '99202', interchangeStation: 'PNBE',
+      };
+      expect(buildExplanation(ctx).en.includes('Only ')).toBe(caution);
+      expect(buildExplanation(ctx).hinglish.includes('Ab sirf')).toBe(caution);
+      for (const notifyLevel of ['SAFE', 'WATCH'] as const) {
+        const recovery = { ...ctx, alertKind: 'RECOVERY' as const, notifyLevel };
+        const text = buildPolicyNotificationText(recovery);
+        expect(text.en.includes('Check your platform immediately')).toBe(caution);
+        expect(text.hinglish.includes('Turant platform')).toBe(caution);
+        expect(formatTelegramAlertText({ ...recovery, language: 'en' })).toContain(text.en);
+        expect(formatTelegramAlertText({ ...recovery, language: 'hinglish' })).toContain(text.hinglish);
+      }
+    }
+  });
+});

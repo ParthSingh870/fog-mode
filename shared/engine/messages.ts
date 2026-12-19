@@ -8,6 +8,11 @@ export interface ExplanationContext {
   evaluation: RiskEvaluation;
 }
 
+// Guidance only. The passenger may already have completed part or all of the transfer.
+function postArrivalCautionMinutes(requiredTransferMinutes: number): number {
+  return Math.max(30, requiredTransferMinutes);
+}
+
 export interface TemplatedExplanation {
   en: string;
   hinglish: string;
@@ -231,7 +236,7 @@ export function buildExplanation(ctx: ExplanationContext): TemplatedExplanation 
       };
     }
 
-    if (remMins < 30 || ev.level !== 'SAFE') {
+    if (remMins < postArrivalCautionMinutes(ctx.requiredTransferMinutes) || ev.level !== 'SAFE') {
       return {
         en: `[${ev.dataLabel}] Your incoming train ${trainANumber} arrived at ${arrHm}. Your connecting train ${trainBNumber} is ${depLabelEn} at ${depHm}. Only ${remText} remain before expected departure. If you have not completed your transfer, check your platform and proceed promptly.`,
         hinglish: `[${ev.dataLabel}] Aapki train ${trainANumber} ${arrHm} par pahunch chuki hai. Agli train ${trainBNumber} ${depHm} par nikalne ki ummeed hai. Ab sirf ${remText} bache hain. Agar aapne transfer poora nahi kiya hai, toh turant platform check karein aur jaldi niklein.`,
@@ -364,7 +369,7 @@ export function buildPolicyNotificationText(
               hinglish: `[${ev.dataLabel}] ${interchangeStation} par update: ${trainBNumber} ka expected departure (${depHm} IST) bina departure confirmation ke beet chuka hai. Transfer progress confirm nahi hai — turant platform check karein aur alternatives dekhein.`,
             };
           }
-          if (remMins < 30) {
+          if (remMins < postArrivalCautionMinutes(ctx.requiredTransferMinutes)) {
             return {
               en: `[${ev.dataLabel}] Update at ${interchangeStation}: your connection between ${trainANumber} and ${trainBNumber} has improved since the earlier warning, while only ${remText} remain before expected ${depHm} IST departure and transfer progress is unconfirmed. Check your platform immediately and proceed promptly.`,
               hinglish: `[${ev.dataLabel}] ${interchangeStation} par update: pichle warning ke baad ${trainANumber} aur ${trainBNumber} ka connection pehle se behtar hua hai, lekin ${depHm} IST expected departure mein sirf ${remText} bache hain aur transfer progress confirm nahi hai. Turant platform check karein aur jaldi niklein.`,
@@ -404,7 +409,7 @@ export function buildPolicyNotificationText(
             hinglish: `[${ev.dataLabel}] ${interchangeStation} par update: ${trainBNumber} ka expected departure (${depHm} IST) bina departure confirmation ke beet chuka hai. Transfer progress confirm nahi hai — turant platform check karein aur alternatives dekhein.`,
           };
         }
-        if (remMins < 30) {
+        if (remMins < postArrivalCautionMinutes(ctx.requiredTransferMinutes)) {
           return {
             en: `[${ev.dataLabel}] Update at ${interchangeStation}: ${trainBNumber} departure is expected at ${depHm} IST, easing the original transfer gap, but only ${remText} remain before departure and transfer progress is unconfirmed. Check your platform immediately and proceed promptly.`,
             hinglish: `[${ev.dataLabel}] ${interchangeStation} par update: ${trainBNumber} ab ${depHm} IST par nikalne ki ummeed hai jisse original transfer gap behtar hua hai, lekin departure mein ab sirf ${remText} bache hain aur transfer progress confirm nahi hai. Turant platform check karein aur jaldi pahunchein.`,
