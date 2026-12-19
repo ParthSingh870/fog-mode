@@ -367,11 +367,26 @@ export function decide(input: DecideInput): PolicyDecision {
   }
 
   // Trustworthy non-UNKNOWN data clears active UNKNOWN gate
-  next.unknownNoticeActive = false;
-  next.staleNotified = false;
+  if (!ev.stale) {
+    next.unknownNoticeActive = false;
+    next.staleNotified = false;
+  }
 
-  // 4. Handle disproved MISSED_ESTIMATED when newer evidence shows connecting train is NOT missed
+  // 4. Handle disproved MISSED_ESTIMATED only when fresh non-stale evidence shows connecting train is NOT missed
   if (prev.missedEstimatedNotifiedInEpisode && ev.level !== 'MISSED') {
+    if (ev.stale || !isFreshUpdate) {
+      next.unknownNoticeActive = prev.unknownNoticeActive;
+      next.staleNotified = prev.staleNotified;
+      return {
+        action: 'NONE',
+        shouldNotify: false,
+        episodeKey: prev.episodeId,
+        reason: 'CACHED_READ_NO_CLEARANCE',
+        isFreshUpdate: false,
+        nextState: next,
+      };
+    }
+
     const ep = ensureEpisode(next);
     const nextEsc = (next.escalationSeq ?? 0) + 1;
     next.escalationSeq = nextEsc;
@@ -397,8 +412,23 @@ export function decide(input: DecideInput): PolicyDecision {
     };
   }
 
-  // 5. Handle MISSED_ESTIMATED (immediate cautious alert, keeps journey ACTIVE)
+  // 5. Handle MISSED_ESTIMATED (immediate cautious alert on fresh non-stale evidence; keeps journey ACTIVE)
   if (ev.level === 'MISSED' && ev.missedCertainty === 'ESTIMATED') {
+    if (ev.stale || !isFreshUpdate) {
+      next.unknownNoticeActive = prev.unknownNoticeActive;
+      next.staleNotified = prev.staleNotified;
+      return {
+        action: 'NONE',
+        shouldNotify: false,
+        episodeKey: prev.episodeId,
+        reason: prev.missedEstimatedNotifiedInEpisode
+          ? 'ESTIMATED_MISSED_ALREADY_NOTIFIED'
+          : 'CACHED_READ_NO_ESTIMATED_MISS',
+        isFreshUpdate: false,
+        nextState: next,
+      };
+    }
+
     clearPendingCounts(next);
     const ep = ensureEpisode(next);
     next.confirmedLevel = 'MISSED';
