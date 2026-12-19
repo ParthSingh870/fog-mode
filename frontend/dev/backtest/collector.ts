@@ -15,7 +15,7 @@ const manifest = z.object({
   schemaVersion: z.literal(1), campaignKey: z.string().regex(/^\d{3,10}_\d{3,10}_[A-Z0-9]{2,10}$/),
   updatedAt: timestamp, campaignHttpAttemptsUsed: z.number().int().nonnegative(),
   campaignCap: z.number().int().positive(), failedTrainKeys: z.array(z.string()).default([]),
-  pairs: z.record(z.unknown()),
+  pairs: z.record(z.string(), z.unknown()),
 });
 const train = z.string().regex(/^\d{3,10}$/);
 const identity = z.object({
@@ -149,7 +149,7 @@ export function loadCampaign(input: string) {
   for (const [i, key] of keys.entries()) {
     const id = i + 1;
     try {
-      const row = z.record(z.unknown()).parse(pairs[key]);
+      const row = z.record(z.string(), z.unknown()).parse(pairs[key]);
       requireField(row.status === 'COMPLETE', 'not_complete');
       requireField(row.trainAValid === true && row.trainBValid === true, 'invalid_train_flags');
       requireField(row.replayReady === true, 'not_replay_ready');

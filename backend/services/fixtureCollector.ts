@@ -378,7 +378,7 @@ const ManifestSchema = z.object({
   campaignHttpAttemptsUsed: z.number().int().min(0),
   campaignCap: z.number().int().min(1),
   failedTrainKeys: z.array(z.string()).default([]),
-  pairs: z.record(z.unknown()).default({}),
+  pairs: z.record(z.string(), z.unknown()).default({}),
 });
 
 export interface CaptureLedgerEvent {
