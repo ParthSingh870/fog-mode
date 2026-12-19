@@ -1,52 +1,73 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 
 const root = process.cwd();
 const isTestMode = process.argv.includes('--test');
 
-function hasBacktestTests(dir) {
-  if (!existsSync(dir)) return false;
-  for (const entry of readdirSync(dir)) {
-    const full = path.join(dir, entry);
-    const st = statSync(full);
-    if (st.isDirectory()) {
-      if (hasBacktestTests(full)) return true;
-    } else if (/\.test\.ts$/.test(entry)) {
-      return true;
-    }
-  }
-  return false;
-}
+const frontendDir = path.join(root, 'frontend');
+
+const REQUIRED_BACKTEST_TESTS = [
+  'tests/backtest.test.ts',
+  'tests/policy-backtest.test.ts',
+  'tests/urgency.test.ts',
+  'tests/historical.test.ts',
+  'tests/stations.test.ts',
+];
 
 if (isTestMode) {
-  const backtestDir = path.join(root, 'backtest');
-  if (!hasBacktestTests(backtestDir)) {
-    console.log(
-      '[test:backtest] backtest/**/*.test.ts is not available yet (owned by Track F / Nilesh). Skipping cleanly until added.'
+  const resolvedPaths = REQUIRED_BACKTEST_TESTS.map((relPath) => ({
+    relPath: path.posix.join('frontend', relPath),
+    argPath: relPath,
+    fullPath: path.resolve(frontendDir, relPath),
+  }));
+  const missing = resolvedPaths.filter((entry) => !existsSync(entry.fullPath));
+  if (missing.length > 0) {
+    console.error(
+      `[test:backtest] Missing required backtest suite file(s): ${missing
+        .map((m) => m.relPath)
+        .join(', ')}`
     );
-    process.exit(0);
+    process.exit(1);
   }
-  const res = spawnSync('npx', ['vitest', 'run', 'backtest'], {
-    cwd: root,
-    stdio: 'inherit',
-    shell: process.platform === 'win32',
-  });
+
+  const res = spawnSync(
+    process.execPath,
+    ['--import', 'tsx', '--test', ...resolvedPaths.map((entry) => entry.fullPath)],
+    {
+      // Run from frontend/ so tsx loads frontend/tsconfig.json ("jsx": "react-jsx") for TSX tests.
+      cwd: frontendDir,
+      stdio: 'inherit',
+    }
+  );
+  if (res.error) {
+    console.error(res.error);
+    process.exit(1);
+  }
+  if (res.signal) {
+    console.error(`[test:backtest] Terminated by signal ${res.signal}`);
+    process.exit(1);
+  }
   process.exit(res.status ?? 1);
 }
 
 const entry = path.join(root, 'backtest', 'run.ts');
 if (!existsSync(entry)) {
-  console.log(
-    '[backtest] backtest/run.ts is not available yet (owned by Track F / Nilesh). Once created, "npm run backtest" will execute it.'
-  );
-  process.exit(0);
+  console.error('[backtest] backtest/run.ts not found.');
+  process.exit(1);
 }
 
 const passthrough = process.argv.slice(2);
-const res = spawnSync('npx', ['tsx', entry, ...passthrough], {
-  cwd: root,
-  stdio: 'inherit',
-  shell: process.platform === 'win32',
-});
+const res = spawnSync(
+  process.execPath,
+  ['--import', 'tsx', entry, ...passthrough],
+  {
+    cwd: root,
+    stdio: 'inherit',
+  }
+);
+if (res.error) {
+  console.error(res.error);
+  process.exit(1);
+}
 process.exit(res.status ?? 1);

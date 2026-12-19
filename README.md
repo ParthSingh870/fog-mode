@@ -168,9 +168,9 @@ The local proof uses temporary resources and simulated data. It needs no live ra
 
 ## 12. Testing & Verification
 
-Latest recorded verification results as of commit `1f002fe` (B6.1; not re-run during this docs-only task):
+Latest verified suite results (re-verified through B6.6; `test:ddb` and `test:localstack` executed in B6.4 on `d56f02c`):
 
-| Suite / Command | Recorded Result | Environment / Notes |
+| Suite / Command | Verified Result | Environment / Notes |
 |---|---|---|
 | `npm run typecheck` & `npm run build:lambdas` | **PASS** | Root `tsc --noEmit` + `dist/lambdas/{api,monitorTick}.js` |
 | `npm test` | **348 passed, 1 skipped** | Offline unit suite; `1` Windows `EPERM` symlink test skipped in `privateSamplePath.test.ts` |
@@ -178,10 +178,11 @@ Latest recorded verification results as of commit `1f002fe` (B6.1; not re-run du
 | `npm run test:ddb` | **23 passed** | DynamoDB Local integration (`dynamoRepo.ddb.test.ts` + `outbox.ddb.test.ts`) |
 | `npm run test:localstack` | **5 passed** | LocalStack + DDB integration (`localstack.e2e.test.ts` + `awsProof.localstack.test.ts`) |
 | `npm --prefix frontend run typecheck` & `build` | **PASS** | Frontend TypeScript check & Vite bundle (`frontend/dist/`) |
-| `npm --prefix frontend test` | **99 passed** (standalone Windows CMD) | In unprivileged sandboxed Windows shells, `historical.test.ts:118` fails `EPERM` on `fs.symlinkSync` (98/99) |
-| `npm audit` & `npm --prefix frontend audit` | **0 vulnerabilities** | Last recorded check after `d7423d4` |
+| `npm --prefix frontend test` | **99 passed** (host Windows/Linux) | Runs all frontend & backtesting suites (`99` tests total; unprivileged sandboxed Windows shells fail `EPERM` on `historical.test.ts:118` symlink) |
+| `npm run test:backtest` | **36 passed** (subset of `99` frontend tests) | Runs the `5` backtesting/historical/station suites (`frontend/tests/{backtest,policy-backtest,urgency,historical,stations}.test.ts`) via `node --import tsx --test` (counted inside the `99` frontend tests, not in addition to them) |
+| `npm audit` & `npm --prefix frontend audit` | **0 vulnerabilities** | Verified on `d56f02c` |
 
-*(Previously recorded verification arithmetic across commits `d7423d4` and `1f002fe`: `348` backend + `6` private + `23` DynamoDB + `5` LocalStack + `99` frontend = **`481` passed**, with **`1`** additional Windows backend symlink test skipped.)*
+*(Unique automated test arithmetic without double-counting: `348` backend + `6` private + `23` DynamoDB + `5` LocalStack + `99` frontend [including the `36` backtest cases from `npm run test:backtest`] = **`481` unique passed**, with **`1`** Windows backend symlink test skipped.)*
 
 ---
 
