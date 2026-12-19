@@ -15,6 +15,9 @@ import {
   type AckRecord,
   type AckRepo,
   type AlertState,
+  type AlternativesCacheEntry,
+  type AlternativesCacheRepo,
+  type AlternativesCooldownClaimResult,
   type BudgetRepo,
   type BudgetState,
   type CommitTickEvaluationParams,
@@ -2692,6 +2695,200 @@ export class DynamoTelegramRepo implements TelegramRepo {
   }
 }
 
+export class DynamoAlternativesCacheRepo implements AlternativesCacheRepo {
+  constructor(
+    private readonly doc: DynamoDBDocumentClient,
+    private readonly tableName: string
+  ) {}
+
+  private cachePk(cacheKey: string): string {
+    return `ALTS#${cacheKey}`;
+  }
+
+  private claimPk(claimKey: string): string {
+    return `ALTS_CLAIM#${claimKey}`;
+  }
+
+  async get(
+    cacheKey: string,
+    nowEpochSeconds = Math.floor(Date.now() / 1000)
+  ): Promise<AlternativesCacheEntry | null> {
+    const res = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: { PK: this.cachePk(cacheKey), SK: 'LATEST' },
+        ConsistentRead: true,
+      })
+    );
+    const item = res.Item;
+    if (!item || !item.entry) return null;
+    const entry = item.entry as AlternativesCacheEntry;
+    const exp = typeof item.expiresAtEpoch === 'number' ? item.expiresAtEpoch : entry.expiresAtEpochSeconds;
+    const ttl = typeof item.ttl === 'number' ? item.ttl : entry.ttlEpochSeconds;
+    if (exp <= nowEpochSeconds || ttl <= nowEpochSeconds) {
+      return null;
+    }
+    return entry;
+  }
+
+  async put(
+    entry: AlternativesCacheEntry,
+    nowEpochSeconds = Math.floor(Date.now() / 1000)
+  ): Promise<boolean> {
+    const fetchedAtUtc = toUtcIso(entry.fetchedAt);
+    const itemPayload: Record<string, unknown> = {
+      PK: this.cachePk(entry.cacheKey),
+      SK: 'LATEST',
+      entityType: 'ALTS_CACHE',
+      dataLabel: entry.dataLabel,
+      fromStation: entry.fromStation,
+      toStation: entry.toStation,
+      boardingDate: entry.boardingDate,
+      variant: entry.variant,
+      fetchedAtUtc,
+      expiresAtEpoch: entry.expiresAtEpochSeconds,
+      ttl: entry.ttlEpochSeconds,
+      entry,
+    };
+
+    const sizeBytes = Buffer.byteLength(JSON.stringify(itemPayload), 'utf8');
+    if (sizeBytes > 350_000) {
+      throw new Error(`Alternatives cache entry exceeds safe DynamoDB limit (${sizeBytes} bytes).`);
+    }
+
+    try {
+      await this.doc.send(
+        new PutCommand({
+          TableName: this.tableName,
+          Item: itemPayload,
+          ConditionExpression:
+            'attribute_not_exists(PK) OR fetchedAtUtc < :newFetchedAtUtc OR (attribute_exists(expiresAtEpoch) AND expiresAtEpoch <= :nowEpoch)',
+          ExpressionAttributeValues: {
+            ':newFetchedAtUtc': fetchedAtUtc,
+            ':nowEpoch': nowEpochSeconds,
+          },
+        })
+      );
+      return true;
+    } catch (err) {
+      if (isConditionalFailure(err)) return false;
+      throw err;
+    }
+  }
+
+  async tryClaimRefresh(params: {
+    claimKey: string;
+    claimToken: string;
+    nowUtcIso: string;
+    claimExpiresAtUtc: string;
+    minCooldownSeconds: number;
+  }): Promise<AlternativesCooldownClaimResult> {
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const claimExpUtc = toUtcIso(params.claimExpiresAtUtc);
+    const nowEpoch = Math.floor(Date.parse(nowUtc) / 1000);
+    const ttl = nowEpoch + Math.max(3600, params.minCooldownSeconds + 300);
+
+    try {
+      await this.doc.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { PK: this.claimPk(params.claimKey), SK: 'STATE' },
+          UpdateExpression:
+            'SET entityType = :et, claimToken = :token, claimExpiresAtUtc = :claimExp, updatedAt = :nowUtc, #ttl = :ttl',
+          ConditionExpression:
+            'attribute_not_exists(PK) OR ((attribute_not_exists(nextAllowedRefreshAtUtc) OR nextAllowedRefreshAtUtc <= :nowUtc) AND (attribute_not_exists(claimExpiresAtUtc) OR claimExpiresAtUtc <= :nowUtc))',
+          ExpressionAttributeNames: { '#ttl': 'ttl' },
+          ExpressionAttributeValues: {
+            ':et': 'ALTS_REFRESH_CLAIM',
+            ':token': params.claimToken,
+            ':claimExp': claimExpUtc,
+            ':nowUtc': nowUtc,
+            ':ttl': ttl,
+          },
+        })
+      );
+      return { acquired: true, reason: 'ACQUIRED' };
+    } catch (err) {
+      if (!isConditionalFailure(err)) throw err;
+      const cur = await this.doc.send(
+        new GetCommand({
+          TableName: this.tableName,
+          Key: { PK: this.claimPk(params.claimKey), SK: 'STATE' },
+          ConsistentRead: true,
+        })
+      );
+      const nextAllowed =
+        typeof cur.Item?.nextAllowedRefreshAtUtc === 'string'
+          ? cur.Item.nextAllowedRefreshAtUtc
+          : undefined;
+      if (nextAllowed && nextAllowed > nowUtc) {
+        return {
+          acquired: false,
+          reason: 'COOLDOWN_ACTIVE',
+          nextAllowedRefreshAt: nextAllowed,
+        };
+      }
+      return { acquired: false, reason: 'IN_FLIGHT_CONFLICT' };
+    }
+  }
+
+  async completeRefreshClaim(params: {
+    claimKey: string;
+    claimToken: string;
+    nowUtcIso: string;
+    nextAllowedRefreshAtUtc: string;
+    ttlEpochSeconds: number;
+  }): Promise<boolean> {
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const nextAllowedUtc = toUtcIso(params.nextAllowedRefreshAtUtc);
+    try {
+      await this.doc.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { PK: this.claimPk(params.claimKey), SK: 'STATE' },
+          UpdateExpression:
+            'SET nextAllowedRefreshAtUtc = :nextAllowed, updatedAt = :nowUtc, #ttl = :ttl REMOVE claimToken, claimExpiresAtUtc',
+          ConditionExpression: 'attribute_exists(PK) AND claimToken = :token',
+          ExpressionAttributeNames: { '#ttl': 'ttl' },
+          ExpressionAttributeValues: {
+            ':nextAllowed': nextAllowedUtc,
+            ':nowUtc': nowUtc,
+            ':ttl': params.ttlEpochSeconds,
+            ':token': params.claimToken,
+          },
+        })
+      );
+      return true;
+    } catch (err) {
+      if (isConditionalFailure(err)) return false;
+      throw err;
+    }
+  }
+
+  async releaseRefreshClaim(params: {
+    claimKey: string;
+    claimToken: string;
+  }): Promise<boolean> {
+    try {
+      await this.doc.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { PK: this.claimPk(params.claimKey), SK: 'STATE' },
+          UpdateExpression: 'REMOVE claimToken, claimExpiresAtUtc',
+          ConditionExpression: 'attribute_exists(PK) AND claimToken = :token',
+          ExpressionAttributeValues: {
+            ':token': params.claimToken,
+          },
+        })
+      );
+      return true;
+    } catch (err) {
+      if (isConditionalFailure(err)) return false;
+      throw err;
+    }
+  }
+}
+
 export function createDynamoRepos(
   doc: DynamoDBDocumentClient,
   tableName = 'FogMode'
@@ -2706,5 +2903,6 @@ export function createDynamoRepos(
     watchdog: new DynamoWatchdogRepo(doc, tableName),
     ticks: new DynamoTickDedupeRepo(doc, tableName),
     telegram: new DynamoTelegramRepo(doc, tableName),
+    alternativesCache: new DynamoAlternativesCacheRepo(doc, tableName),
   };
 }

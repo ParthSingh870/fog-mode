@@ -7,7 +7,10 @@ import type {
 } from '../../shared/types';
 import { TelegramApiError, type ITelegramClient } from './telegramClient';
 import { redactTelegramSecrets } from './telegramConfig';
-import { buildGotItCallbackData } from './telegramPollerService';
+import {
+  buildAlternativesCallbackData,
+  buildGotItCallbackData,
+} from './telegramPollerService';
 
 export class NonRetryableDeliveryError extends Error {
   constructor(message: string) {
@@ -114,6 +117,14 @@ export class TelegramOutboxSink implements OutboxDeliverySink {
       record.level !== 'SAFE' &&
       record.level !== 'UNKNOWN';
 
+    const supportsAlternatives =
+      (record.alertKind === 'ESCALATION' ||
+        record.alertKind === 'REMINDER' ||
+        record.alertKind === 'MISSED_ESTIMATED' ||
+        record.alertKind === 'MISSED_CONFIRMED') &&
+      record.level !== 'SAFE' &&
+      record.level !== 'UNKNOWN';
+
     const callbackData =
       record.callbackData ??
       buildGotItCallbackData({
@@ -122,16 +133,31 @@ export class TelegramOutboxSink implements OutboxDeliverySink {
         level: record.level,
       });
 
+    const altCallbackData = buildAlternativesCallbackData({
+      journeyId: record.journeyId,
+      episode: record.episode,
+      level: record.level,
+    });
+
     const buttonLabel =
       journey.language === 'hinglish' ? 'Got it / Samajh gaya ✓' : 'Got it ✓';
+    const altButtonLabel =
+      journey.language === 'hinglish' ? 'Alternatives dekhein' : 'View Alternatives';
+
+    const keyboardRows: Array<Array<{ text: string; callback_data: string }>> = [];
+    if (supportsGotIt) {
+      keyboardRows.push([{ text: buttonLabel, callback_data: callbackData }]);
+    }
+    if (supportsAlternatives) {
+      keyboardRows.push([{ text: altButtonLabel, callback_data: altCallbackData }]);
+    }
 
     try {
       const sent = await this.telegram.sendMessage({
         chatId: journey.telegramChatId,
         text: record.messageText,
-        replyMarkup: supportsGotIt
-          ? { inline_keyboard: [[{ text: buttonLabel, callback_data: callbackData }]] }
-          : undefined,
+        replyMarkup:
+          keyboardRows.length > 0 ? { inline_keyboard: keyboardRows } : undefined,
       });
       return {
         delivered: true,

@@ -6,6 +6,11 @@ import { createDynamoRepos } from '../repositories/dynamoRepo';
 import { createInMemoryRepos, type RepoBundle } from '../repositories/inMemoryRepo';
 import { resolveBudgetCycleKey } from '../repositories/timeUtils';
 import {
+  createDefaultAlternativesProviders,
+  type AlternativesProvider,
+} from '../services/alternativesProviders';
+import { getJourneyAlternatives } from '../services/alternativesService';
+import {
   JourneyUnauthorizedError,
   authenticateJourneyRequest,
 } from '../services/authService';
@@ -53,10 +58,14 @@ const JSON_HEADERS = {
   'access-control-allow-headers': 'content-type,authorization,x-journey-token',
 };
 
-function json(statusCode: number, payload: unknown): ApiGatewayResult {
+function json(
+  statusCode: number,
+  payload: unknown,
+  extraHeaders?: Record<string, string>
+): ApiGatewayResult {
   return {
     statusCode,
-    headers: JSON_HEADERS,
+    headers: extraHeaders ? { ...JSON_HEADERS, ...extraHeaders } : JSON_HEADERS,
     body: JSON.stringify(payload),
   };
 }
@@ -88,9 +97,14 @@ export interface ApiHandlerDeps {
   nowIso?: () => string;
   resolveNowIsoForJourney?: (journeyId: string) => string | undefined;
   resolveReposForJourney?: (journeyId: string) => RepoBundle | undefined;
+  alternativesProviders?: Partial<Record<DataLabel, AlternativesProvider>>;
+  resolveAlternativesProvidersForJourney?: (
+    journeyId: string
+  ) => Partial<Record<DataLabel, AlternativesProvider>> | undefined;
   allowLocalRecordedFallback?: boolean;
   allowSimulatedFallback?: boolean;
   privateSamplesDir?: string;
+  maxAlternativesUpstreamRequests?: number;
   defaultDataMode?: DataLabel;
   strictDataMode?: DataLabel;
   mockTelegramLink?: boolean;
@@ -221,6 +235,41 @@ export function createApiHandler(deps: ApiHandlerDeps) {
           profile: process.env.FOGMODE_PROFILE,
         });
         return json(200, result);
+      }
+
+      const alternativesMatch = /^\/journeys\/([^/]+)\/alternatives$/.exec(reqPath);
+      if (method === 'GET' && alternativesMatch) {
+        const journeyId = decodeURIComponent(
+          event.pathParameters?.id ?? alternativesMatch[1] ?? ''
+        );
+        const journey = await authenticateJourneyRequest(
+          journeyId,
+          event.headers,
+          deps.repos,
+          (id) => new JourneyNotFoundError(id)
+        );
+        const profile = process.env.FOGMODE_PROFILE;
+        const providers =
+          deps.resolveAlternativesProvidersForJourney?.(journeyId) ??
+          deps.alternativesProviders ??
+          createDefaultAlternativesProviders({
+            profile,
+            allowLocalRecordedFallback: deps.allowLocalRecordedFallback,
+            privateSamplesDir: deps.privateSamplesDir,
+            budgetRepo: deps.repos.budget,
+          });
+        const result = await getJourneyAlternatives(journey, reposForJourney(journeyId), {
+          nowIso: nowIsoForJourney(journeyId),
+          profile,
+          allowLocalRecordedFallback: deps.allowLocalRecordedFallback,
+          allowSimulatedFallback: deps.allowSimulatedFallback,
+          privateSamplesDir: deps.privateSamplesDir,
+          alternativesProviders: providers,
+          ...(deps.maxAlternativesUpstreamRequests !== undefined
+            ? { maxUpstreamRequests: deps.maxAlternativesUpstreamRequests }
+            : {}),
+        });
+        return json(200, result, { 'cache-control': 'private, no-store' });
       }
 
       const ackMatch = /^\/journeys\/([^/]+)\/acknowledge$/.exec(reqPath);

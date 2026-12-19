@@ -6,6 +6,9 @@ import {
   type AckRecord,
   type AckRepo,
   type AlertState,
+  type AlternativesCacheEntry,
+  type AlternativesCacheRepo,
+  type AlternativesCooldownClaimResult,
   type BudgetRepo,
   type BudgetState,
   type CommitTickEvaluationParams,
@@ -1437,6 +1440,117 @@ export class InMemoryTelegramRepo implements TelegramRepo {
   }
 }
 
+export class InMemoryAlternativesCacheRepo implements AlternativesCacheRepo {
+  private readonly entries = new Map<string, AlternativesCacheEntry>();
+  private readonly claims = new Map<
+    string,
+    {
+      claimToken?: string;
+      claimExpiresAtUtc?: string;
+      nextAllowedRefreshAtUtc?: string;
+      ttlEpochSeconds: number;
+    }
+  >();
+
+  async get(
+    cacheKey: string,
+    nowEpochSeconds = Math.floor(Date.now() / 1000)
+  ): Promise<AlternativesCacheEntry | null> {
+    const item = this.entries.get(cacheKey);
+    if (!item) return null;
+    if (item.expiresAtEpochSeconds <= nowEpochSeconds || item.ttlEpochSeconds <= nowEpochSeconds) {
+      return null;
+    }
+    return clone(item);
+  }
+
+  async put(
+    entry: AlternativesCacheEntry,
+    nowEpochSeconds = Math.floor(Date.now() / 1000)
+  ): Promise<boolean> {
+    const sizeBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8');
+    if (sizeBytes > 350_000) {
+      throw new Error(`Alternatives cache entry exceeds safe item size limit (${sizeBytes} bytes).`);
+    }
+    const existing = this.entries.get(entry.cacheKey);
+    const newFetchedUtc = toUtcIso(entry.fetchedAt);
+    if (existing) {
+      const existingExpired =
+        existing.expiresAtEpochSeconds <= nowEpochSeconds ||
+        existing.ttlEpochSeconds <= nowEpochSeconds;
+      const existingFetchedUtc = toUtcIso(existing.fetchedAt);
+      if (!existingExpired && newFetchedUtc <= existingFetchedUtc) {
+        return false;
+      }
+    }
+    this.entries.set(entry.cacheKey, clone(entry));
+    return true;
+  }
+
+  async tryClaimRefresh(params: {
+    claimKey: string;
+    claimToken: string;
+    nowUtcIso: string;
+    claimExpiresAtUtc: string;
+    minCooldownSeconds: number;
+  }): Promise<AlternativesCooldownClaimResult> {
+    const nowUtc = toUtcIso(params.nowUtcIso);
+    const claimExpUtc = toUtcIso(params.claimExpiresAtUtc);
+    const cur = this.claims.get(params.claimKey);
+    if (cur) {
+      if (cur.nextAllowedRefreshAtUtc && cur.nextAllowedRefreshAtUtc > nowUtc) {
+        return {
+          acquired: false,
+          reason: 'COOLDOWN_ACTIVE',
+          nextAllowedRefreshAt: cur.nextAllowedRefreshAtUtc,
+        };
+      }
+      if (cur.claimExpiresAtUtc && cur.claimExpiresAtUtc > nowUtc) {
+        return {
+          acquired: false,
+          reason: 'IN_FLIGHT_CONFLICT',
+        };
+      }
+    }
+
+    const nowEpoch = Math.floor(Date.parse(nowUtc) / 1000);
+    this.claims.set(params.claimKey, {
+      claimToken: params.claimToken,
+      claimExpiresAtUtc: claimExpUtc,
+      nextAllowedRefreshAtUtc: cur?.nextAllowedRefreshAtUtc,
+      ttlEpochSeconds: nowEpoch + Math.max(3600, params.minCooldownSeconds + 300),
+    });
+    return { acquired: true, reason: 'ACQUIRED' };
+  }
+
+  async completeRefreshClaim(params: {
+    claimKey: string;
+    claimToken: string;
+    nowUtcIso: string;
+    nextAllowedRefreshAtUtc: string;
+    ttlEpochSeconds: number;
+  }): Promise<boolean> {
+    const cur = this.claims.get(params.claimKey);
+    if (!cur || cur.claimToken !== params.claimToken) return false;
+    cur.claimToken = undefined;
+    cur.claimExpiresAtUtc = undefined;
+    cur.nextAllowedRefreshAtUtc = toUtcIso(params.nextAllowedRefreshAtUtc);
+    cur.ttlEpochSeconds = params.ttlEpochSeconds;
+    return true;
+  }
+
+  async releaseRefreshClaim(params: {
+    claimKey: string;
+    claimToken: string;
+  }): Promise<boolean> {
+    const cur = this.claims.get(params.claimKey);
+    if (!cur || cur.claimToken !== params.claimToken) return false;
+    cur.claimToken = undefined;
+    cur.claimExpiresAtUtc = undefined;
+    return true;
+  }
+}
+
 export interface RepoBundle {
   journeys: JourneyRepo;
   snapshots: SnapshotRepo;
@@ -1447,6 +1561,7 @@ export interface RepoBundle {
   watchdog: WatchdogRepo;
   ticks: TickDedupeRepo;
   telegram?: TelegramRepo;
+  alternativesCache?: AlternativesCacheRepo;
 }
 
 export function createInMemoryRepos(): RepoBundle {
@@ -1465,5 +1580,6 @@ export function createInMemoryRepos(): RepoBundle {
     watchdog: new InMemoryWatchdogRepo(),
     ticks,
     telegram: new InMemoryTelegramRepo(journeys),
+    alternativesCache: new InMemoryAlternativesCacheRepo(),
   };
 }

@@ -6,7 +6,12 @@ import { createDynamoRepos } from '../repositories/dynamoRepo';
 import { PollerLeaseLostError, toUtcIso } from '../repositories/timeUtils';
 import { HttpTelegramClient, TelegramApiError, type ITelegramClient } from '../services/telegramClient';
 import { loadTelegramConfig, redactTelegramSecrets } from '../services/telegramConfig';
-import { pollTelegramOnce, type TelegramPollSummary } from '../services/telegramPollerService';
+import {
+  pollTelegramOnce,
+  type TelegramAlternativesDeps,
+  type TelegramPollSummary,
+} from '../services/telegramPollerService';
+import { createDefaultAlternativesProviders } from '../services/alternativesProviders';
 
 async function defaultSleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
@@ -30,6 +35,7 @@ export interface TelegramWorkerLoopOptions {
   stopOnLeaseLoss?: boolean;
   maxConsecutiveConflicts?: number;
   signalRef?: { shuttingDown: boolean };
+  alternativesDeps?: TelegramAlternativesDeps;
   onSummary?: (summary: TelegramPollSummary) => void;
   onError?: (redactedMessage: string) => void;
 }
@@ -158,6 +164,7 @@ export async function runTelegramWorkerLoop(
           timeoutSeconds: pollTimeoutSeconds,
           leaseFencing: { ownerId, claimToken: tokenForPoll },
           requireLeaseFencing: true,
+          alternativesDeps: opts.alternativesDeps,
         });
         pollsCompleted += 1;
         errorStreak = 0;
@@ -265,10 +272,19 @@ async function main(): Promise<void> {
   process.on('SIGTERM', () => onSignal('SIGTERM'));
 
   const runOnce = process.argv.includes('--once');
+  const runtimeProfile = (process.env.FOGMODE_PROFILE ?? 'demo').trim().toLowerCase();
   const stats = await runTelegramWorkerLoop({
     repos,
     telegram,
     runOnce,
+    alternativesDeps: {
+      profile: runtimeProfile,
+      alternativesProviders: createDefaultAlternativesProviders({
+        profile: runtimeProfile,
+        allowLocalRecordedFallback: runtimeProfile !== 'prod',
+        budgetRepo: repos.budget,
+      }),
+    },
     onSummary: (summary) => {
       if (summary.fetchedUpdates > 0 || summary.errors.length > 0) {
         console.log(JSON.stringify(summary));
