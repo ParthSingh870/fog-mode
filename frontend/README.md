@@ -4,21 +4,19 @@ Check a two-train connection using the existing Fog Mode API and risk engine. Th
 
 See the [submission runbook](../docs/frontend.md) for a clean-checkout checklist, security limitations and mode switching.
 
-## Run locally (Windows PowerShell)
+## Run locally (Windows PowerShell from repository root)
 
-Tested with Node 22.17 and npm 10. The demo imports existing repository modules, so both root and frontend dependencies must be present. For a fresh checkout only, run `npm.cmd ci` and then `npm.cmd --prefix frontend ci` from the repository root. No credentials, Docker, AWS account or railway API calls are needed for the demo.
+Tested with Node 22 and npm 10. All commands below must be executed from the **repository root** (`fog-mode/`), because the frontend imports shared repository modules and requires both root and frontend dependency trees. For a fresh checkout, run `npm.cmd ci` and then `npm.cmd --prefix frontend ci` from the repository root. No credentials, Docker, AWS account, or railway API calls are needed for the demo.
 
-Terminal 1 — seeded API:
+Terminal 1 — seeded fixed-frame API (run from repository root):
 
 ```powershell
-Set-Location C:\Users\niles\fog-mode
 npm.cmd --prefix frontend run api:demo
 ```
 
-Terminal 2 — frontend:
+Terminal 2 — frontend dev server (run from repository root):
 
 ```powershell
-Set-Location C:\Users\niles\fog-mode
 npm.cmd --prefix frontend run dev
 ```
 
@@ -34,19 +32,17 @@ Setup validates numbers, origin dates and station codes. Monitor displays the as
 
 ## Complete SIMULATED prototype (continuous monitoring and alternatives)
 
-Use two PowerShell windows. Check whether ports 3001 and 5173 are already in use; do not stop an unknown service. No Docker, credentials, private data, seed or environment file required.
+Use two PowerShell windows opened at the **repository root** (`fog-mode/`). Check whether ports 3001 and 5173 are already in use; do not stop an unknown service. No Docker, credentials, private data, seed or environment file required.
 
-Terminal 1 — B1 backend with its own simulation worker:
+Terminal 1 — integrated B1 backend with its own simulation worker (run from repository root):
 
 ```powershell
-Set-Location C:\Users\niles\fog-mode
 npm.cmd run dev:stack
 ```
 
-Terminal 2 — continuous frontend:
+Terminal 2 — continuous frontend (run from repository root):
 
 ```powershell
-Set-Location C:\Users\niles\fog-mode
 $env:VITE_API_URL='http://127.0.0.1:3001'
 $env:VITE_DATA_MODE='SIMULATED'
 $env:VITE_MONITORING='continuous'
@@ -129,7 +125,7 @@ Defaults are shown in [.env.example](./.env.example). No environment file is req
 
 The stock API is separate: `npm.cmd run api:dev` at the repository root normally listens on port 3001. To use it, point the frontend at `http://127.0.0.1:3001` and select a supported mode. An empty in-memory API has no demo snapshots. A static production deployment needs an API URL or its own reverse proxy.
 
-Manual checks from the repository root:
+Manual checks from the repository root (`fog-mode/`):
 
 ```powershell
 npm.cmd run typecheck

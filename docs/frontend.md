@@ -19,15 +19,17 @@ npm.cmd --prefix frontend ci
 - **Fixed check (SIMULATED):** run `npm.cmd --prefix frontend run api:demo` in
   another shell alongside the frontend dev command above. The default Vite proxy routes /api to port 3002. In Setup,
   select Reset demo, then Check connection. The date is intentionally fixed.
-- **Continuous B1 (SIMULATED):** run `npm.cmd run dev:stack` in one shell
-  (port 3001, not the API-only server). In a separate fresh shell:
+- **Continuous B1 (`SIMULATED`):** run `npm.cmd run dev:stack -- --seed` in Terminal 1 from the repository root (`http://127.0.0.1:3001`, integrated API + bounded 6-step `SIMULATED` worker, not `api:dev`). In a fresh Terminal 2 at the repository root:
 
 ```powershell
 $env:VITE_API_URL='http://127.0.0.1:3001'
 $env:VITE_DATA_MODE='SIMULATED'
 $env:VITE_MONITORING='continuous'
+$env:VITE_ALTERNATIVES='true'
 npm.cmd --prefix frontend run dev
 ```
+
+*(For live `LIVE` monitoring instead of `SIMULATED`, configure `RAILRADAR_API_KEY`, `FOGMODE_ENABLE_LIVE_RAILRADAR=true`, `FOGMODE_PROVIDER=live`, and the DynamoDB/LocalStack worker pipeline on the backend, and set `VITE_DATA_MODE='LIVE'` in a fresh shell—never fall back automatically to `SIMULATED`.)*
 
 Open [Setup](http://127.0.0.1:5173/#setup). Use the default luggage example.
 Stop your journey before leaving. Ctrl+C stops your development processes.
@@ -67,9 +69,9 @@ The API adapter validates mode, identity, lifecycle and assessment data. Protect
 operations use bearer headers; controls are lost on reload or close, which **does
 not stop server monitoring**. Monitor polls sequentially (4 s B1, 60 s LIVE)
 while visible; returning to a stopped journey reloads records, not risk polling.
-Six B1 evaluations end in a held simulation clock, not automatic termination.
-Mock Telegram links do not open. Acknowledgment is not recovery or boarding.
-Alternatives are unavailable until B2.
+Six B1 evaluations pause on a held simulation clock rather than exhausting synthetic runs (`STOPPED_BY_USER` or monitoring-window expiry closes the journey). Mock Telegram links (`mock: true`) do not open a real bot chat; real Telegram delivery requires backend bot credentials and `telegramWorker.ts`. Acknowledgment is never recovery or boarding.
+
+On-demand **Alternatives** lookup is implemented for continuous monitoring (`VITE_ALTERNATIVES=true` against header-token-protected `GET /journeys/:id/alternatives`, returning `Cache-Control: private, no-store`): it requires `destinationStation` to be set at `POST /journeys`, returns at most `5` ranked options with explicit seat-availability disclaimers, is eligible only for `ACTIVE` journeys or `RESOLVED_MISSED_CONFIRMED` within `180` minutes of closure, enforces server-side `600s` route caching, `60s` per-journey cooldowns, and the `150`-request live budget reserve floor (`dev:stack` serves fake `PNBE -> NDLS` schedules; fixed `api:demo` and `#replay` keep alternatives disabled).
 
 Replay uses the shared evaluator and policy on the visible observation prefix.
 The Action Window uses evaluation time, not wall time. A planning estimate is
@@ -122,11 +124,4 @@ ID leaks. Before public deployment, require owner authorization or explicit,
 revocable, redacted sharing; test missing/wrong-owner access, prevent caching
 and redact identifiers in logs. Coordinate client headers with the contract.
 
-Root npm audit found development-only Vitest and Tinypool (critical) and
-@vitest/mocker (moderate). Keep test tooling private, avoid untrusted tests and
-review Vitest's proposed major upgrade (5.1.2) with Node compatibility and public
-regressions. Runtime Zod (high) is flagged for memory exhaustion on oversized
-collections. Bound request bodies before parsing, review exposed collection
-schemas, and test the proposed 4.6.7 migration against validation and API errors.
-These are registry findings, not proof of exploitability. Re-audit after changes;
-do not force upgrades for the demo.
+Prior pre-upgrade registry advisories in development Vitest/Tinypool and runtime Zod were resolved by dependency upgrades recorded in commit `d7423d4` (`vitest` `5.1.2`, `vite` `7.3.8`, `zod` `4.6.7`), after which both `npm audit` and `npm --prefix frontend audit` recorded **0 vulnerabilities**. Continue bounding request payloads before schema validation and keep audit checks in the pre-release checklist.

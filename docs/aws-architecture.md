@@ -3,7 +3,7 @@
 **Project:** Fog Mode | **Team:** NeuralNexus | **Hackathon:** AWS Winter Hacks 2026
 
 > [!IMPORTANT]
-> **Honesty & Environment Boundary:** All AWS services described as executed in Task B5 run against **local AWS emulators** (`DynamoDB Local` on `http://127.0.0.1:8000` and `LocalStack` EventBridge Scheduler + SQS on `http://127.0.0.1:4566`), with local Node/TypeScript workers directly invoking Lambda-compatible handlers. Fog Mode is **not** claiming a live AWS cloud deployment or automatic LocalStack Community Lambda container invocation.
+> **Environment & Deployment Boundary:** Fog Mode uses an AWS SAM template (`template.yaml`) and Lambda-compatible TypeScript handlers (`api.ts`, `monitorTick.ts`) bundled via `npm run build:lambdas`. All executed runtime and `npm run aws:proof` checks run against **local AWS emulators** (`DynamoDB Local` on `http://127.0.0.1:8000` and `LocalStack` EventBridge Scheduler + SQS on `http://127.0.0.1:4566`) with local Node workers (`sqsWorker.ts`, `outboxWorker.ts`, `telegramWorker.ts`) invoking handlers directly. No live AWS cloud deployment or automatic LocalStack Community Lambda container execution is claimed.
 
 ---
 
@@ -68,31 +68,34 @@ flowchart TD
 
 ## 7. DynamoDB Single-Table Design (`FogMode`)
 
-Implemented in [`backend/repositories/dynamoRepo.ts`](../backend/repositories/dynamoRepo.ts) and bootstrapped idempotently by `ensureFogModeTable()` (`backend/repositories/bootstrap.ts`):
+Implemented in [`backend/repositories/dynamoRepo.ts`](../backend/repositories/dynamoRepo.ts) and bootstrapped idempotently by `ensureFogModeTable()` (`backend/repositories/bootstrap.ts`) with single-table `PK` / `SK`, `GSI1` (`gsi1pk` / `gsi1sk`, `ProjectionType: ALL`), and `ttl` enabled:
 
 | Entity | Partition Key (`PK`) | Sort Key (`SK`) | Index / Purpose |
 | --- | --- | --- | --- |
-| Journey | `JRN#<journeyId>` | `META` | `GSI1` (`gsi1pk = ACTIVE#DUE`, `gsi1sk = <nextCheckAtUtc>#<journeyId>`) for due monitoring |
-| Acknowledgement | `JRN#<journeyId>` | `ACK` | Separate monotonic ack version (`ackVersion`) + suppressed episode/level |
-| Risk History | `JRN#<journeyId>` | `HIST#<ts>#<tickId>` | Audit log (`7-day` TTL + app-level checks) |
-| Notification Outbox | `JRN#<journeyId>` | `NOTIF#<notificationKey>` | Idempotent `PENDING -> CLAIMED -> SENT / SUPPRESSED / FAILED` delivery |
-| Dashboard Item | `JRN#<journeyId>` | `DASH#<notificationKey>` | Clean UI notification projection |
-| Tick Marker | `JRN#<journeyId>` | `TICK#<tickId>` | Durable processed-tick deduplication (`24h` TTL) |
+| Journey | `JOURNEY#<journeyId>` | `META` | `GSI1` (`gsi1pk = DUE`, `gsi1sk = <nextCheckAtUtc>`) while `status = ACTIVE` for due monitoring; `GSI1` removed when closed/stopped |
+| Acknowledgement | `JOURNEY#<journeyId>` | `ACK` | Monotonic `ackVersion` + suppressed episode/level |
+| Risk History | `JOURNEY#<journeyId>` | `RISK#<timestampUtc>` | Audit log (`7-day` TTL + application expiry checks) |
+| Notification Outbox | `JOURNEY#<journeyId>` | `NOTIF#<outboxKey>` | Idempotent `PENDING -> CLAIMED -> SENT / SUPPRESSED / PERMANENT_FAILED` delivery; sparse **`GSI1` (`gsi1pk = OUTBOX_PENDING`, `gsi1sk = <nextAttemptAtUtc>#<createdAtUtc>#<outboxKey>`)** while pending/retrying/claimed, stripped on terminal states |
+| Dashboard Item | `JOURNEY#<journeyId>` | `DASH#<notificationKey>` | Clean UI notification projection |
+| Tick Marker | `JOURNEY#<journeyId>` | `TICK#<tickId>` | Durable processed-tick deduplication (`24h` TTL) |
 | Snapshot Cache | `SNAP#<label>#<train>#<date>` | `LATEST` | Monotonic `sourceUpdatedAt` + logical TTL cache |
 | API Budget | `BUDGET#<cycleKey>` | `RAILRADAR` | Pre-request atomic monthly reserve (`reserveFloor >= 150`) |
 | B4 Proof Campaign | `PROOF_CAMPAIGN#B4` | `META` | Cumulative `<= 40` attempt cap per billing cycle |
-| Watchdog & Poller | `WATCHDOG#MONITOR`, `TG_POLLER#OFFSET` | `STATE` | Heartbeats, tick health, and single-writer Telegram offset lease |
-| Route Alternatives | `ALTS#<routeKey>`, `ALTS_CLAIM#<...>` | `LATEST`, `STATE` | `600s` route cache and `60s` per-journey cooldown |
+| Watchdog | `WATCHDOG#MONITOR` | `STATE` | Tick and heartbeat diagnostics |
+| Telegram Binding & Chat Links | `TG_BIND#<codeHash>`, `TG_CHAT#<chatId>` | `META`, `JOURNEY#<journeyId>` | Single-use 15m SHA-256 binding codes and chat-to-journey lookup |
+| Telegram Poller & Dedupe | `TELEGRAM_POLLER`, `TELEGRAM_UPDATE#<updateId>` | `OFFSET` \| `LEASE`, `DEDUPE` | Single-writer long-polling offset/lease fencing and update idempotency |
+| Route Alternatives | `ALTS#<cacheKey>`, `ALTS_CLAIM#<claimKey>` | `LATEST`, `STATE` | `600s` route cache (`PK` normalized `LIVE#from#to#date#livetrue`) and `60s` per-journey cooldown |
 
 ---
 
 ## 8. Transactional Outbox
 
-`DynamoJourneyRepo.commitTickEvaluation()` executes an atomic `TransactWriteCommand` storing up to **four** coordinated concerns under **one lease fence**:
-1. Conditional update on `JRN#<journeyId> / META` (rejects expired or stolen `leaseToken` and checks matching `ackVersion`).
-2. `ConditionCheck` on `JRN#<journeyId> / ACK` (`ackVersion` consistency so late `"Got it"` ACKs never race alert emission).
-3. Conditional `Put` on `JRN#<journeyId> / TICK#<tickId>` (`attribute_not_exists(PK)` deduplication).
-4. Optional `Put` on `HIST#...` plus conditional `Put` on `NOTIF#<key>` intents (`PENDING` outbox records, handling duplicate intent conflicts cleanly without aborting valid journey updates).
+`DynamoJourneyRepo.commitTickEvaluation()` executes an atomic `TransactWriteCommand` storing up to **five** coordinated items under **one lease fence**:
+1. Conditional update on `JOURNEY#<journeyId> / META` (rejects expired or stolen `leaseToken` and checks matching `ackVersion`, updating `GSI1` `DUE` next check or removing it when terminal).
+2. `ConditionCheck` on `JOURNEY#<journeyId> / ACK` (`ackVersion` consistency so late `"Got it"` ACKs never race alert emission).
+3. Conditional `Put` on `JOURNEY#<journeyId> / TICK#<tickId>` (`attribute_not_exists(PK)` deduplication).
+4. Optional `Put` on `JOURNEY#<journeyId> / RISK#<timestampUtc>` for evaluation history.
+5. Conditional `Put` on `JOURNEY#<journeyId> / NOTIF#<outboxKey>` (`PENDING` outbox records carrying sparse `gsi1pk = 'OUTBOX_PENDING'`, handling duplicate intent conflicts cleanly without aborting valid journey updates).
 
 ---
 
@@ -102,13 +105,13 @@ Implemented in [`backend/repositories/dynamoRepo.ts`](../backend/repositories/dy
 
 ---
 
-## 10. Telegram Worker Integration vs Template Lambda
+## 10. Telegram Worker Integration vs. SAM Template
 
-Important architectural distinction:
-- **`template.yaml` declares TWO Lambda functions:** `FogModeApiFunction` (`api.apiHandler`) and `FogModeMonitorTickFunction` (`monitorTick.monitorTickHandler`).
-- **Active local Telegram ingestion:** [`backend/workers/telegramWorker.ts`](../backend/workers/telegramWorker.ts) runs a continuous local Node long-polling loop invoking `pollTelegramOnce()`, protected by a single-writer `DynamoTelegramRepo` lease + `PENDING_CONFIRMATION` send-before-`SENT` race handling, while [`outboxWorker.ts`](../backend/workers/outboxWorker.ts) pushes alerts via `TelegramOutboxSink`.
-- **Unused/Unwired Lambda helper:** [`backend/handlers/telegramPoller.ts`](../backend/handlers/telegramPoller.ts) provides `createTelegramPollerHandler` and `telegramPollerHandler()` as a Lambda-compatible polling helper wrapper (used in tests, **not** wired into `template.yaml` or `scripts/build-lambdas.mjs`).
-- **Future cloud consideration:** Production AWS deployment should either expose a secured API Gateway Telegram Webhook route (`X-Telegram-Bot-Api-Secret-Token`) invoking `processTelegramUpdate` or carefully configure an EventBridge-scheduled Lambda poller around single-lease `pollTelegramOnce()`.
+Important execution distinction:
+- **`template.yaml` declares TWO Lambda functions (and does NOT declare or schedule Telegram ingestion):** `FogModeApiFunction` (`api.apiHandler`) and `FogModeMonitorTickFunction` (`monitorTick.monitorTickHandler`).
+- **Active local Telegram workers (`telegramWorker.ts` + `outboxWorker.ts`):** [`backend/workers/telegramWorker.ts`](../backend/workers/telegramWorker.ts) runs an independent local Node long-polling process invoking `pollTelegramOnce()` (protected by single-writer `TELEGRAM_POLLER / LEASE` + `OFFSET` items in DynamoDB and `PENDING_CONFIRMATION` send-before-`SENT` handling), while [`outboxWorker.ts`](../backend/workers/outboxWorker.ts) delivers outbound alerts via `TelegramOutboxSink`. Neither worker is deployed or triggered by EventBridge in `template.yaml`.
+- **Unwired Lambda helper:** [`backend/handlers/telegramPoller.ts`](../backend/handlers/telegramPoller.ts) exists as a Lambda-compatible polling helper wrapper (covered by unit tests, **not** wired into `template.yaml` or `scripts/build-lambdas.mjs`).
+- **Future cloud design note:** If deployed to AWS Cloud, Telegram ingestion should either expose a secured API Gateway webhook route (`X-Telegram-Bot-Api-Secret-Token`) invoking `processTelegramUpdate` or explicitly add an EventBridge-scheduled poller resource in `template.yaml`.
 
 ---
 
@@ -142,10 +145,14 @@ Important architectural distinction:
 
 ---
 
-## 15. Implemented Locally vs Future Cloud Deployment
+## 15. Lambda-Compatible Handlers, SAM Local, LocalStack Emulation & Cloud Deployment
 
-- **Implemented & Verified Locally:** `template.yaml` SAM definitions (`sam validate --lint` + offline `template.test.ts`), `dist/lambdas/` cjs Node 22 bundles (`build:lambdas`), DynamoDB Local single-table + transactions + atomic claims, LocalStack EventBridge Scheduler -> SQS -> DLQ redrive, `sqsWorker`, `outboxWorker`, `telegramWorker`, in-process API verification, and B4 controlled live RailRadar smoke/monitoring harness.
-- **Future Cloud Deployment:** Provisioning AWS stack via `sam deploy`, storing `RailRadarApiKey` & `TelegramBotToken` in AWS SSM SecureString / Secrets Manager, wiring API Gateway custom domain/throttling/WAF, deciding Telegram Webhook vs scheduled Lambda polling, and running CloudWatch alarms on `fog-monitor-dlq` depth.
+| Execution Layer | What Exists Today | Status |
+|---|---|---|
+| **Lambda-Compatible Handlers** | `backend/handlers/api.ts` & `backend/handlers/monitorTick.ts` bundled to `dist/lambdas/` via `npm run build:lambdas` (`esbuild`); tested in-process and invoked locally by Node servers/workers. | **Implemented & Tested Locally** |
+| **AWS SAM Local** | `template.yaml` validates cleanly (`sam validate --lint` + offline `backend/infrastructure/template.test.ts`); `sam local start-api` serves the API on port `3000`. | **Validated Locally** |
+| **LocalStack + DynamoDB Local + Node Workers** | `DynamoDB Local` (`:8000`) + `LocalStack` (`:4566` EventBridge Scheduler -> SQS -> DLQ) driven locally by Node workers (`sqsWorker.ts`, `outboxWorker.ts`, `telegramWorker.ts`) and verified end to end by `npm run aws:proof` (`SIMULATED`) and `test:ddb` / `test:localstack`. | **Implemented & Verified Locally** |
+| **AWS Cloud Deployment** | Cloud deployment (`sam deploy`), SSM SecureString / Secrets Manager injection for secrets, API Gateway custom domain/throttling/WAF, cloud Telegram webhook/poller wiring, and CloudWatch alarms on `fog-monitor-dlq`. | **Not Deployed** |
 
 ---
 
