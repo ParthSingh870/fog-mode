@@ -224,6 +224,7 @@ export function createApiHandler(deps: ApiHandlerDeps) {
         const result = await getJourneyHistory(journeyId, reposForJourney(journeyId), {
           nowIso: nowIsoForJourney(journeyId),
           limit: parsedLimit,
+          cursor: event.queryStringParameters?.cursor,
         });
         return json(200, result);
       }

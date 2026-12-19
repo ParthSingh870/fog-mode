@@ -592,6 +592,7 @@ export async function runMonitorTick(
             tickScheduledAt: tick.scheduledAt,
             evaluation,
             decisionReason: decision.reason,
+            assessmentDisposition: preserveLastRisk ? 'REJECTED' : 'ACCEPTED',
             alertDecision: notificationIntents.length > 0 ? 'INTENT_TRIGGERED' : 'NONE',
             notificationIntentRequested: notificationIntents.length > 0,
             notificationIntentStatus: notificationIntents.length > 0 ? 'PERSISTED_CLAIMED' : 'NONE',

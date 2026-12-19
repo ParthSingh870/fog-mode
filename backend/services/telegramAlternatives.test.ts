@@ -206,7 +206,11 @@ async function seedEvaluatedJourney(
     leaseToken: tok!,
     nowIso: params.nowIso,
     alertState: params.alertState,
-    lastRisk: params.lastRisk,
+    lastRisk: {
+      ...params.lastRisk,
+      sourceUpdatedAtA: params.lastRisk.sourceUpdatedAtA ?? params.sourceUpdatedAt,
+      sourceUpdatedAtB: params.lastRisk.sourceUpdatedAtB ?? params.sourceUpdatedAt,
+    },
     lastCheckedAt: params.nowIso,
     nextCheckAt: leaseUntil,
     ...(params.status ? { status: params.status } : {}),

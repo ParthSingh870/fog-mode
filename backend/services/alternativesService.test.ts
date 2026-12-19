@@ -1008,11 +1008,11 @@ describe('backend/services/alternativesService', () => {
     });
     expect(unkRes.availability).toBe('NOT_ELIGIBLE');
 
-    // ACTIVE journey with expired snapshots still enforces normal freshness rules (zero fallback!)
+    // ACTIVE journey with expired snapshots and missing stored source freshness still enforces strict fail-closed freshness gates
     const { res: activeExpired } = await runMissedAt('2026-12-18T15:10:00+05:30', {
       status: 'ACTIVE',
     });
     expect(activeExpired.availability).toBe('UPSTREAM_UNAVAILABLE');
-    expect(activeExpired.reasonCode).toBe('MISSING_ARRIVAL_A');
+    expect(activeExpired.reasonCode).toBe('MISSING_SOURCE_FRESHNESS');
   });
 });

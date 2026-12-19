@@ -23,7 +23,7 @@ import {
   SendMessageCommand,
   type SQSClient,
 } from '@aws-sdk/client-sqs';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseAwsProofArgs } from '../../scripts/aws-proof';
 import { createInMemoryRepos, type RepoBundle } from '../repositories/inMemoryRepo';
 import {
@@ -493,6 +493,15 @@ function makeMockInfraDeps(
 }
 
 describe('B5 AWS end-to-end proof orchestrator (offline mocked suite)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-19T00:00:00+05:30'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('completes end-to-end mocked flow with PASS, zero live HTTP fetches, strict resource cleanup, and untouched pre-existing resources', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
     try {
