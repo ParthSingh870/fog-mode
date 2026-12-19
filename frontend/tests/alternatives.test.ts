@@ -84,10 +84,9 @@ test('authenticated GET only on demand; scheduled backups are qualified, arrival
   assert.match(html, /prov-pill scheduled/);
   assert.match(html, /risk-badge risk-UNKNOWN/);
   assert.doesNotMatch(html, /risk-badge risk-SAFE/);
-  assert.match(html, /SAFE calculated margin · timetable only/);
+  assert.match(html, /SAFE margin · unverified/);
   assert.match(html, /45 min 30 s spare after buffer/);
   assert.match(html, /19 min 30 s buffer/);
-  assert.match(html, /calculated margin/);
   assert.match(html, /Time unavailable/);
   assert.match(html, /Seat availability not verified/);
   assert.match(html, /120 s/);
@@ -101,6 +100,7 @@ test('authenticated GET only on demand; scheduled backups are qualified, arrival
   const liveHtml = render(predicted);
   assert.match(liveHtml, /prov-pill predicted[^>]*>Predicted/);
   assert.match(liveHtml, /risk-badge risk-SAFE/);
+  assert.match(liveHtml, /calculated margin/);
   assert.doesNotMatch(liveHtml, /Timetable only/);
   assert.equal(transport.mock.callCount(), 2);
   await assert.rejects(api.alternatives({ ...j }, signal), /access unavailable/);

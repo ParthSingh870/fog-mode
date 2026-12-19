@@ -77,7 +77,7 @@ export function Results({ result: r }: { result: Alternatives }) {
             <div className="flex flex-wrap items-center gap-2">
               <span className={`prov-pill ${o.provenance}`}>{provLabel}</span>
               {scheduled && o.marginTier === 'SAFE' ? (
-                <RiskBadge level="UNKNOWN" size="sm" suffix="SAFE calculated margin · timetable only" />
+                <RiskBadge level="UNKNOWN" size="sm" suffix="SAFE margin · unverified" />
               ) : (
                 <RiskBadge level={o.marginTier} size="sm" suffix="calculated margin" />
               )}
