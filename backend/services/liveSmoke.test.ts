@@ -95,13 +95,23 @@ describe('liveSmoke CLI args, timezone, preconditions & mocked execution', () =>
     const fetchMock = vi.fn();
 
     await expect(
-      runLiveSmoke({}, { budgetRepo: repos.budget, apiKey: '', now: () => nowDate, fetchImpl: fetchMock })
+      runLiveSmoke(
+        {},
+        {
+          budgetRepo: repos.budget,
+          enableLiveRailRadar: true,
+          apiKey: '',
+          now: () => nowDate,
+          fetchImpl: fetchMock,
+        }
+      )
     ).rejects.toBeInstanceOf(SmokePreconditionError);
     await expect(
       runLiveSmoke(
         {},
         {
           budgetRepo: repos.budget,
+          enableLiveRailRadar: true,
           apiKey: 'replace_with_your_railradar_key',
           now: () => nowDate,
           fetchImpl: fetchMock,
@@ -120,6 +130,7 @@ describe('liveSmoke CLI args, timezone, preconditions & mocked execution', () =>
         {},
         {
           budgetRepo: unsyncedRepos.budget,
+          enableLiveRailRadar: true,
           apiKey: 'test-valid-key-1234',
           now: () => nowDate,
           fetchImpl: fetchMock,
@@ -141,6 +152,7 @@ describe('liveSmoke CLI args, timezone, preconditions & mocked execution', () =>
         {},
         {
           budgetRepo: exhaustedRepos.budget,
+          enableLiveRailRadar: true,
           apiKey: 'test-valid-key-1234',
           now: () => nowDate,
           fetchImpl: fetchMock,
@@ -170,6 +182,7 @@ describe('liveSmoke CLI args, timezone, preconditions & mocked execution', () =>
           {},
           {
             budgetRepo: repos.budget,
+            enableLiveRailRadar: true,
             apiKey: secret,
             now: () => nowDate,
             fetchImpl: fetchMock as unknown as typeof fetch,
@@ -225,6 +238,7 @@ describe('liveSmoke CLI args, timezone, preconditions & mocked execution', () =>
         { maxRequests: 4 },
         {
           budgetRepo: repos.budget,
+          enableLiveRailRadar: true,
           apiKey: 'test-valid-key-1234',
           now: () => nowDate,
           fetchImpl: fetchMock as unknown as typeof fetch,
@@ -283,6 +297,7 @@ describe('liveSmoke CLI args, timezone, preconditions & mocked execution', () =>
       {},
       {
         budgetRepo: repos.budget,
+        enableLiveRailRadar: true,
         apiKey: secret,
         now: () => nowDate,
         fetchImpl: fetchMock as unknown as typeof fetch,
@@ -337,6 +352,7 @@ describe('liveSmoke CLI args, timezone, preconditions & mocked execution', () =>
       {},
       {
         budgetRepo: repos.budget,
+        enableLiveRailRadar: true,
         apiKey: secret,
         now: () => nowDate,
         fetchImpl: unknownFetch as unknown as typeof fetch,
@@ -409,6 +425,7 @@ describe('liveSmoke CLI args, timezone, preconditions & mocked execution', () =>
       {},
       {
         budgetRepo: repos.budget,
+        enableLiveRailRadar: true,
         apiKey: 'mock-valid-key-1234',
         now: () => evalDate,
         fetchImpl: fetchMock as unknown as typeof fetch,
@@ -424,5 +441,70 @@ describe('liveSmoke CLI args, timezone, preconditions & mocked execution', () =>
     expect(summary.risk.explanationEn).toContain('13 min 33 s');
     expect(summary.risk.explanationEn).not.toContain('77 min 41 s');
     expect(summary.risk.explanationEn.toLowerCase()).not.toContain('comfortable');
+  });
+
+  it('Fix C: blocks liveSmoke immediately with 0 HTTP calls and 0 budget mutations when FOGMODE_ENABLE_LIVE_RAILRADAR is unset or false (even without an active campaign)', async () => {
+    const repos = createInMemoryRepos();
+    await repos.budget.syncFromProvider({
+      cycleKey,
+      used: 15,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: nowDate.toISOString(),
+    });
+    const fetchMock = vi.fn();
+
+    const prevOptIn = process.env.FOGMODE_ENABLE_LIVE_RAILRADAR;
+    try {
+      delete process.env.FOGMODE_ENABLE_LIVE_RAILRADAR;
+      await expect(
+        runLiveSmoke(
+          {},
+          {
+            budgetRepo: repos.budget,
+            apiKey: 'test-valid-key-1234',
+            now: () => nowDate,
+            fetchImpl: fetchMock as unknown as typeof fetch,
+          }
+        )
+      ).rejects.toThrow(/FOGMODE_ENABLE_LIVE_RAILRADAR is not set to true/);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect((await repos.budget.get(cycleKey)).used).toBe(15);
+
+      process.env.FOGMODE_ENABLE_LIVE_RAILRADAR = 'false';
+      await expect(
+        runLiveSmoke(
+          {},
+          {
+            budgetRepo: repos.budget,
+            apiKey: 'test-valid-key-1234',
+            now: () => nowDate,
+            fetchImpl: fetchMock as unknown as typeof fetch,
+          }
+        )
+      ).rejects.toThrow(/FOGMODE_ENABLE_LIVE_RAILRADAR is not set to true/);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect((await repos.budget.get(cycleKey)).used).toBe(15);
+
+      // Even explicit false overrides env=true
+      process.env.FOGMODE_ENABLE_LIVE_RAILRADAR = 'true';
+      await expect(
+        runLiveSmoke(
+          {},
+          {
+            budgetRepo: repos.budget,
+            enableLiveRailRadar: false,
+            apiKey: 'test-valid-key-1234',
+            now: () => nowDate,
+            fetchImpl: fetchMock as unknown as typeof fetch,
+          }
+        )
+      ).rejects.toBeInstanceOf(SmokePreconditionError);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect((await repos.budget.get(cycleKey)).used).toBe(15);
+    } finally {
+      if (prevOptIn === undefined) delete process.env.FOGMODE_ENABLE_LIVE_RAILRADAR;
+      else process.env.FOGMODE_ENABLE_LIVE_RAILRADAR = prevOptIn;
+    }
   });
 });

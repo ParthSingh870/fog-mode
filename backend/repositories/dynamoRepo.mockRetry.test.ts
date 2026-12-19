@@ -2,7 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import type { CommitTickEvaluationParams, NotificationRecord, RiskEvaluation } from '../../shared/types';
 import { createInMemoryRepos } from '../repositories/inMemoryRepo';
-import { DynamoJourneyRepo } from '../repositories/dynamoRepo';
+import {
+  DynamoBudgetRepo,
+  DynamoJourneyRepo,
+  DynamoProofCampaignRepo,
+} from '../repositories/dynamoRepo';
 import { runMonitorTick } from '../services/monitorService';
 import { SimulatedProvider, SnapshotCoordinator } from '../services/snapshotProviders';
 
@@ -297,5 +301,166 @@ describe('DynamoJourneyRepo.commitTickEvaluation retry clock & notification sema
     });
     expect(stoppedCommit.committed).toBe(false);
     expect(stoppedCommit.reason).toBe('LEASE_LOST_OR_EXPIRED');
+  });
+});
+
+describe('DynamoBudgetRepo & DynamoProofCampaignRepo transactional guards (Fix A & Fix B)', () => {
+  it('Fix A (A6/Dynamo): enforces TransactWrite ConditionCheck on PROOF_CAMPAIGN#B4 and fails closed on storage error without fallback UpdateCommand', async () => {
+    const sentTypes: Array<{ commandName: string; input: Record<string, unknown> }> = [];
+    let mode: 'tx_allow' | 'tx_campaign_open' | 'tx_storage_error' = 'tx_allow';
+
+    const mockDoc = {
+      send: vi.fn(async (cmd: { constructor: { name: string }; input: Record<string, unknown> }) => {
+        sentTypes.push({ commandName: cmd.constructor.name, input: cmd.input });
+        if (cmd.constructor.name === 'GetCommand') {
+          return {
+            Item: {
+              PK: 'BUDGET#2026-12-14',
+              SK: 'RAILRADAR',
+              used: 20,
+              limit: 500,
+              reserveFloor: 150,
+              isSynced: true,
+              lastSyncedAt: '2026-12-18T10:00:00.000Z',
+            },
+          };
+        }
+        if (cmd.constructor.name === 'TransactWriteCommand') {
+          if (mode === 'tx_campaign_open') {
+            const err = new Error('Campaign active');
+            err.name = 'TransactionCanceledException';
+            (err as unknown as { CancellationReasons: Array<{ Code: string }> }).CancellationReasons = [
+              { Code: 'None' },
+              { Code: 'ConditionalCheckFailed' },
+            ];
+            throw err;
+          }
+          if (mode === 'tx_storage_error') {
+            const err = new Error('Internal server error');
+            err.name = 'InternalServerError';
+            throw err;
+          }
+          return {};
+        }
+        throw new Error(`Unexpected unguarded command ${cmd.constructor.name}`);
+      }),
+    } as unknown as DynamoDBDocumentClient;
+
+    const repo = new DynamoBudgetRepo(mockDoc, 'FogMode_mock');
+
+    // 1. Sends TransactWriteCommand checking PROOF_CAMPAIGN#B4 status !== OPEN
+    const ok = await repo.tryConsume('2026-12-14', 500, 150, {
+      requireSynced: true,
+      rejectIfProofCampaignOpen: true,
+      campaignKey: 'B4',
+    });
+    expect(ok.allowed).toBe(true);
+    expect(ok.state.used).toBe(21);
+    const txCmd = sentTypes.find((c) => c.commandName === 'TransactWriteCommand')!;
+    const items = txCmd.input.TransactItems as Array<Record<string, unknown>>;
+    expect(items).toHaveLength(2);
+    expect((items[1]!.ConditionCheck as { Key: Record<string, string> }).Key).toEqual({
+      PK: 'PROOF_CAMPAIGN#B4',
+      SK: 'META',
+    });
+    expect(
+      (items[1]!.ConditionCheck as { ConditionExpression: string }).ConditionExpression
+    ).toBe('attribute_not_exists(PK) OR #status = :closedStatus');
+
+    // 2. Active B4 campaign cancels transaction atomically with reason PROOF_CAMPAIGN_ACTIVE
+    mode = 'tx_campaign_open';
+    const blocked = await repo.tryConsume('2026-12-14', 500, 150, {
+      requireSynced: true,
+      rejectIfProofCampaignOpen: true,
+      campaignKey: 'B4',
+    });
+    expect(blocked.allowed).toBe(false);
+    expect(blocked.reason).toBe('PROOF_CAMPAIGN_ACTIVE');
+    expect(blocked.state.used).toBe(20);
+
+    // 3. Storage failure throws cleanly and NEVER falls back to UpdateCommand
+    mode = 'tx_storage_error';
+    await expect(
+      repo.tryConsume('2026-12-14', 500, 150, {
+        requireSynced: true,
+        rejectIfProofCampaignOpen: true,
+        campaignKey: 'B4',
+      })
+    ).rejects.toThrow(/Internal server error/);
+    expect(sentTypes.some((c) => c.commandName === 'UpdateCommand')).toBe(false);
+  });
+
+  it('Fix B (B7/Dynamo): DynamoProofCampaignRepo rejects mid-transaction campaign replacement with PROOF_CAMPAIGN_RUN_ID_MISMATCH', async () => {
+    let getCampaignCalls = 0;
+    let capturedTxRunId: unknown;
+
+    const mockDoc = {
+      send: vi.fn(async (cmd: { constructor: { name: string }; input: Record<string, unknown> }) => {
+        if (cmd.constructor.name === 'GetCommand') {
+          const key = cmd.input.Key as { PK: string; SK: string };
+          if (key.PK.startsWith('BUDGET#')) {
+            return {
+              Item: {
+                PK: key.PK,
+                SK: 'RAILRADAR',
+                used: 20,
+                limit: 500,
+                reserveFloor: 150,
+                isSynced: true,
+                lastSyncedAt: '2026-12-18T10:00:00.000Z',
+              },
+            };
+          }
+          getCampaignCalls += 1;
+          const runId = getCampaignCalls === 1 ? 'b4_run_A' : 'b4_run_B';
+          return {
+            Item: {
+              PK: 'PROOF_CAMPAIGN#B4',
+              SK: 'META',
+              campaignKey: 'B4',
+              runId,
+              status: 'OPEN',
+              cap: 10,
+              usedAttempts: 1,
+              cycleKey: '2026-12-14',
+              baselineMonthlyUsed: 19,
+              budgetLimit: 500,
+              reserveFloor: 150,
+              byPath: { monitoring: 1, alternatives: 0, preflight: 0, other: 0 },
+              startedAtUtc: '2026-12-18T10:00:00.000Z',
+              updatedAtUtc: '2026-12-18T10:00:00.000Z',
+            },
+          };
+        }
+        if (cmd.constructor.name === 'TransactWriteCommand') {
+          const items = cmd.input.TransactItems as Array<{ Update: { ExpressionAttributeValues: Record<string, unknown> } }>;
+          capturedTxRunId = items[1]!.Update.ExpressionAttributeValues[':runId'];
+          const err = new Error('Run ID changed mid-transaction');
+          err.name = 'TransactionCanceledException';
+          (err as unknown as { CancellationReasons: Array<{ Code: string }> }).CancellationReasons = [
+            { Code: 'None' },
+            { Code: 'ConditionalCheckFailed' },
+          ];
+          throw err;
+        }
+        throw new Error(`Unexpected command ${cmd.constructor.name}`);
+      }),
+    } as unknown as DynamoDBDocumentClient;
+
+    const repo = new DynamoProofCampaignRepo(mockDoc, 'FogMode_mock');
+    const res = await repo.tryConsumeWithBudget({
+      campaignKey: 'B4',
+      expectedRunId: 'b4_run_A',
+      cycleKey: '2026-12-14',
+      limit: 500,
+      reserveFloor: 150,
+      category: 'monitoring',
+      nowUtcIso: '2026-12-18T10:05:00.000Z',
+    });
+
+    expect(capturedTxRunId).toBe('b4_run_A');
+    expect(res.allowed).toBe(false);
+    expect(res.reason).toBe('PROOF_CAMPAIGN_RUN_ID_MISMATCH');
+    expect(res.campaign?.runId).toBe('b4_run_B');
   });
 });

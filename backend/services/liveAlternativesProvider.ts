@@ -3,6 +3,7 @@ import {
   DEFAULT_RESERVE_FLOOR,
   type BudgetRepo,
   type DataLabel,
+  type ProofCampaignRepo,
 } from '../../shared/types';
 import { parseStrictIso } from '../../shared/engine';
 import { resolveBudgetCycleKey } from '../repositories/timeUtils';
@@ -14,6 +15,7 @@ import {
   type AlternativesProvider,
 } from './alternativesProviders';
 import { toIstIso } from './normaliser';
+import { InstanceRequestPacer, ProofRequestGuard } from './proofCampaign';
 import { isValidNonPlaceholderApiKey } from './providerFactory';
 import {
   TrainsBetweenEnvelopeError,
@@ -40,13 +42,21 @@ export interface LiveAlternativesProviderOptions {
   apiKey?: string;
   enableLiveRailRadar?: boolean;
   budgetRepo: BudgetRepo;
+  proofCampaignRepo?: ProofCampaignRepo;
+  proofRunId?: string;
+  requireProofCampaign?: boolean;
+  proofMetadataPath?: string | null;
+  requireProofMetadataFile?: boolean;
   budgetLimit?: number;
   reserveFloor?: number;
   resetDayOfMonth?: number;
   timeoutMs?: number;
   maxResponseBytes?: number;
   maxOperationRequests?: number;
+  minRequestIntervalMs?: number;
   fetchImpl?: typeof fetch;
+  sleepImpl?: (ms: number) => Promise<void>;
+  nowMs?: () => number;
 }
 
 function validateOriginUrl(rawOrigin: string): string {
@@ -103,14 +113,18 @@ export class LiveAlternativesProvider implements AlternativesProvider {
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly liveEnabled: boolean;
-  private readonly budgetRepo: BudgetRepo;
+  private readonly budgetRepo: ProofRequestGuard;
   private readonly budgetLimit: number;
   private readonly reserveFloor: number;
   private readonly resetDayOfMonth: number;
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
   private readonly maxOperationRequests: number;
+  private readonly minRequestIntervalMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly sleepImpl: (ms: number) => Promise<void>;
+  private readonly nowMs: () => number;
+  private readonly pacer: InstanceRequestPacer;
   private operationAttempts = 0;
 
   constructor(options: LiveAlternativesProviderOptions) {
@@ -119,7 +133,39 @@ export class LiveAlternativesProvider implements AlternativesProvider {
     this.liveEnabled =
       options.enableLiveRailRadar ??
       process.env.FOGMODE_ENABLE_LIVE_RAILRADAR === 'true';
-    this.budgetRepo = options.budgetRepo;
+
+    if (options.budgetRepo instanceof ProofRequestGuard) {
+      if (
+        options.proofCampaignRepo &&
+        options.budgetRepo.configOptions.proofCampaignRepo !== options.proofCampaignRepo
+      ) {
+        throw new Error(
+          'Conflicting ProofRequestGuard and proofCampaignRepo supplied to LiveAlternativesProvider.'
+        );
+      }
+      if (
+        options.proofRunId?.trim() &&
+        options.budgetRepo.boundCampaignRunId &&
+        options.proofRunId.trim() !== options.budgetRepo.boundCampaignRunId
+      ) {
+        throw new Error(
+          'Conflicting ProofRequestGuard and proofRunId supplied to LiveAlternativesProvider.'
+        );
+      }
+      this.budgetRepo = options.budgetRepo;
+    } else {
+      this.budgetRepo = new ProofRequestGuard({
+        budgetRepo: options.budgetRepo,
+        proofCampaignRepo: options.proofCampaignRepo,
+        expectedRunId: options.proofRunId,
+        requireActiveCampaign: options.requireProofCampaign,
+        metadataPath: options.proofMetadataPath ?? null,
+        requireMetadataFile: options.requireProofMetadataFile,
+        enableLiveRailRadar: this.liveEnabled,
+        category: 'alternatives',
+      });
+    }
+
     this.budgetLimit = options.budgetLimit ?? DEFAULT_BUDGET_LIMIT;
     this.reserveFloor = Math.max(
       DEFAULT_RESERVE_FLOOR,
@@ -130,7 +176,11 @@ export class LiveAlternativesProvider implements AlternativesProvider {
     this.timeoutMs = options.timeoutMs ?? 8000;
     this.maxResponseBytes = options.maxResponseBytes ?? MAX_DEFAULT_RESPONSE_BYTES;
     this.maxOperationRequests = Math.min(2, Math.max(1, options.maxOperationRequests ?? 2));
+    this.minRequestIntervalMs = Math.max(0, options.minRequestIntervalMs ?? 0);
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.sleepImpl = options.sleepImpl ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.pacer = new InstanceRequestPacer(this.minRequestIntervalMs, this.nowMs, this.sleepImpl);
   }
 
   getOperationAttemptsUsed(): number {
@@ -141,7 +191,10 @@ export class LiveAlternativesProvider implements AlternativesProvider {
     this.operationAttempts = 0;
   }
 
-  async fetchCandidates(req: AlternativesFetchRequest): Promise<LiveAlternativesFetchMeta> {
+  async fetchCandidates(
+    req: AlternativesFetchRequest,
+    requestOptions?: { signal?: AbortSignal }
+  ): Promise<LiveAlternativesFetchMeta> {
     if (!this.liveEnabled || !isValidNonPlaceholderApiKey(this.apiKey)) {
       throw new AlternativesUpstreamError(
         'Live alternatives lookup requires explicit opt-in and valid credentials.',
@@ -168,40 +221,61 @@ export class LiveAlternativesProvider implements AlternativesProvider {
         'INVALID_BOARDING_DATE'
       );
     }
-    if (this.operationAttempts >= this.maxOperationRequests) {
-      throw new AlternativesBudgetProtectedError(
-        'Per-operation live alternatives request cap reached.'
-      );
-    }
-
     const cycleKey = resolveBudgetCycleKey(req.nowIso, this.resetDayOfMonth);
-    const budget = await this.budgetRepo.tryConsume(
-      cycleKey,
-      this.budgetLimit,
-      this.reserveFloor,
-      { requireSynced: true }
-    );
-    if (!budget.allowed) {
-      throw new AlternativesBudgetProtectedError();
-    }
-
-    this.operationAttempts += 1;
-
     const url = `${this.baseUrl}/trains/between/${encodeURIComponent(fromStation)}/${encodeURIComponent(toStation)}?date=${encodeURIComponent(boardingDate)}&live=true`;
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    let controller: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onOuterAbort: (() => void) | undefined;
 
     try {
-      const response = await this.fetchImpl(url, {
-        method: 'GET',
-        redirect: 'manual',
-        headers: {
-          Authorization: `Bearer ${this.apiKey}`,
-          Accept: 'application/json',
+      const responsePromise = await this.pacer.runPacedAttempt(
+        async () => {
+          if (this.operationAttempts >= this.maxOperationRequests) {
+            throw new AlternativesBudgetProtectedError(
+              'Per-operation live alternatives request cap reached.'
+            );
+          }
+          const budget = await this.budgetRepo.tryConsume(
+            cycleKey,
+            this.budgetLimit,
+            this.reserveFloor,
+            { requireSynced: true }
+          );
+          if (!budget.allowed) {
+            throw new AlternativesBudgetProtectedError(
+              this.budgetRepo.lastDenialReason
+                ? `API budget or campaign guard blocked alternatives request (${this.budgetRepo.lastDenialReason})`
+                : undefined
+            );
+          }
+          this.operationAttempts += 1;
         },
-        signal: controller.signal,
-      });
+        () => {
+          controller = new AbortController();
+          onOuterAbort = () => controller?.abort();
+          if (requestOptions?.signal) {
+            if (requestOptions.signal.aborted) {
+              controller.abort();
+            } else {
+              requestOptions.signal.addEventListener('abort', onOuterAbort, { once: true });
+            }
+          }
+          timer = setTimeout(() => controller?.abort(), this.timeoutMs);
+          return this.fetchImpl(url, {
+            method: 'GET',
+            redirect: 'manual',
+            headers: {
+              Authorization: `Bearer ${this.apiKey}`,
+              Accept: 'application/json',
+            },
+            signal: controller.signal,
+          });
+        },
+        requestOptions?.signal
+      );
+
+      const response = await responsePromise;
 
       const quotaHeaders = extractRedactedQuotaHeaders(response.headers);
 
@@ -313,6 +387,9 @@ export class LiveAlternativesProvider implements AlternativesProvider {
         normaliseStats: normResult.stats,
       };
     } catch (err) {
+      if (requestOptions?.signal?.aborted) {
+        throw err;
+      }
       if (
         err instanceof AlternativesBudgetProtectedError ||
         err instanceof AlternativesUpstreamError
@@ -329,7 +406,10 @@ export class LiveAlternativesProvider implements AlternativesProvider {
         isAbort ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_UNAVAILABLE'
       );
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
+      if (requestOptions?.signal && onOuterAbort) {
+        requestOptions.signal.removeEventListener('abort', onOuterAbort);
+      }
     }
   }
 }

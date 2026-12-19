@@ -12,6 +12,10 @@ import {
   type TelegramPollSummary,
 } from '../services/telegramPollerService';
 import { createDefaultAlternativesProviders } from '../services/alternativesProviders';
+import {
+  isProofModeExplicitlyRequested,
+  resolveDefaultProofMetadataPath,
+} from '../services/proofCampaign';
 
 async function defaultSleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
@@ -283,6 +287,9 @@ async function main(): Promise<void> {
         profile: runtimeProfile,
         allowLocalRecordedFallback: runtimeProfile !== 'prod',
         budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign,
+        proofMetadataPath: resolveDefaultProofMetadataPath(),
+        requireProofMetadataFile: isProofModeExplicitlyRequested(),
       }),
     },
     onSummary: (summary) => {

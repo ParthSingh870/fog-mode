@@ -757,6 +757,199 @@ describe('B2b Telegram inline View Alternatives button & callback flow', () => {
     expect(tg.callbackAnswers.at(-1)?.text).toContain('STOPPED_BY_USER');
   });
 
+  it('rejects unsupported legacy RESOLVED_MISSED in Telegram callback (0 provider calls) and prevents post-closure mutations from extending the 180m window (Task 1B)', async () => {
+    const repos = createInMemoryRepos();
+    const closedIso = '2026-12-18T18:00:00+05:30';
+    const legacyMissed = await createJourney(
+      {
+        trainANumber: '12367',
+        trainADate: '2026-12-18',
+        trainBNumber: '20801',
+        trainBDate: '2026-12-18',
+        interchangeStation: 'PNBE',
+        destinationStation: 'NDLS',
+        language: 'en',
+        dataMode: 'SIMULATED',
+      },
+      repos,
+      { nowIso: '2026-12-18T17:00:00+05:30' }
+    );
+    await repos.journeys.bindTelegram(legacyMissed.journeyId, '555005', '2026-12-18T17:01:00+05:30');
+    await seedEvaluatedJourney(repos, {
+      journeyId: legacyMissed.journeyId,
+      nowIso: closedIso,
+      sourceUpdatedAt: '2026-12-18T17:58:00+05:30',
+      arrivalA: '2026-12-18T17:58:00+05:30',
+      departureB: '2026-12-18T17:50:00+05:30',
+      status: 'RESOLVED_MISSED',
+      alertState: {
+        confirmedLevel: 'MISSED',
+        pendingCount: 0,
+        lastFreshKey: 'k_legacy',
+        reminders: 0,
+        episodeActive: false,
+        episodeId: 'ep_legacy',
+      },
+      lastRisk: makeSampleRiskEval({
+        nowIso: closedIso,
+        arrivalA: '2026-12-18T17:58:00+05:30',
+        departureB: '2026-12-18T17:50:00+05:30',
+        level: 'MISSED',
+        missedCertainty: 'CONFIRMED',
+      }),
+    });
+    await seedSentTelegramNotification(repos, {
+      journeyId: legacyMissed.journeyId,
+      level: 'MISSED',
+      alertKind: 'MISSED_CONFIRMED',
+      episode: 'ep_legacy',
+      telegramMessageId: 501,
+      nowIso: closedIso,
+    });
+
+    let providerCalls = 0;
+    const provider: AlternativesProvider = {
+      label: 'SIMULATED',
+      async fetchCandidates() {
+        providerCalls += 1;
+        return {
+          fetchedAt: '2026-12-18T18:30:00+05:30',
+          upstreamRequests: 0,
+          candidates: [
+            {
+              trainNumber: '12309',
+              departureAt: '2026-12-18T20:00:00+05:30',
+              departureProvenance: 'predicted',
+              fromStation: 'PNBE',
+              toStation: 'NDLS',
+              boardingDate: '2026-12-18',
+              dataLabel: 'SIMULATED',
+            },
+          ],
+        };
+      },
+    };
+
+    const tg = new MockTelegramBotClient();
+    tg.updatesToReturn = [
+      {
+        update_id: 901,
+        callback_query: {
+          id: 'cbq_legacy_missed',
+          from: { id: 555005 },
+          data: buildAlternativesCallbackData({
+            journeyId: legacyMissed.journeyId,
+            episode: 'ep_legacy',
+            level: 'MISSED',
+          }),
+          message: { message_id: 501, chat: { id: 555005, type: 'private' } },
+        },
+      },
+    ];
+    await pollTelegramOnce({
+      repos,
+      telegram: tg,
+      nowIso: () => '2026-12-18T18:30:00+05:30',
+      alternativesDeps: { alternativesProviders: { SIMULATED: provider } },
+    });
+    expect(providerCalls).toBe(0);
+    expect(tg.sentMessages).toHaveLength(0);
+    expect(tg.callbackAnswers.at(-1)?.text).toContain('UNSUPPORTED_LEGACY_STATUS');
+    expect(tg.callbackAnswers.at(-1)?.text).not.toContain('Checking alternative trains');
+
+    // Now test RESOLVED_MISSED_CONFIRMED closure-window immutability across acknowledge & bindTelegram
+    const confirmedMissed = await createJourney(
+      {
+        trainANumber: '12367',
+        trainADate: '2026-12-18',
+        trainBNumber: '20801',
+        trainBDate: '2026-12-18',
+        interchangeStation: 'PNBE',
+        destinationStation: 'NDLS',
+        language: 'en',
+        dataMode: 'SIMULATED',
+      },
+      repos,
+      { nowIso: '2026-12-18T17:00:00+05:30' }
+    );
+    await repos.journeys.bindTelegram(confirmedMissed.journeyId, '555006', '2026-12-18T17:01:00+05:30');
+    await seedEvaluatedJourney(repos, {
+      journeyId: confirmedMissed.journeyId,
+      nowIso: closedIso,
+      sourceUpdatedAt: '2026-12-18T17:58:00+05:30',
+      arrivalA: '2026-12-18T17:58:00+05:30',
+      departureB: '2026-12-18T17:50:00+05:30',
+      status: 'RESOLVED_MISSED_CONFIRMED',
+      alertState: {
+        confirmedLevel: 'MISSED',
+        pendingCount: 0,
+        lastFreshKey: 'k_conf',
+        reminders: 0,
+        episodeActive: false,
+        episodeId: 'ep_conf',
+      },
+      lastRisk: {
+        ...makeSampleRiskEval({
+          nowIso: closedIso,
+          arrivalA: '2026-12-18T17:58:00+05:30',
+          departureB: '2026-12-18T17:50:00+05:30',
+          level: 'MISSED',
+          missedCertainty: 'CONFIRMED',
+        }),
+        etaA: { at: '2026-12-18T17:58:00+05:30', provenance: 'observed' },
+      },
+    });
+    await seedSentTelegramNotification(repos, {
+      journeyId: confirmedMissed.journeyId,
+      level: 'MISSED',
+      alertKind: 'MISSED_CONFIRMED',
+      episode: 'ep_conf',
+      telegramMessageId: 502,
+      nowIso: closedIso,
+    });
+
+    // Late ACK at 20:50 (+170m) & attempted late Telegram bind must NOT shift closure time or updatedAt!
+    const ackedJourney = await repos.journeys.acknowledge(
+      confirmedMissed.journeyId,
+      'MISSED',
+      '2026-12-18T20:50:00+05:30'
+    );
+    expect(ackedJourney?.closedAt).toBe(closedIso);
+    expect(ackedJourney?.updatedAt).toBe(closedIso);
+    expect(
+      await repos.journeys.bindTelegram(
+        confirmedMissed.journeyId,
+        '999999',
+        '2026-12-18T20:55:00+05:30'
+      )
+    ).toBeNull();
+
+    // At 21:05 (+185m after closedIso, even though late ACK happened 15m ago) -> 180m window expired!
+    tg.updatesToReturn = [
+      {
+        update_id: 902,
+        callback_query: {
+          id: 'cbq_conf_expired',
+          from: { id: 555006 },
+          data: buildAlternativesCallbackData({
+            journeyId: confirmedMissed.journeyId,
+            episode: 'ep_conf',
+            level: 'MISSED',
+          }),
+          message: { message_id: 502, chat: { id: 555006, type: 'private' } },
+        },
+      },
+    ];
+    await pollTelegramOnce({
+      repos,
+      telegram: tg,
+      nowIso: () => '2026-12-18T21:05:00+05:30',
+      alternativesDeps: { alternativesProviders: { SIMULATED: provider } },
+    });
+    expect(providerCalls).toBe(0);
+    expect(tg.callbackAnswers.at(-1)?.text).toContain('180 min');
+  });
+
   it('rejects RESOLVED_MISSED Telegram alternatives callback with not-available message, zero provider calls, zero sendMessage, and unchanged budget', async () => {
     const repos = createInMemoryRepos();
     const nowIso = '2026-12-18T18:00:00+05:30';

@@ -655,6 +655,7 @@ async function handleAlternativesCallback(params: {
     await telegram.answerCallbackQuery({
       callbackQueryId: cb.id,
       text: 'Alternative train recommendations are not available for this journey right now.',
+      showAlert: true,
     });
     return;
   }
@@ -675,6 +676,7 @@ async function handleAlternativesCallback(params: {
       allowLocalRecordedFallback: alternativesDeps?.allowLocalRecordedFallback,
       privateSamplesDir: alternativesDeps?.privateSamplesDir,
       budgetRepo: repos.budget,
+      proofCampaignRepo: repos.proofCampaign,
     });
 
   let replyText: string;

@@ -60,7 +60,7 @@ export function evaluateAlternativesEligibility(
       return { eligible: true };
     case 'RESOLVED_MISSED_CONFIRMED': {
       const parsedNow = parseStrictIso(toIstIso(nowIso));
-      const closureIso = journey.lastCheckedAt ?? journey.updatedAt;
+      const closureIso = journey.closedAt ?? journey.lastCheckedAt ?? journey.updatedAt;
       const parsedClosure = parseStrictIso(toIstIso(closureIso));
       if (!parsedNow || !parsedClosure) {
         return { eligible: false, reasonCode: 'TERMINAL_WINDOW_EXPIRED' };
@@ -449,6 +449,19 @@ async function fetchOrReadRouteDate(params: {
     }
 
     try {
+      if (useCache && cacheRepo) {
+        const postLockCached = await cacheRepo.get(cacheKey, nowEpoch);
+        if (postLockCached) {
+          if (journeyClaimToken) {
+            await cacheRepo.releaseRefreshClaim({
+              claimKey: journeyClaimKey,
+              claimToken: journeyClaimToken,
+            });
+          }
+          return cacheEntryToOutcome(postLockCached);
+        }
+      }
+
       const fetched: AlternativesFetchResult = await provider.fetchCandidates({
         fromStation,
         toStation,
