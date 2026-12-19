@@ -46,9 +46,10 @@ export function prepare(values: FormValues, dataMode: DataLabel):
   const interchangeStation = values.interchangeStation.trim().toUpperCase();
   const destinationStation = values.destinationStation.trim().toUpperCase();
   const { trainADate, trainBDate, profilePreset, customMinutes } = values;
-  const trainHint = 'Enter a train number (3–10 digits).';
-  if (!/^\d{3,10}$/.test(trainANumber)) errors.trainANumber = trainHint;
-  if (!/^\d{3,10}$/.test(trainBNumber)) errors.trainBNumber = trainHint;
+  const trainHint = 'Enter 3–10 digits (0–9) without spaces or symbols.';
+  const trainNumber = /^[0-9]{3,10}$/;
+  if (!trainNumber.test(trainANumber)) errors.trainANumber = trainHint;
+  if (!trainNumber.test(trainBNumber)) errors.trainBNumber = trainHint;
   if (!validDate(trainADate)) errors.trainADate = 'Choose a valid start date.';
   if (!validDate(trainBDate)) errors.trainBDate = 'Choose a valid start date.';
   if (!errors.trainANumber && trainANumber === trainBNumber && trainADate === trainBDate && !errors.trainBDate)

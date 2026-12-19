@@ -16,7 +16,7 @@ type Binding = Awaited<ReturnType<typeof createTelegramBindingLink>>;
 
 export const lifecycle: Record<JourneyStatus, string> = {
   ACTIVE: 'Active', STOPPED: 'Stopped', STOPPED_BY_USER: 'Stopped by you',
-  RESOLVED_MISSED: 'Closed · connection missed',
+  RESOLVED_MISSED: 'Closed · legacy journey, backup search unavailable',
   RESOLVED_MISSED_CONFIRMED: 'Closed · missed connection confirmed by train times',
   COMPLETED_OUTCOME_UNKNOWN: 'Completed · outcome unknown', RESOLVED_MADE: 'Connection made',
 };

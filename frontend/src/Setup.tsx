@@ -62,6 +62,7 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
           type={date ? 'date' : 'text'}
           placeholder={placeholder}
           inputMode={station || date ? 'text' : 'numeric'}
+          pattern={name === 'trainANumber' || name === 'trainBNumber' ? '\\s*[0-9]{3,10}\\s*' : undefined}
           autoCapitalize={station ? 'characters' : 'off'}
           onChange={e => change(name, station ? e.target.value.toUpperCase() : e.target.value)}
           aria-invalid={!!errors[name]}

@@ -32,7 +32,7 @@ Open [Fog Mode](http://127.0.0.1:5173/). Vite proxies `/api/` to the local demo 
 
 Setup validates numbers, origin dates and station codes. Monitor displays the assessment, suggested action, timing provenance, update ages and explanation.
 
-## Continuous SIMULATED monitoring (M5B)
+## Complete SIMULATED prototype (continuous monitoring and alternatives)
 
 Use two PowerShell windows. Check whether ports 3001 and 5173 are already in use; do not stop an unknown service. No Docker, credentials, private data, seed or environment file required.
 
@@ -50,6 +50,7 @@ Set-Location C:\Users\niles\fog-mode
 $env:VITE_API_URL='http://127.0.0.1:3001'
 $env:VITE_DATA_MODE='SIMULATED'
 $env:VITE_MONITORING='continuous'
+$env:VITE_ALTERNATIVES='true'
 npm.cmd --prefix frontend run dev
 ```
 
@@ -63,18 +64,12 @@ LIVE uses continuous checks; RECORDED is a single retrospective assessment. Neit
 
 ## On-demand alternative trains (M5C)
 
-Use a backend with the B2 route. The original B1-only server does not implement
-it. Leave the feature off (default) for B1. For B2, start the simulated backend
-with `npm.cmd run dev:stack` from its checkout. In a separate PowerShell window
-at the frontend checkout's repository root:
-
-```powershell
-$env:VITE_API_URL='http://127.0.0.1:3001'
-$env:VITE_DATA_MODE='SIMULATED'
-$env:VITE_MONITORING='continuous'
-$env:VITE_ALTERNATIVES='true'
-npm.cmd --prefix frontend run dev
-```
+Use the two terminals above. The integrated stack serves the B2 route. Keep
+`VITE_ALTERNATIVES` as an explicit opt-in for continuous monitoring: older or
+restricted deployments may lack the provider. Off by default; it cannot enable
+search in fixed mode or Replay. No endpoint discovery, automatic lookup or
+fallback to a different data mode. Train numbers are strings of 3–10 digits
+(0–9); outer spaces are trimmed and leading zeros retained.
 
 Open [Setup](http://127.0.0.1:5173/#setup), reset the demo and check PNBE → NDLS.
 Keep Luggage, start monitoring, then use **View alternative trains** below
@@ -88,19 +83,25 @@ Use a fresh shell for fixed mode. Replay and fixed checks never call this route.
   stop the active journey and create another. The simulated route is PNBE → NDLS only.
 - The read-only GET journey alternatives endpoint uses the in-memory bearer
   header. It is never part of polling. Active searches are offered at AT_RISK,
-  CRITICAL and MISSED. For missed closures the API enforces the 180-minute
-  window. A search neither resumes monitoring nor confirms a missed connection.
+  CRITICAL and MISSED. An estimated miss is not a confirmed outcome. Only
+  `RESOLVED_MISSED_CONFIRMED` allows a terminal lookup; the server checks the
+  180-minute window. Legacy missed, stopped, made and unknown-outcome closures
+  do not qualify. A search neither resumes monitoring nor confirms a miss.
 - Ranking and transfer tiers come from B2. A scheduled departure is not a
   running confirmation. The response's retrieval time is not railway freshness.
   Live route caching (600 s) and per-journey cooldown (60 s) are server rules,
   not a promise of fresh data. The UI also throttles live searches, invalidates
   outdated results and never retries automatically. Unsearched dates and budget
   protection do not mean that no trains exist.
-- After PR #4, compare [the boundary model](src/alternatives.ts) with the merged
-  shared AlternativesResponse and RankedAlternative types. Replace the local
-  subset where compatible, retain runtime validation and recheck the simulated
-  route, midnight coverage, terminal expiry and cooldown. No backend runtime
-  modules or private samples are bundled.
+- [Response validation](src/alternatives.ts) uses the shared alternatives contract
+  and checks identity, data mode, route, times and ranking before display.
+  Historical fixtures and the collector stay outside the app.
+- B4 reference only: the server prefers immutable `closedAt` over legacy
+  `lastCheckedAt` / `updatedAt`. No client clock or acknowledgment changes the
+  search window. The reference maps campaign denials to generic `BUDGET_PROTECTED`;
+  specific guidance requires a matching structured reason, never raw error text.
+  This is not global request pacing. After merge, recheck expiry after ACK and
+  denial mapping using simulated providers before any live demonstration.
 
 ## Interactive Replay (M3)
 

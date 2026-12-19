@@ -4,6 +4,9 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createApiHandler } from '../../backend/handlers/api';
 import { createInMemoryRepos } from '../../backend/repositories/inMemoryRepo';
+import { startDevStack } from '../../backend/dev/devStack';
+import { getJourneyAlternatives } from '../../backend/services/alternativesService';
+import { AlternativesBudgetProtectedError, type AlternativesProvider } from '../../backend/services/alternativesProviders';
 import { continuousDemo, demo, prepare } from '../src/journey';
 import { journeyApi, type PublicJourneySummary } from '../src/api';
 import { searchEligible, superseded, validAlternatives, type Alternatives } from '../src/alternatives';
@@ -77,6 +80,10 @@ test('authenticated GET only on demand; scheduled backups are qualified, arrival
   });
   const html = render(await api.alternatives(j, signal));
   assert.match(html, /Timetable only/);
+  assert.match(html, /running status unverified/);
+  assert.match(html, /45 min 30 s spare after buffer/);
+  assert.match(html, /19 min 30 s buffer/);
+  assert.match(html, /calculated margin/);
   assert.match(html, /Time unavailable/);
   assert.match(html, /Seat availability not verified/);
   assert.match(html, /120 s/);
@@ -157,7 +164,9 @@ test('recovery and stop remove search; confirmed miss permits server eligibility
   const { api,j,transport } = await session(t);
   for (const level of ['SAFE','WATCH','UNKNOWN','AT_RISK','CRITICAL','MISSED'] as const)
     assert.equal(searchEligible('ACTIVE', { level } as RiskEvaluation), ['AT_RISK','CRITICAL','MISSED'].includes(level));
-  for (const status of ['STOPPED','STOPPED_BY_USER','RESOLVED_MADE','COMPLETED_OUTCOME_UNKNOWN'] as const)
+  assert.equal(searchEligible('ACTIVE', { level:'MISSED', missedCertainty:'ESTIMATED', stale:false } as RiskEvaluation), true);
+  assert.equal(searchEligible('ACTIVE', { level:'CRITICAL', stale:true } as RiskEvaluation), false);
+  for (const status of ['STOPPED','STOPPED_BY_USER','RESOLVED_MADE','COMPLETED_OUTCOME_UNKNOWN','RESOLVED_MISSED'] as const)
     assert.equal(searchEligible(status), false);
   const panel = (journey: PublicJourneySummary) => renderToStaticMarkup(createElement(AlternativesPanel,
     { api,journey,status:'RESOLVED_MISSED_CONFIRMED',busy:false }));
@@ -197,4 +206,81 @@ test('after arrival, preserve server NOW anchor and tight tier without reranking
   assert.match(render(r), /Full transfer allowance from search time/);
   assert.match(render(r), /10 min short after buffer/);
   assert.match(render(r), /AT RISK/);
+});
+
+test('both train inputs preserve ASCII strings at both bounds and reject malformed numbers', () => {
+  const valid = prepare({ ...demo, trainANumber:' 001 ', trainBNumber:' 0000012345 ' }, 'SIMULATED');
+  assert.ok('input' in valid);
+  assert.deepEqual([valid.input.trainANumber, valid.input.trainBNumber], ['001','0000012345']);
+  for (const value of ['12','12345678901','A123','12 34','+123','1.23','12-34','１２３','१२३','123\u200b']) {
+    const result = prepare({ ...demo, trainANumber:value, trainBNumber:value }, 'SIMULATED');
+    assert.ok('errors' in result);
+    assert.match(result.errors.trainANumber!, /0–9/);
+    assert.equal(result.errors.trainANumber, result.errors.trainBNumber);
+  }
+});
+
+test('budget denials do not expose diagnostics or confuse service limits with missing trains', async t => {
+  const { j,r } = await session(t);
+  for (const [reasonCode, expected] of [
+    ['BUDGET_UNSYNCED', /could not be verified/], ['PROOF_CAMPAIGN_CLOSED', /have ended/],
+    ['PROOF_CAMPAIGN_CAP_REACHED', /used its train lookup/], ['FUTURE_GUARD', /allowance/],
+  ] as const) {
+    const result: Alternatives = { ...r, availability:'BUDGET_PROTECTED', reasonCode,
+      message:{ ...copy, en:'internal diagnostic' }, basis:null, counts:null, fetchedAt:null,
+      cachedAt:null, cacheAgeSeconds:null, alternatives:[] };
+    assert.ok(validAlternatives(result,j));
+    assert.match(render(result), expected);
+    assert.doesNotMatch(render(result), /internal diagnostic|PROOF_|FUTURE_|BUDGET_|No trains found/);
+  }
+});
+
+test('integrated stack: midnight, manual lookup and refresh, canonical availability and terminal responses', async t => {
+  const initialSimNowIso = at('23:55');
+  const stack = await startDevStack({ port:0, initialSimNowIso, autoStartLoop:false });
+  t.after(() => stack.stop());
+  const prepared = prepare(continuousDemo(new Date(initialSimNowIso), true), 'SIMULATED');
+  assert.ok('input' in prepared);
+  const api = journeyApi(stack.url);
+  const j = await api.create(prepared.input, signal);
+  for (let i = 0; i < 6; i++) await stack.runNextTick();
+  const before = await api.transitions(j, signal);
+  assert.deepEqual(before.history.map(h => h.level), ['SAFE','WATCH','WATCH','AT_RISK','AT_RISK','CRITICAL']);
+  const result = await api.alternatives(j, signal);
+  assert.equal(result.availability, 'OK');
+  assert.equal(result.basis?.toStation, 'NDLS');
+  assert.equal(result.evaluatedAt.slice(0,10), '2026-12-18');
+  assert.ok(result.alternatives.some(o => o.provenance === 'scheduled'));
+  assert.equal(superseded(result, (await api.risk(j, signal)).evaluation), false);
+  assert.deepEqual(await api.alternatives(j, signal), result);
+  assert.deepEqual(await api.transitions(j, signal), before);
+  const swapped = structuredClone(result);
+  swapped.alternatives.reverse().forEach((o,i) => { o.rank = i + 1; });
+  assert.equal(validAlternatives(swapped,j), false);
+
+  const repos = stack.getReposForJourney(j.journeyId);
+  const stored = await repos.journeys.getById(j.journeyId);
+  assert.ok(stored);
+  const nowIso = result.evaluatedAt;
+  const empty = async (fetchCandidates: AlternativesProvider['fetchCandidates']) =>
+    getJourneyAlternatives(stored, repos, { nowIso, alternativesProviders:{ SIMULATED:{ label:'SIMULATED', fetchCandidates } } });
+  const none = { candidates:[], fetchedAt:nowIso, upstreamRequests:0 };
+  const responses = [
+    await getJourneyAlternatives({ ...stored, destinationStation:undefined }, repos, { nowIso }),
+    await getJourneyAlternatives({ ...stored, status:'RESOLVED_MISSED' }, repos, { nowIso }),
+    await getJourneyAlternatives(stored, repos, { nowIso }),
+    await empty(async () => none),
+    await empty(async () => ({ ...none, rawTrainCount:1, notRunningCount:1 })),
+    await empty(async () => { throw new AlternativesBudgetProtectedError(); }),
+  ];
+  assert.deepEqual(responses.map(r => r.availability), ['NO_DESTINATION','NOT_ELIGIBLE','UPSTREAM_UNAVAILABLE',
+    'NO_TRAINS_FOUND','NO_FEASIBLE_OPTIONS','BUDGET_PROTECTED']);
+  for (const r of responses) assert.ok(validAlternatives(r,j), r.availability);
+  const expired = await getJourneyAlternatives({ ...stored, status:'RESOLVED_MISSED_CONFIRMED' }, repos,
+    { nowIso:new Date(Date.parse(nowIso) + 181 * 60000).toISOString() });
+  assert.equal(expired.reasonCode, 'TERMINAL_WINDOW_EXPIRED');
+  assert.ok(validAlternatives(expired,j));
+  assert.match(render(expired), /180-minute/);
+  await api.stop(j,signal);
+  await assert.rejects(api.alternatives(j,signal), /closed/);
 });
