@@ -1,4 +1,5 @@
 import { evaluateNaiveAOnly } from '../../../shared/engine';
+import { ENGINE_CONFIG } from '../../../shared/engine/config';
 import { PROFILE_MINUTES, type RiskLevel } from '../../../shared/types';
 import { replay, type AssessmentFrame, type Passenger, type Scenario } from '../../src/replay/engine';
 import { compareDecisions, warningLevels } from './notifications';
@@ -10,10 +11,34 @@ export interface Experiment {
   outcome: { kind: Scenario['label']; arrival: string; departure: string } | null;
 }
 
-const methods = ['naive', 'marginOnly', 'fogMode'] as const;
+/** Predefined comparison assumption — not an empirically calibrated railway buffer. */
+export const FIXED_BUFFER_MINUTES = 10;
+
+const methods = ['naive', 'marginOnly', 'fixedBuffer10', 'fogMode'] as const;
 type Method = typeof methods[number];
 const presets: Passenger[] = (Object.keys(PROFILE_MINUTES) as (keyof typeof PROFILE_MINUTES)[])
   .map(profilePreset => ({ profilePreset }));
+
+/**
+ * Both-train fixed 10-minute buffer baseline reusing Fog Mode's exact data-validity,
+ * freshness, MISSED and overdue-departure gates so only fixed vs dynamic buffering differs.
+ */
+export function classifyFixedBuffer10(frame: AssessmentFrame): RiskLevel {
+  const { etaA, etdB, level, transferState, timeUntilDepartureMinutes } = frame.fogMode;
+  if (level === 'UNKNOWN' || level === 'MISSED') return level;
+  if (!etaA || !etdB) return 'UNKNOWN';
+  if (transferState === 'ARRIVED_PROGRESS_UNKNOWN' &&
+      timeUntilDepartureMinutes !== undefined && timeUntilDepartureMinutes < 0) {
+    return 'CRITICAL';
+  }
+  const rawGapMinutes = (Date.parse(etdB.at) - Date.parse(etaA.at)) / 60_000;
+  const bufferedMargin = rawGapMinutes - frame.requiredTransferMinutes - FIXED_BUFFER_MINUTES;
+  const { safeMin, watchMin, atRiskMin } = ENGINE_CONFIG.thresholdsMinutes;
+  if (bufferedMargin >= safeMin) return 'SAFE';
+  if (bufferedMargin >= watchMin) return 'WATCH';
+  if (bufferedMargin >= atRiskMin) return 'AT_RISK';
+  return 'CRITICAL';
+}
 
 function assess(frame: AssessmentFrame) {
   const { etaA, etdB, level } = frame.fogMode;
@@ -25,7 +50,9 @@ function assess(frame: AssessmentFrame) {
   }).naiveLevel : undefined;
   return {
     at: frame.at, naive: frame.baseline?.level ?? 'UNKNOWN',
-    marginOnly: marginOnly ?? 'UNKNOWN', fogMode: level,
+    marginOnly: marginOnly ?? 'UNKNOWN',
+    fixedBuffer10: classifyFixedBuffer10(frame),
+    fogMode: level,
   } satisfies { at: string } & Record<Method, RiskLevel>;
 }
 

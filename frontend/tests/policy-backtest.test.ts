@@ -15,9 +15,9 @@ test('immediate controls ignore repeats and outages but escalate and recover', (
   const levels: RiskLevel[] = ['WATCH', 'AT_RISK', 'AT_RISK', 'UNKNOWN', 'AT_RISK',
     'CRITICAL', 'AT_RISK', 'WATCH', 'AT_RISK', 'SAFE', 'SAFE'];
   const checks: Check[] = levels.map((level, i) => ({
-    at: String(i), naive: level, marginOnly: level, fogMode: level,
+    at: String(i), naive: level, marginOnly: level, fixedBuffer10: level, fogMode: level,
   }));
-  for (const method of ['naive', 'marginOnly', 'fogMode'] as const) {
+  for (const method of ['naive', 'marginOnly', 'fixedBuffer10', 'fogMode'] as const) {
     assert.deepEqual(immediate(checks, method).map(e => e.at), ['1', '5', '8', '9']);
   }
 });
