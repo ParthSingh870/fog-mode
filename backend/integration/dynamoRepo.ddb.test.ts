@@ -290,14 +290,15 @@ describe(`DynamoRepo integration (isolated table ${tempTableName})`, () => {
       source: 'railradar',
     };
 
-    expect(await repos.snapshots.put(liveSnap, nowEpoch + 600)).toBe(true);
+    expect(await repos.snapshots.put(liveSnap, nowEpoch + 600, nowEpoch)).toBe(true);
     // Identical sourceUpdatedAt rejected
-    expect(await repos.snapshots.put(liveSnap, nowEpoch + 600)).toBe(false);
+    expect(await repos.snapshots.put(liveSnap, nowEpoch + 600, nowEpoch)).toBe(false);
     // Older sourceUpdatedAt rejected
     expect(
       await repos.snapshots.put(
         { ...liveSnap, sourceUpdatedAt: '2026-12-10T17:05:00+05:30' },
-        nowEpoch + 600
+        nowEpoch + 600,
+        nowEpoch
       )
     ).toBe(false);
 
@@ -305,7 +306,8 @@ describe(`DynamoRepo integration (isolated table ${tempTableName})`, () => {
     expect(
       await repos.snapshots.put(
         { ...liveSnap, label: 'SIMULATED', source: 'simulated' },
-        nowEpoch + 600
+        nowEpoch + 600,
+        nowEpoch
       )
     ).toBe(true);
     const gotLive = await repos.snapshots.get('12367', '2026-12-10', 'LIVE', nowEpoch + 100);
