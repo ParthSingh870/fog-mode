@@ -440,3 +440,241 @@ test('B7.6C stale UNKNOWN reconciles estimated MISSED but not confirmed or malfo
   assert.equal(unrelatedResult.result, undefined);
   assert.equal(unrelatedResult.syncing, true);
 });
+
+test('M18H.2 table-driven ordinary matching assessments accept all backend risk levels', async t => {
+  const { api, journey, stack } = await stackFor(t);
+  await stack.runNextTick();
+  const summary = await api.summary(journey, signal);
+  const risk = await api.risk(journey, signal);
+  const transitions = await api.transitions(journey, signal);
+  const originalHistory = JSON.stringify(transitions.history);
+  const evaluatedAt = risk.evaluation.evaluatedAt;
+  const projection = (seconds: number) => new Date(Date.parse(evaluatedAt) + seconds * 1000).toISOString();
+  const last = transitions.history.at(-1)!;
+  const cases: Array<{
+    name: string;
+    level: RiskEvaluation['level'];
+    reasons: RiskEvaluation['reasons'];
+    missedCertainty?: RiskEvaluation['missedCertainty'];
+    transferState?: RiskEvaluation['transferState'];
+  }> = [
+    { name: 'SAFE', level: 'SAFE', reasons: ['SAFE_MARGIN'] },
+    { name: 'WATCH', level: 'WATCH', reasons: ['WATCH_BUFFER_TIGHT'] },
+    { name: 'AT_RISK', level: 'AT_RISK', reasons: ['AT_RISK_MARGIN_TIGHT'] },
+    { name: 'CRITICAL', level: 'CRITICAL', reasons: ['CRITICAL_MARGIN_NEGATIVE'] },
+    { name: 'MISSED_ESTIMATED', level: 'MISSED', reasons: ['MISSED_ESTIMATED'], missedCertainty: 'ESTIMATED', transferState: 'CONNECTING_DEPARTED' },
+    { name: 'MISSED_CONFIRMED', level: 'MISSED', reasons: ['MISSED_CONFIRMED'], missedCertainty: 'CONFIRMED', transferState: 'CONNECTING_DEPARTED' },
+    { name: 'UNKNOWN', level: 'UNKNOWN', reasons: ['TRANSFER_PROGRESS_UNKNOWN'], transferState: 'ARRIVED_PROGRESS_UNKNOWN' },
+    { name: 'TRAIN_A_CANCELLED', level: 'UNKNOWN', reasons: ['TRAIN_A_CANCELLED'] },
+    { name: 'TRAIN_B_CANCELLED', level: 'UNKNOWN', reasons: ['TRAIN_B_CANCELLED'] },
+    { name: 'B_DEPARTED_OUTCOME_UNKNOWN', level: 'UNKNOWN', reasons: ['B_DEPARTED_OUTCOME_UNKNOWN'], transferState: 'CONNECTING_DEPARTED' },
+  ];
+
+  for (const [index, item] of cases.entries()) {
+    const evaluation = {
+      ...risk.evaluation,
+      level: item.level,
+      reasons: item.reasons,
+      stale: false,
+      missedCertainty: item.missedCertainty,
+      transferState: item.transferState ?? risk.evaluation.transferState,
+      projectedAt: projection(2),
+    };
+    const readEvaluation = { ...evaluation, projectedAt: projection(1) };
+    const matchingHistory = {
+      ...last,
+      evaluatedAt,
+      level: item.level,
+      missedCertainty: item.missedCertainty ?? null,
+      transferState: evaluation.transferState ?? null,
+      decisionReason: item.reasons[0]!,
+    };
+    const matchingTransitions = {
+      ...transitions,
+      history: [...transitions.history.slice(0, -1), matchingHistory],
+    };
+    const result = { ...risk, evaluation: readEvaluation };
+    const matchingSummary = {
+      ...summary,
+      currentRisk: { ...summary.currentRisk, evaluation },
+    };
+    const reconciled = reconcile({ summary: matchingSummary, result, transitions: matchingTransitions });
+    assert.equal(reconciled.syncing, false, item.name);
+    assert.equal(reconciled.result, result, item.name);
+    assert.equal(reconciled.result?.evaluation.level, item.level, item.name);
+    assert.equal(reconciled.result?.evaluation.missedCertainty, item.missedCertainty, item.name);
+    assert.deepEqual(reconciled.transitions?.history, matchingTransitions.history, item.name);
+    assert.equal(reconciled.latestProjection, Date.parse(projection(1)), item.name + ` case ${index}`);
+  }
+  assert.equal(JSON.stringify(transitions.history), originalHistory);
+});
+
+test('M18H.2 table-driven exceptional projections and invalid assessments', async t => {
+  const { api, journey, stack } = await stackFor(t);
+  await stack.runNextTick();
+  const summary = await api.summary(journey, signal);
+  const risk = await api.risk(journey, signal);
+  const transitions = await api.transitions(journey, signal);
+  const acceptedAt = risk.evaluation.evaluatedAt;
+  const at = (seconds: number) => new Date(Date.parse(acceptedAt) + seconds * 1000).toISOString();
+  const makeHistory = (evaluation: RiskEvaluation) => {
+    const last = transitions.history.at(-1)!;
+    return {
+      ...transitions,
+      history: [...transitions.history.slice(0, -1), {
+        ...last,
+        evaluatedAt: evaluation.evaluatedAt,
+        level: evaluation.level,
+        missedCertainty: evaluation.missedCertainty ?? null,
+        transferState: evaluation.transferState ?? null,
+      }],
+    };
+  };
+  const makeUnknown = (reason: RiskEvaluation['reasons'][number], stale = false,
+    missedCertainty: RiskEvaluation['missedCertainty'] = undefined) => ({
+    ...risk.evaluation,
+    level: 'UNKNOWN' as const,
+    stale,
+    missedCertainty,
+    reasons: [reason],
+    projectedAt: at(2),
+  });
+  const makeCheck = (workerEvaluation: RiskEvaluation, readEvaluation: RiskEvaluation,
+    history = transitions) => reconcile({
+    summary: { ...summary, currentRisk: { ...summary.currentRisk, evaluation: workerEvaluation } },
+    result: { ...risk, evaluation: { ...readEvaluation, projectedAt: at(1) } },
+    transitions: history,
+  });
+
+  const exceptionalCases: Array<{ name: string; check: () => ReturnType<typeof reconcile> }> = [
+    {
+      name: 'SAFE -> STALE_DATA UNKNOWN',
+      check: () => {
+        const unknown = makeUnknown('STALE_DATA', true);
+        return makeCheck(unknown, { ...unknown, projectedAt: at(1) });
+      },
+    },
+    {
+      name: 'SAFE -> DEPARTURE_DUE_UNCONFIRMED UNKNOWN',
+      check: () => {
+        const unknown = makeUnknown('DEPARTURE_DUE_UNCONFIRMED');
+        return makeCheck(unknown, { ...unknown, projectedAt: at(1) });
+      },
+    },
+    {
+      name: 'accepted assessment -> EXPIRED_PREDICTION UNKNOWN',
+      check: () => {
+        const unknown = makeUnknown('EXPIRED_PREDICTION');
+        return makeCheck(unknown, { ...unknown, projectedAt: at(1) });
+      },
+    },
+    {
+      name: 'older SAFE /risk -> newer UNKNOWN summary',
+      check: () => makeCheck(makeUnknown('DEPARTURE_DUE_UNCONFIRMED'), {
+        ...risk.evaluation, level: 'SAFE', stale: false, projectedAt: at(1),
+      }),
+    },
+    {
+      name: 'MISSED_ESTIMATED -> stale UNKNOWN',
+      check: () => {
+        const unknown = makeUnknown('STALE_DATA', true, 'ESTIMATED');
+        const missedHistory = makeHistory({ ...unknown, level: 'MISSED', stale: false });
+        return makeCheck(unknown, { ...unknown, projectedAt: at(1) }, missedHistory);
+      },
+    },
+    {
+      name: 'equivalent UNKNOWN projections with independent clocks',
+      check: () => {
+        const unknown = makeUnknown('STALE_DATA', true);
+        const history = makeHistory(unknown);
+        return makeCheck(unknown, { ...unknown, projectedAt: at(1) }, history);
+      },
+    },
+    {
+      name: 'fresh accepted evidence restores SAFE',
+      check: () => {
+        const freshAt = new Date(Date.parse(acceptedAt) + 60_000).toISOString();
+        const fresh = { ...risk.evaluation, evaluatedAt: freshAt, projectedAt: freshAt,
+          sourceUpdatedAtA: freshAt, sourceUpdatedAtB: freshAt, level: 'SAFE' as const,
+          stale: false, reasons: ['SAFE_MARGIN' as const] };
+        return makeCheck(fresh, fresh);
+      },
+    },
+  ];
+  for (const item of exceptionalCases) {
+    const reconciled = item.check();
+    assert.equal(reconciled.syncing, false, item.name);
+    assert.ok(reconciled.result, item.name);
+  }
+
+  const confirmedUnknown = makeUnknown('STALE_DATA', true, 'CONFIRMED');
+  const confirmedHistory = makeHistory({ ...confirmedUnknown, level: 'MISSED', stale: false });
+  const malformedHistory = makeHistory({ ...confirmedUnknown, level: 'MISSED', stale: false,
+    missedCertainty: undefined });
+  const validUnknown = makeUnknown('STALE_DATA', true);
+  const invalidCases: Array<{ name: string; check: () => ReturnType<typeof reconcile> }> = [
+    {
+      name: 'UNKNOWN cannot override MISSED_CONFIRMED',
+      check: () => makeCheck(confirmedUnknown, { ...confirmedUnknown, projectedAt: at(1) }, confirmedHistory),
+    },
+    {
+      name: 'UNKNOWN cannot override malformed MISSED certainty',
+      check: () => makeCheck(confirmedUnknown, { ...confirmedUnknown, projectedAt: at(1) }, malformedHistory),
+    },
+    {
+      name: 'unrelated UNKNOWN cannot override SAFE',
+      check: () => makeCheck({ ...validUnknown, reasons: ['INVALID_TRANSFER_MINUTES'] }, {
+        ...risk.evaluation, level: 'SAFE', stale: false, projectedAt: at(1),
+      }),
+    },
+    {
+      name: 'mismatched railway evidence',
+      check: () => makeCheck(validUnknown, {
+        ...risk.evaluation, level: 'SAFE', stale: false, projectedAt: at(1), sourceUpdatedAtA: at(-30),
+      }),
+    },
+    {
+      name: 'mismatched accepted assessment identity',
+      check: () => makeCheck(validUnknown, {
+        ...risk.evaluation, level: 'SAFE', stale: false, evaluatedAt: at(60), projectedAt: at(61),
+      }),
+    },
+    {
+      name: 'delayed older SAFE after newer UNKNOWN',
+      check: () => {
+        const newer = makeCheck(validUnknown, { ...risk.evaluation, level: 'SAFE', stale: false, projectedAt: at(1) });
+        return reconcile({
+          summary: { ...summary, currentRisk: { ...summary.currentRisk, evaluation: validUnknown } },
+          result: { ...risk, evaluation: { ...risk.evaluation, level: 'SAFE', stale: false, projectedAt: at(0) } },
+          transitions,
+        }, newer.latestEvaluation, newer.latestProjection);
+      },
+    },
+    {
+      name: 'older accepted assessment after newer assessment',
+      check: () => {
+        const newerAt = at(60);
+        const newer = { ...risk.evaluation, evaluatedAt: newerAt, projectedAt: newerAt, level: 'WATCH' as const,
+          stale: false, sourceUpdatedAtA: newerAt, sourceUpdatedAtB: newerAt, reasons: ['WATCH_BUFFER_TIGHT' as const] };
+        return makeCheck(newer, risk.evaluation);
+      },
+    },
+    {
+      name: 'contradictory MISSED certainty',
+      check: () => makeCheck({ ...risk.evaluation, level: 'MISSED', stale: false,
+        missedCertainty: 'CONFIRMED', transferState: 'CONNECTING_DEPARTED', reasons: ['MISSED_CONFIRMED'] },
+      { ...risk.evaluation, level: 'MISSED', stale: false,
+        missedCertainty: 'ESTIMATED', transferState: 'CONNECTING_DEPARTED', reasons: ['MISSED_ESTIMATED'], }),
+    },
+    {
+      name: 'incompatible UNKNOWN endpoint assessments',
+      check: () => makeCheck({ ...validUnknown, reasons: ['TRAIN_A_CANCELLED'] },
+        { ...validUnknown, reasons: ['TRAIN_B_CANCELLED'], projectedAt: at(1) }, makeHistory(validUnknown)),
+    },
+  ];
+  for (const item of invalidCases) {
+    const reconciled = item.check();
+    assert.equal(reconciled.result, undefined, item.name);
+    assert.equal(reconciled.syncing, true, item.name);
+  }
+});

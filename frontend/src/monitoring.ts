@@ -58,15 +58,11 @@ function sameReasons(a: RiskEvaluation, b: RiskEvaluation): boolean {
   return a.reasons.length === b.reasons.length && a.reasons.every((reason, i) => reason === b.reasons[i]);
 }
 
-function unknownPairCompatible(a: RiskEvaluation, b: RiskEvaluation): boolean {
-  if (a.level !== 'UNKNOWN' || b.level !== 'UNKNOWN') return true;
-  if (Date.parse(a.evaluatedAt) !== Date.parse(b.evaluatedAt) || !sameEvidenceIdentity(a, b) ||
-      !sameReasons(a, b) || a.stale !== b.stale ||
-      a.missedCertainty !== b.missedCertainty || a.transferState !== b.transferState) return false;
-  // Legacy responses may omit projectedAt. They remain compatible when their
-  // accepted assessment and UNKNOWN payload are otherwise identical.
-  if (!a.projectedAt && !b.projectedAt) return true;
-  return isLegitimateUnknownProjection(a, b) && isLegitimateUnknownProjection(b, a);
+function sameAssessment(a: RiskEvaluation, b: RiskEvaluation): boolean {
+  return Date.parse(a.evaluatedAt) === Date.parse(b.evaluatedAt) &&
+    a.level === b.level && a.stale === b.stale &&
+    a.missedCertainty === b.missedCertainty && a.transferState === b.transferState &&
+    sameEvidenceIdentity(a, b) && sameReasons(a, b);
 }
 
 function unknownHistoryCompatible(last: PublicRiskHistoryItem | undefined,
@@ -117,17 +113,19 @@ export function reconcile(
       riskError: 'A newer projection is available. Waiting for matching train times.' };
   }
 
-  const exactMatch = read && worker && readEval === workerEval &&
-    read.level === worker.level && read.stale === worker.stale &&
-    read.etaA?.at === worker.etaA?.at && read.etdB?.at === worker.etdB?.at &&
-    read.sourceUpdatedAtA === worker.sourceUpdatedAtA && read.sourceUpdatedAtB === worker.sourceUpdatedAtB &&
-    unknownPairCompatible(read, worker) &&
-    unknownHistoryCompatible(last, lastEval, readEval) &&
+  // Ordinary matching assessments accept every backend risk level, including
+  // UNKNOWN cancellation/departure outcomes and confirmed MISSED. The special
+  // UNKNOWN reason allowlist is deliberately not part of this path.
+  const exactMatch = read && worker && sameAssessment(read, worker) &&
     (!last || lastEval !== readEval || last.level === read.level);
 
+  // A read-time UNKNOWN may override a disagreeing earlier positive assessment
+  // only when it carries the backend's explicit projection reason and its
+  // accepted evidence identity is unchanged. If both endpoints are UNKNOWN but
+  // disagree semantically, fail closed rather than treating one as an override.
   const validProjectedUnknown = !!read &&
     isLegitimateUnknownProjection(read, worker) &&
-    (!worker || worker.level !== 'UNKNOWN' || unknownPairCompatible(read, worker)) &&
+    (!worker || worker.level !== 'UNKNOWN' || sameAssessment(read, worker)) &&
     unknownHistoryCompatible(last, lastEval, readEval);
 
   const aligned = Boolean(exactMatch || (worker && validProjectedUnknown) || validSummaryUnknown);
