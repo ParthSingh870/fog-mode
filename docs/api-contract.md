@@ -194,6 +194,7 @@ Return latest `RiskEvaluation`, naive Train-A-only comparison, and templated exp
 ### 4. `GET /journeys/:id/history`
 Return chronological (`oldest -> newest`) public risk transitions (`history`) and allowlisted notification decision summaries (`notifications`).
 - **Query parameter (`?limit=`):** optional integer clamped to `1..100` (default: `50`). When more than `limit` risk evaluations exist, returns the **latest `limit`** entries ordered chronologically (`oldest -> newest`); `notifications` are similarly capped at up to `100` entries.
+- **Alert kinds in summaries & outbox:** includes `ESCALATION`, `REMINDER`, `UNKNOWN_NOTICE`, `ESTIMATED_MISSED_CLEARED`, and `RECOVERY` (`level: "SAFE"` closes the episode; `level: "WATCH"` represents a confirmed B7.2 improvement alert from `AT_RISK`/`CRITICAL` that keeps `episodeActive: true`).
 - **Privacy allowlist:** Excludes protected notification `messageText`, `ack` metadata, tokens, `telegramChatId`, `telegramMessageId`, `claimToken`, and internal delivery error details (full notification records remain on token-protected `GET /journeys/:id/notifications`).
 
 **Response (`200 OK`):**

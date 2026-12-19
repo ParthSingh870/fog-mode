@@ -17,13 +17,12 @@ This guide enables Track F (**Nilesh**) to develop, run, and test the **Setup**,
 ## 2. Quick Start in Windows CMD (No Docker / No `.env` Needed)
 
 ```cmd
-git checkout feature/frontend-replay
 npm install
 npm test
 npm run dev:stack -- --seed
 ```
 
-When `--seed` starts, the terminal prints a ready-to-use local development journey:
+When `--seed` starts, the terminal prints a ready-to-use local development journey (`99201 -> 99202 @ PNBE -> NDLS`, `SIMULATED`):
 - `journeyId` (e.g. `jrn_...`)
 - `token` (local development token)
 - `summaryUrl` and `historyUrl`

@@ -154,9 +154,9 @@ If you fall behind, use the cut list in Section 11. Never cut the Replay page, t
 - Every frame shows the label (`RECORDED`, `SIMULATED`) and the text: "Reconstructed from observed timestamps. Not recorded live predictions."
 
 ### 8.2 Public synthetic twin and scenarios (`fixtures/public`)
-- Twin labelled **"SIMULATED (modelled on a real 10 Dec 2026 journey)"**: A scheduled 16:48, observed 17:27:48; B scheduled 17:30, observed 18:08:43; delays grow realistically across 8 to 12 events; predicted departures are **never earlier than scheduled**.
+- Twin labelled **"SIMULATED"** modeled after a representative winter fog interchange transfer: delays grow realistically across 8 to 12 events; predicted departures are **never earlier than scheduled**.
 - Extra scenarios: both trains late, MISSED_CONFIRMED, MISSED_ESTIMATED later corrected, stale feed to UNKNOWN.
-- No raw RailRadar data in the repo. The real recorded hero only loads from a gitignored local file on Parth's machine.
+- No raw RailRadar data in the repo. Any optional real recorded hero fixture only loads from a gitignored local file on the dataset holder's machine.
 
 ### 8.3 Backtest (`backtest/`, command `npm run backtest`)
 - Reads normalised fixtures. Two loaders: synthetic (tests, public) and raw private RailRadar JSON via Parth's `backend/services/normaliser` (real run, on Parth's machine).
@@ -206,13 +206,7 @@ What the official Winter Hacks pages say:
 | Editing and captions | Nilesh |
 | Upload to YouTube, writeup, links in a signed-out browser, submit | Parth submits, Nilesh checks |
 
-Rules: under 3:00. AWS visibly shown. Labels visible. No keys, tokens, `.env`, chat ids or authorization headers on screen. List all AI tools used by **both** (Antigravity and the model shown in it, Claude, ChatGPT).
-
-**Eligibility (both, today). These are two different things:**
-1. *General participation and prizes:* every member registers with their own WeMakeDevs account and qualifies on their own (a captain cannot register the team). Student verification on AWS Builder Center is mandatory, and the rules allow doing it before or after submitting.
-2. *Amazon fast-track interview:* only pre-final (2028) and final (2027) year students. Eligibility is checked against the registration details and the Builder Center profile, and both must be correct and the student status verified **before the hackathon you enter**. Prizes and interviews are separate decisions, and nothing is guaranteed.
-
-Nilesh confirms today: registered, checked in, verified (and on what date), graduation year, profile details. If he verified after 17 Dec 8 AM, email contact@wemakedevs.org to ask how that affects fast-track eligibility; do not assume. Parth completed verification before the hackathon and is in the 2028 batch.
+Rules: under 3:00. AWS visibly shown. Labels visible. No keys, tokens, `.env`, chat ids or authorization headers on screen. List all AI tools used by both contributors.
 
 ---
 
@@ -232,7 +226,6 @@ Morning, afternoon, night. Each person says: done, doing next, blocked. Then che
 | Real data needed only on one machine | Real-data steps run on Parth's machine. Aggregate results get committed. |
 | Time overrun | One review round per phase. Cut in this order: Hinglish toggle polish, weather chip, optional demo control endpoints, static replay deploy, extra scenarios. |
 | Demo recording fails | Record clips Saturday evening as a backup. Replay works offline. |
-| Eligibility problem for a teammate | Check today (Section 9). |
 | Doubt that local AWS counts | Section 9A: the official pages list SAM CLI and LocalStack and score local and deployed projects equally. Show AWS clearly in the video. Real AWS is an optional stretch only. |
 | Fresh clone breaks | Nilesh tests on his machine Saturday evening, Parth fixes. |
 
@@ -240,64 +233,9 @@ Never cut: engine and policy, Replay page, the AWS segment, tests, docs, video.
 
 ---
 
-## 12. Antigravity prompts
+## 12. AI Workflow & Implementation Track Summary
 
-Give each person's Antigravity the standing rules in the header first. The agent must never run git, must ask before installs, Docker actions and deletes, must not use secrets, and must not make live API calls.
-
-### Parth: P-B1 (do first)
-```
-Same standing rules as before (no git, ask before installs/Docker/deletes, no secrets, no live API calls, no real Telegram, preserve all 210 tests, Hinglish explanations, log failures in docs/engineering-notes.md). Phases 0 to 4 are pushed. Do not refactor earlier phases or rewrite the risk engine or alert policy unless a test exposes a real bug. Time-box: about 1.5 hours.
-
-Goal: unblock Nilesh (frontend, branch "frontend") who must work without Docker, keys, private samples or Telegram. COMPOSE EXISTING PARTS; do not build a parallel implementation.
-
-Already built and tested (do not rebuild): GET /health, POST /journeys, GET /journeys/:id/risk, POST /journeys/:id/acknowledge, POST /journeys/:id/stop, GET /journeys/:id/notifications, POST /journeys/:id/telegram/link (token-protected, uses createTelegramBindingLink), dev API CORS in backend/handlers/api.ts (OPTIONS, Authorization, X-Journey-Token), npm run api:dev, api:dev:ddb, demo:monitor, InMemoryRepo, ScenarioProvider, SimulatedProvider, RecordedProvider, SnapshotCoordinator, MonitorService, DashboardSink, the transactional outbox, evaluate(), evaluateNaiveAOnly(), decide().
-
-Tasks:
-1. Implement the two endpoints that docs/api-contract.md documents but the handler and template.yaml lack: GET /journeys/:id (summary: both trains' key times, data labels and ages, lifecycle state, current level, no tokens or chat ids) and GET /journeys/:id/history (risk transitions with level, margin, buffer, reasons, label, time). Add both to template.yaml.
-2. Telegram link: keep the existing response fields journeyId, telegramDeepLink, expiresAt, expiresInSeconds unchanged (a deepLink alias may only be ADDED). Add an explicit mock mode for credential-free dev: when no bot configuration exists in a dev profile, return the same shape plus mock:true and a placeholder link, and never create or consume a real binding. Do not touch the existing binding logic.
-3. CORS: keep the dev CORS. Add a test or script that proves an OPTIONS preflight with Authorization and X-Journey-Token headers from http://localhost:5173 succeeds. Add equivalent CORS configuration to template.yaml and run sam validate --lint.
-4. npm run dev:stack: one process composing API on 127.0.0.1:3001 + a shared InMemoryRepo + ScenarioProvider (SIMULATED) + the MonitorService loop advancing the scenario every few seconds + DashboardSink outbox delivery, all sharing the SAME in-memory state so the API reflects loop updates. Support --seed to create a demo journey and print its id and token (dev only; refuse in a prod profile). Must work with no Docker, no API keys, no private samples, no Telegram, no external network. Keep LIVE, RECORDED and SIMULATED strictly separate (SIMULATED only here).
-5. Browser boundary: add an automated test that fails if any shared/** production file imports a Node built-in, the AWS SDK or backend/**. Also prove it by bundling shared/engine and shared/types for the browser (for example esbuild --platform=browser) and report the result. A real Vite build will be run by Nilesh in F1.
-6. Test discovery: add backtest/**/*.test.ts to the root Vitest include, and add root scripts "backtest" (tsx backtest/run.ts) and "test:backtest" that print a clear message if backtest/ does not exist yet. Do NOT create any backtest/**, frontend/** or shared/replay/** files; those belong to Nilesh.
-7. Write docs/frontend-handoff.md: base URLs (dev 3001, SAM 3000), the Setup to Monitor to Got it to Stop flow, the token rule (header only, never in a URL), CMD curl examples, what LIVE/RECORDED/SIMULATED mean, and the mock Telegram link behaviour. Update docs/api-contract.md with example JSON for every endpoint above.
-8. Tests for the new endpoints, mock link, preflight, dev:stack wiring and the browser boundary. Preserve all 210 existing tests.
-Acceptance: with no Docker, a client runs dev:stack --seed, creates or reads a journey, watches the level change within about a minute, reads summary and history, acknowledges and stops. Report counts per suite (typecheck, test, test:private, test:ddb, test:localstack), files changed, suggested commit message, blockers. STOP and wait for "next". Do not start Phase 5.
-```
-
-### Parth: next prompts
-After B1, run the **Phase 5 prompt** (already given). Later: B3 (fixtures; "Phase 6" prompt from before, but replay and backtest code now belong to Nilesh, so Parth only needs the collector, the real-hero local export and running the backtest), then B5 hardening (Phase 8 prompt, backend parts only).
-
-### Nilesh: header (paste once at the start of every new Antigravity chat)
-```
-You are the frontend, replay and backtest engineer for Fog Mode (AWS Winter Hacks 2026, team NeuralNexus). Read docs/TEAM_ROADMAP.md (all sections), docs/api-contract.md and docs/frontend-handoff.md. If the original docs/ROADMAP.md is not on this machine, do not ask for it: docs/TEAM_ROADMAP.md already contains the replay method, the backtest method, the UI spec and the honesty rules.
-
-Rules:
-- Never run any git command. I commit manually on branch "frontend".
-- Ask before: installing packages, deleting files, any Docker action.
-- You may edit ONLY: frontend/**, shared/replay/**, fixtures/public/**, backtest/**, docs/replay.md, docs/backtesting.md, docs/frontend.md, docs/engineering-notes-frontend.md. Never edit backend/**, shared/engine/**, shared/types.ts, template.yaml, scripts/**, root package.json. If you need a change there, add a bullet to docs/requests/for-backend.md and continue with a mock.
-- frontend/ has its own package.json and lockfile. Never touch the root lockfile.
-- No secrets, no RailRadar key, no Telegram token, no live API calls. Never put a journey token in a URL.
-- Never invent numbers. Label every data surface LIVE / RECORDED / SIMULATED. Missing or stale data is never SAFE.
-- Log failures and fixes with times in docs/engineering-notes-frontend.md. Explain important decisions to me in simple Hinglish (2 to 4 lines).
-- Workflow: plan, implement, run checks, then give me: summary, test and build results, suggested commit message, blockers. STOP and wait for "next".
-```
-
-### Nilesh: F1 (scaffold + replay engine + synthetic twin)
-```
-Task F1. Plan first, then implement.
-1. Scaffold frontend/ with Vite, React, TypeScript and Tailwind (own package.json). Add an alias so frontend can import from ../shared. Prove it: import evaluate and decide from shared/engine and types from shared/types in a tiny page and make npm run build pass. If a Node-only import breaks the browser build, do not edit shared/**; add it to docs/requests/for-backend.md.
-2. Implement shared/replay (pure TypeScript, no I/O): buildTimeline(trainA, trainB, interchange, requiredMinutes) following docs/TEAM_ROADMAP.md Section 8.1: as-of reconstruction with NO look-ahead, each frame calls evaluate() then decide() with sourceUpdatedAt = t, a Naive result per frame by REUSING evaluateNaiveAOnly() from shared/engine (do not reimplement it), decision frames stop at A's observed arrival, plus one separate retrospective outcome frame from the observed gap. Support injected events: duplicate tick, stale feed, Got it (ack), transfer profile change.
-3. fixtures/public: a synthetic twin labelled "SIMULATED (modelled on a real 10 Dec 2026 journey)" (A scheduled 16:48, observed 17:27:48; B scheduled 17:30, observed 18:08:43; 8 to 12 realistic events; predicted departures never earlier than scheduled) and scenarios: both trains late, MISSED_CONFIRMED, MISSED_ESTIMATED later corrected, stale feed to UNKNOWN. No raw RailRadar data.
-4. Tests (Vitest, 25+): no look-ahead (changing a future observation does not change earlier frames), the twin gives WATCH/AT_RISK/CRITICAL for 25/35/45 min in the retrospective frame while the Naive result is CRITICAL, duplicate tick changes nothing, stale feed becomes UNKNOWN, ack suppresses a repeat but a higher level still alerts, labels always present.
-Acceptance: tests pass, build passes, docs/replay.md explains the method and its honesty limits. Report counts, files changed, suggested commit message, blockers. STOP and wait for "next".
-```
-
-### Nilesh: later prompts (same format, in this order)
-- **F2 Replay page:** scenario picker, play/pause/scrub, "as-of 17:05" clock, Naive vs Fog Mode side by side, profile switcher, reliability buttons, AlertPreview using `shared/engine/messages`, label and honesty caption always visible.
-- **F3 Setup and Monitor against `dev:stack`:** create journey, poll risk and history, both trains, margin bar, reasons, notifications, Got it, Stop, error and UNKNOWN states.
-- **F4 Alternatives, notification history, Telegram connect UI** (after B2 and B1).
-- **F5 Backtest** per Section 8.3, first on synthetic fixtures with tests; Parth runs it on real files.
-- **F6 Polish and tests:** responsive checks at 390 px and desktop with screenshots, small Vitest suite, README demo section, `docs/frontend.md`, fresh-clone test notes.
+AI coding assistants were used throughout implementation planning, scaffolding, and verification, governed by strict repository guardrails (never executing Git from agent steps without human review, never committing `.env` or private RailRadar fixtures, never fabricating test metrics, and enforcing browser-safe pure TypeScript boundaries under `shared/**`). Detailed phase prompts are omitted from the public repository; track execution followed B1–B7 (Track B: backend, engine, outbox, Telegram, alternatives, AWS proof) and F0–F6 (Track F: Vite React UI, as-of replay, comparative synthetic backtesting, integration).
 
 ---
 
