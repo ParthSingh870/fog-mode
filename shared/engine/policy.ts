@@ -150,6 +150,17 @@ function recordLevelCooldown(state: AlertState, level: RiskLevel, nowIso: string
   };
 }
 
+function isUnknownCooldownActive(
+  state: AlertState,
+  nowMs: number,
+  cfg: PolicyConfig
+): boolean {
+  const prevAt = state.lastUnknownNotifiedAt ?? state.lastCooldownByLevel?.UNKNOWN;
+  const prevMs = parseMs(prevAt);
+  if (prevMs === undefined) return false;
+  return nowMs - prevMs < cfg.unknownCooldownMinutes * 60_000;
+}
+
 /**
  * Pure deterministic alert policy ("WHEN to notify" vs "what is the risk").
  * Zero I/O, zero Date.now(), zero randomness, zero external SDK imports.
@@ -272,10 +283,23 @@ export function decide(input: DecideInput): PolicyDecision {
       minsUntilInterchange < cfg.unknownNoticeInterchangeWindowMinutes;
 
     if (!prev.unknownNoticeActive && qualifiesUnknownNotice) {
+      // Suppress repeat outage notices inside dedicated UNKNOWN cooldown without marking the new
+      // outage notified, so a prolonged new outage becomes eligible once cooldown expires.
+      if (isUnknownCooldownActive(prev, nowMs, cfg)) {
+        return {
+          action: 'NONE',
+          shouldNotify: false,
+          episodeKey: prev.episodeId,
+          reason: 'UNKNOWN_COOLDOWN_ACTIVE',
+          isFreshUpdate: false,
+          nextState: next,
+        };
+      }
       const nextUnknownSeq = (prev.unknownNoticeSeq ?? 0) + 1;
       next.unknownNoticeSeq = nextUnknownSeq;
       next.unknownNoticeActive = true;
       next.staleNotified = true;
+      next.lastUnknownNotifiedAt = input.now;
       const scope = prev.episodeId ?? 'pre';
       return {
         action: 'NOTIFY_STALE',
@@ -314,10 +338,11 @@ export function decide(input: DecideInput): PolicyDecision {
     next.missedEstimatedNotifiedInEpisode = false;
     next.confirmedLevel = ev.level;
     clearPendingCounts(next);
-    next.reminders = 0;
     if (ev.level === 'SAFE') {
       next.episodeActive = false;
       next.channelNotifiedInEpisode = false;
+      next.reminders = 0;
+      next.lastReminderAt = undefined;
     }
     return {
       action: 'NOTIFY_RECOVERY',
@@ -337,7 +362,6 @@ export function decide(input: DecideInput): PolicyDecision {
     clearPendingCounts(next);
     const ep = ensureEpisode(next);
     next.confirmedLevel = 'MISSED';
-    next.reminders = 0;
 
     if (prev.missedEstimatedNotifiedInEpisode) {
       return {
@@ -409,7 +433,6 @@ export function decide(input: DecideInput): PolicyDecision {
       const nextEsc = (next.escalationSeq ?? 0) + 1;
       next.escalationSeq = nextEsc;
       next.confirmedLevel = 'CRITICAL';
-      next.reminders = 0;
 
       if (isAckedForLevel('CRITICAL', input.ack, ep)) {
         return {
@@ -726,7 +749,6 @@ export function decide(input: DecideInput): PolicyDecision {
   next.pendingRecoveryLevel = undefined;
   next.pendingRecoveryCount = 0;
   next.confirmedLevel = worstRecoveryTarget;
-  next.reminders = 0;
 
   if (worstRecoveryTarget === 'SAFE') {
     const ep = prev.episodeId ?? 'ep_1';
@@ -735,6 +757,8 @@ export function decide(input: DecideInput): PolicyDecision {
     next.channelNotifiedInEpisode = false;
     next.missedEstimatedNotifiedInEpisode = false;
     next.missedConfirmedNotifiedInEpisode = false;
+    next.reminders = 0;
+    next.lastReminderAt = undefined;
     next.lastCooldownByLevel = undefined;
     next.lastNotifiedLevel = undefined;
     next.lastNotifiedAt = undefined;

@@ -1,15 +1,15 @@
 # Fog Mode API Contract
 
-Base URL (local dev): `http://127.0.0.1:3001` (`npm run dev:stack` or `npm run api:dev`) or `http://127.0.0.1:3000` (`sam local start-api`).
-All handlers share identical Zod schemas, CORS headers (`GET,POST,OPTIONS`, `Content-Type`, `Authorization`, `X-Journey-Token`), and JSON envelopes.
+Base URL (local dev): `http://127.0.0.1:3001` (`npm run dev:stack` or `npm run api:dev`) or `http://127.0.0.1:3000` (`sam local start-api`). *(The separate fixed-frame frontend demo server `npm --prefix frontend run api:demo` listens on `http://127.0.0.1:3002`.)*
+All backend API handlers share identical Zod schemas, CORS headers (`GET,POST,OPTIONS`, `Content-Type`, `Authorization`, `X-Journey-Token`), and JSON envelopes.
 
 ## Common Conventions
 
 - **Timestamps:** ISO-8601 strings with explicit timezone offset (primarily `+05:30` IST).
-- **Input sanitisation:** All string inputs (`trainANumber`, `trainBNumber`, dates, station codes) are trimmed before validation (prevents whitespace bugs such as trailing `%09` tabs).
+- **Input sanitisation:** All string inputs (`trainANumber`, `trainBNumber`, dates, station codes) are trimmed before validation (prevents whitespace bugs such as trailing `%09` tabs). Train numbers require 3–10 digits (`/^\d{3,10}$/`).
 - **Data honesty:** Every train/risk/alternative/replay payload includes `label` (`LIVE | RECORDED | SIMULATED`), `provenance` (`observed | predicted | derived | scheduled`), and timestamp/age fields.
-- **Auth on mutations:** `POST /journeys` returns a one-time `token`. Endpoints marked `(token required)` accept `Authorization: Bearer <token>` or `X-Journey-Token: <token>`. The backend stores only `tokenHash` (SHA-256).
-- **Error envelope:**
+- **Auth on protected routes:** `POST /journeys` returns a one-time `token`. Protected routes require `Authorization: Bearer <token>` or `X-Journey-Token: <token>` (query-string `?token=` returns `401`). The backend stores only `tokenHash` (SHA-256).
+- **Error envelope & HTTP error codes (`backend/handlers/api.ts`):**
   ```json
   {
     "error": {
@@ -18,6 +18,13 @@ All handlers share identical Zod schemas, CORS headers (`GET,POST,OPTIONS`, `Con
     }
   }
   ```
+  - `400 INVALID_JSON` — malformed JSON request body
+  - `400 VALIDATION_ERROR` — Zod schema validation failure
+  - `400 INVALID_ACTION` — domain validation error (e.g., invalid `?limit=`, unknown ACK episode/key, inactive Telegram link request)
+  - `401 UNAUTHORIZED` — missing or invalid bearer / `X-Journey-Token` header on a token-protected route
+  - `404 NOT_FOUND` — unknown `journeyId`
+  - `404 ROUTE_NOT_FOUND` — unmatched HTTP method/path (including deferred routes below)
+  - `500 INTERNAL_ERROR` — unexpected server error
 
 ---
 
@@ -85,9 +92,9 @@ Notes:
 ---
 
 ### 2. `GET /journeys/:id`
-Return explicit allowlisted public journey summary: journey details, lifecycle state, `currentRisk` (`evaluation` + `explanation`), and both train summaries at the interchange (`label`, `sourceUpdatedAt`, `ageMinutes`, safe `interchangeCall`). Never exposes `token`, `tokenHash`, `telegramChatId`, binding codes, claim/lease tokens, internal errors, or private ACK/notification message payloads. (Optional weather chip is deferred to Phase 5.)
+Return explicit allowlisted public journey summary: journey details, lifecycle state, `currentRisk` (`evaluation` + `explanation`), and both train summaries at the interchange (`label`, `sourceUpdatedAt`, `ageMinutes`, safe `interchangeCall`). Never exposes `token`, `tokenHash`, `telegramChatId`, binding codes, claim/lease tokens, internal errors, or private ACK/notification message payloads. *(Runtime weather ingestion and UI weather chips are deferred / not implemented.)*
 
-**Response (`200 OK`):**
+**Illustrative response excerpt (`200 OK`)** — simulated values and example wording. Times use IST. Minute values are rounded for display only.
 ```json
 {
   "journey": {
@@ -103,9 +110,9 @@ Return explicit allowlisted public journey summary: journey details, lifecycle s
     "dataMode": "SIMULATED",
     "status": "ACTIVE",
     "telegramLinked": false,
-    "nextCheckAt": "2026-12-10T11:30:00+05:30",
+    "nextCheckAt": "2026-12-10T17:34:48+05:30",
     "createdAt": "2026-12-10T11:15:00+05:30",
-    "updatedAt": "2026-12-10T11:15:00+05:30"
+    "updatedAt": "2026-12-10T17:29:48+05:30"
   },
   "lifecycle": {
     "status": "ACTIVE",
@@ -118,7 +125,7 @@ Return explicit allowlisted public journey summary: journey details, lifecycle s
     "evaluation": {
       "level": "WATCH",
       "dataLabel": "SIMULATED",
-      "evaluatedAt": "2026-12-10T11:30:00+05:30",
+      "evaluatedAt": "2026-12-10T17:29:48+05:30",
       "stale": false
     },
     "explanation": {
@@ -142,7 +149,7 @@ Return explicit allowlisted public journey summary: journey details, lifecycle s
     "trainNumber": "20801",
     "startDate": "2026-12-10",
     "label": "SIMULATED",
-    "sourceUpdatedAt": "2026-12-10T18:08:43+05:30",
+    "sourceUpdatedAt": "2026-12-10T17:28:48+05:30",
     "ageMinutes": 1,
     "interchangeCall": {
       "stationCode": "PNBE",
@@ -158,7 +165,7 @@ Return explicit allowlisted public journey summary: journey details, lifecycle s
 ### 3. `GET /journeys/:id/risk`
 Return latest `RiskEvaluation`, naive Train-A-only comparison, and templated explanation (`en` and `hinglish`).
 
-**Response (`200 OK`):**
+**Illustrative response excerpt (`200 OK`)** — simulated values and example wording. Times use IST. Minute values are rounded for display only.
 ```json
 {
   "journeyId": "jrn_01...",
@@ -166,18 +173,18 @@ Return latest `RiskEvaluation`, naive Train-A-only comparison, and templated exp
     "level": "WATCH",
     "availableMinutes": 40.92,
     "marginMinutes": 15.92,
-    "totalBufferMinutes": 0,
-    "pessimisticMarginMinutes": 15.92,
+    "totalBufferMinutes": 3,
+    "pessimisticMarginMinutes": 12.92,
     "naiveAvailableMinutes": 2.2,
     "naiveLevel": "CRITICAL",
     "reasons": ["BOTH_TRAINS_DELAYED", "WATCH_BUFFER_TIGHT"],
-    "dataLabel": "RECORDED",
-    "evaluatedAt": "2026-12-10T18:09:00+05:30",
+    "dataLabel": "SIMULATED",
+    "evaluatedAt": "2026-12-10T17:29:48+05:30",
     "stale": false
   },
   "explanation": {
-    "en": "12367 reaches PNBE about 40 min late. 20801 also runs about 39 min late. You have 40 min 55 s; you need 25 min. Keep watching.",
-    "hinglish": "12367 PNBE lagbhag 40 min late pahunch rahi hai. 20801 bhi lagbhag 39 min late hai. Aapke paas 40 min 55 s hain; aapko 25 min chahiye. Nazar rakhein."
+    "en": "12367 arrived at PNBE. The original gap is 40 min 55 s. Estimated time until departure is 38 min 55 s. Transfer progress is unknown.",
+    "hinglish": "12367 PNBE pahunch gayi hai. Original gap 40 min 55 s tha. Departure tak lagbhag 38 min 55 s bache hain. Transfer progress pata nahi hai."
   }
 }
 ```
@@ -513,82 +520,39 @@ In credential-free `dev:stack` (`SIMULATED`) mode, preserves all response fields
 
 ---
 
-### 8. `GET /stations?q=`
-Autocomplete station search (cached). Query `q` is trimmed and requires at least 2 characters.
-
-**Response (`200 OK`):**
-```json
-{
-  "query": "PNBE",
-  "stations": [
-    { "code": "PNBE", "name": "PATNA JN" }
-  ]
-}
-```
-
----
-
-### 9. `GET /trains/:number?date=YYYY-MM-DD`
-Budget-aware cached train snapshot summary (returns `label`, `sourceUpdatedAt`, `calls`). Returns `503` or `UNKNOWN` indicator if budget reserve floor is reached and cache misses.
-
----
-
-### 10. `GET /demo/scenarios`
-List available `RECORDED` (as-of reconstruction) and `SIMULATED` replay scenarios. No API key or login required.
-
-**Response (`200 OK`):**
-```json
-{
-  "scenarios": [
-    {
-      "id": "patna-2026-12-10",
-      "title": "10 Dec 2026: 12367 -> 20801 at Patna Jn (PNBE)",
-      "label": "RECORDED",
-      "note": "Reconstructed from observed timestamps. Not recorded live predictions."
-    }
-  ]
-}
-```
-
----
-
-### 11. `POST /demo/replay`
-Run an as-of reconstruction replay for a scenario and passenger transfer profile.
-
-**Request body:**
-```json
-{
-  "scenarioId": "patna-2026-12-10",
-  "requiredTransferMinutes": 25,
-  "language": "en"
-}
-```
-
-**Response (`200 OK`):**
-```json
-{
-  "scenarioId": "patna-2026-12-10",
-  "label": "RECORDED",
-  "disclaimer": "Reconstructed from observed timestamps. Not recorded live predictions.",
-  "frames": []
-}
-```
-
----
-
-### 12. `GET /health`
-System and watchdog health endpoint.
+### 8. `GET /health`
+System, watchdog, budget, and queue-depth diagnostics endpoint.
 
 **Response (`200 OK`):**
 ```json
 {
   "ok": true,
   "profile": "demo",
+  "storageMode": "in-memory",
   "tickLastProcessedAt": "2026-12-17T12:40:00+05:30",
   "monitorStalled": false,
+  "watchdog": {},
   "queueDepth": 0,
+  "apiBudgetCycleKey": "2026-12-14",
+  "providerLimit": 500,
+  "internalUsed": 0,
+  "reserveFloor": 150,
+  "usableRemaining": 350,
+  "lastSyncedAt": null,
+  "budgetIsSynced": false,
   "apiBudgetUsed": 0,
   "apiBudgetLimit": 500,
-  "apiBudgetRemaining": 500
+  "apiBudgetRemaining": 350
 }
 ```
+
+---
+
+## Deferred / Not Implemented Endpoints (`404 ROUTE_NOT_FOUND`)
+
+The four routes below are **not implemented** in [`backend/handlers/api.ts`](../backend/handlers/api.ts) or [`template.yaml`](../template.yaml) and currently return `404 ROUTE_NOT_FOUND`:
+
+- **`GET /stations?q=`** *(deferred)*: Planned cached station autocomplete ( intentionally omitted to preserve RailRadar quota; Setup validates typed station codes directly).
+- **`GET /trains/:number?date=YYYY-MM-DD`** *(deferred)*: Planned standalone single-train cached lookup (`POST /journeys` + monitoring handles train fetching instead).
+- **`GET /demo/scenarios`** *(deferred)*: Not used at runtime. Interactive **Replay** operates purely client-side inside `frontend/src/replay/` using synthetic scenarios bundled at build time via `frontend/vite.config.ts`.
+- **`POST /demo/replay`** *(deferred)*: Not used at runtime. All as-of replay frame reconstruction, profile switching, stale-feed checks, and alert policy previews execute deterministically in browser TypeScript (`frontend/src/replay/engine.ts` + `shared/engine/`).

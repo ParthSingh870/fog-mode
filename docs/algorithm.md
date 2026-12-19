@@ -1,6 +1,6 @@
-# Fog Mode Risk Engine & Phase 4A Alert Policy Algorithm
+# Fog Mode Risk Engine, Alert Policy & Alternatives Algorithm
 
-This document describes the deterministic risk classification (`evaluate()`) and Phase 4A notification policy (`decide()`) used by Fog Mode. Zero LLMs, zero randomness, and zero uncontrolled wall-clock dependencies exist in either decision path.
+This document describes the deterministic risk classification (`evaluate()`), stateful notification policy (`decide()`, updated through B6.1), and backup alternatives ranking used by Fog Mode. Zero LLMs, zero randomness, and zero uncontrolled wall-clock dependencies exist in any decision path.
 
 ---
 
@@ -20,7 +20,7 @@ For incoming Train A arriving at interchange `S` and connecting Train B departin
    - `connectionGapMinutes = (etdB - etaA) / 60s`
    - `marginMinutes = connectionGapMinutes - requiredTransferMinutes`
    - `timeUntilDepartureMinutes = (etdB - now) / 60s`
-   - `tierBufferMinutes = etaABuffer + etdBBuffer` (`0` observed, `3` predicted, `6` derived; Train A buffer drops to `0` once observed arrived in live mode)
+   - `tierBufferMinutes = etaABuffer + etdBBuffer` (`0` observed, `3` predicted, `8` derived; Train A buffer drops to `0` once observed arrived in live mode)
    - `horizonBufferMinutes = clamp(0, 10, 0.05 * minutesUntilEtaA)`
    - `pessimisticMarginMinutes = marginMinutes - (tierBufferMinutes + horizonBufferMinutes)`
 4. **Thresholds:**
@@ -51,11 +51,11 @@ A change in `evaluate().level` does **not** automatically emit a notification. `
    - `MISSED_ESTIMATED`: notifies **immediately** once per episode, keeps journey `ACTIVE`. If newer fresh evidence later disproves it, emits `ESTIMATED_MISSED_CLEARED` without claiming the passenger boarded.
    - `MISSED_CONFIRMED`: notifies **immediately**, bypasses `ACK` and cooldown, and transitions journey to `RESOLVED_MISSED_CONFIRMED`.
 3. **Cooldown, Reminders, Recovery & Episodes:**
-   - **Per-level cooldown (`15` min default):** suppresses repeated alerts at the same level near classification boundaries; higher-severity escalations bypass ordinary cooldown.
-   - **CRITICAL reminders (`+5` min, `+10` min):** anchored on earliest delivered `CRITICAL` escalation timestamp (`criticalDeliveredAt`), at most 1 per tick and `maxCriticalRemindersPerEpisode = 2`; suppressed by `ACK`, recovery, or step-down.
-   - **Recovery & intermediate step-downs:** all downward transitions require **2 consecutive fresh** evaluations. Intermediate step-downs (`CRITICAL -> AT_RISK/WATCH`, `AT_RISK -> WATCH`) update `confirmedLevel` silently. Confirmed recovery to `SAFE` closes the active episode (`episodeActive = false`) and sends `'RECOVERY'` **only** if a non-UNKNOWN alert in that episode was delivered on the channel (`SENT`).
+   - **Per-level cooldown (`15` min default):** suppresses repeated alerts at the same level near classification boundaries (`WATCH` / `AT_RISK`); higher-severity escalations bypass ordinary cooldown.
+   - **CRITICAL reminders (`+5` min, `+10` min):** anchored on earliest delivered `CRITICAL` escalation timestamp (`criticalDeliveredAt`), at most 1 per tick and strictly capped at `maxCriticalRemindersPerEpisode = 2` per active episode (`REMINDER:ep_k:CRITICAL:1` and `:2`). Intermediate step-downs (`CRITICAL -> AT_RISK/WATCH`) and same-episode `CRITICAL` re-escalations preserve `reminders` so used reminder keys are never regenerated; `reminders` resets only when the episode closes (`SAFE`) or a new episode (`ep_{k+1}`) opens. Suppressed by `ACK`, recovery, or step-down.
+   - **Recovery & intermediate step-downs:** all downward transitions require **2 consecutive fresh** evaluations. Intermediate step-downs (`CRITICAL -> AT_RISK/WATCH`, `AT_RISK -> WATCH`) update `confirmedLevel` silently while preserving active-episode `reminders`. Confirmed recovery to `SAFE` closes the active episode (`episodeActive = false`), resets `reminders`, and sends `'RECOVERY'` **only** if a non-UNKNOWN alert in that episode was delivered on the channel (`SENT`).
    - **New episodes:** deterioration after confirmed recovery opens `ep_2` (`ep_3`, ...), ensuring deterministic notification keys (`ESCALATION:ep_k:LEVEL:seq`, `RECOVERY:ep_k:SAFE`, `REMINDER:ep_k:CRITICAL:n`, etc.) never collide with prior episodes on the same calendar date.
-   - **`UNKNOWN` handling:** preserves `confirmedLevel`, clears incomplete pending streaks, never counts as recovery, and gates `UNKNOWN_NOTICE` to active high-risk (`>= WATCH`) or `< 90 min` before interchange (max once per outage window).
+   - **`UNKNOWN` handling & 30-min flood cooldown:** preserves `confirmedLevel`, clears incomplete pending streaks, never counts as recovery, and gates `UNKNOWN_NOTICE` to active high-risk (`>= WATCH`) or `< 90 min` before interchange. Emits max once per uninterrupted outage (`unknownNoticeActive`), suppresses subsequent intermittent outage notices inside a dedicated `unknownCooldownMinutes = 30` cooldown (`lastUnknownNotifiedAt`, preserved across temporary fresh updates and `SAFE` episode closures), and becomes eligible once if a new outage persists past the 30-minute boundary. Dashboard risk still reflects `UNKNOWN` immediately whenever data is unreliable, and higher-severity `CRITICAL` / `MISSED` escalations remain immediate.
 4. **Maximum Monitoring Window Deadline:**
    - Unresolved monitoring expires at `max(scheduledDepartureB, min(expectedDepartureB, scheduledDepartureB + 720m)) + 180m` (or `createdAt + 48h` when departure schedule/prediction is unavailable) and closes cleanly as `COMPLETED_OUTCOME_UNKNOWN`.
 
@@ -63,13 +63,13 @@ A change in `evaluate().level` does **not** automatically emit a notification. `
 
 ## 3. Transactional Outbox, Sparse GSI1 & ACK Concurrency
 
-- **Atomic Outbox Enqueue:** `commitTickEvaluation()` atomically commits `Journey META`, `RiskHistory`, `TickDedupe`, `SK = ACK` `expectedAckVersion` condition check (`ConditionCheck` in DynamoDB `TransactWriteCommand`), and `NotificationRecord` (`schemaVersion: 2`, `status: 'PENDING'`, `gsi1pk = 'OUTBOX_PENDING'`, `gsi1sk = '<nextAttemptAtUtc>#<createdAtUtc>#<outboxKey>'`) under the journey's active `leaseToken` and `leaseExpiresAt > :commitNowUtc`.
+- **Atomic Outbox Enqueue:** `commitTickEvaluation()` atomically commits `Journey META`, `RiskHistory` (`SK = RISK#<timestampUtc>`), `TickDedupe` (`SK = TICK#<tickId>`), `SK = ACK` `expectedAckVersion` condition check (`ConditionCheck` in DynamoDB `TransactWriteCommand`), and `NotificationRecord` (`schemaVersion: 2`, `status: 'PENDING'`, `gsi1pk = 'OUTBOX_PENDING'`, `gsi1sk = '<nextAttemptAtUtc>#<createdAtUtc>#<outboxKey>'`) under the journey's active `leaseToken` and `leaseExpiresAt > :commitNowUtc`.
 - **Independent Outbox Worker (`backend/services/outboxService.ts`, `backend/workers/outboxWorker.ts`):**
   - Discovers eligible `PENDING` / due `FAILED` / expired `CLAIMED` items using sparse `GSI1` with inclusive boundary `gsi1sk <= '${nowUtcIso}~'`.
   - Transitions claimed items' `gsi1sk` to `claimExpiresAtUtc` so in-flight deliveries never starve waiting pending notifications behind them, and strips `gsi1pk`/`gsi1sk` completely on terminal `SENT`, `SUPPRESSED`, or `PERMANENT_FAILED`.
-  - Legacy Phase 3 `NOTIF#` records without `schemaVersion: 2` are strictly ignored by Phase 4A outbox queries and conditional claims.
-  - Before delivering (`DashboardSink`), re-checks authoritative journey status, `SK = ACK`, supersession, and closed episodes; retries transient errors with bounded backoff (`15s`, `60s`, `300s`) up to `maxAttempts` (`3`).
-- **Channel Scope:** Phase 4A delivers exclusively to `DashboardSink` (`DASH#<notificationKey>`). External Telegram delivery is explicitly deferred to Phase 4B.
+  - Legacy pre-outbox `NOTIF#` records without `schemaVersion: 2` are strictly ignored by outbox queries and conditional claims.
+  - Before delivering, re-checks authoritative journey status, `SK = ACK`, supersession, and closed episodes; retries transient errors with bounded backoff (`15s`, `60s`, `300s`) up to `maxAttempts` (`3`).
+- **Channel Scope:** `outboxService.ts` always delivers locally to `DashboardSink` (`DASH#<notificationKey>`, `externalDeliveryStatus: 'NOT_APPLICABLE_PHASE_4A'` on dashboard-only runs) without requiring external credentials, and optionally dispatches to `TelegramOutboxSink` (`TELEGRAM` via `@FogModeAlertsBot`) when Telegram delivery is configured and the journey has a linked chat.
 
 ---
 

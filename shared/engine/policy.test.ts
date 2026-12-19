@@ -1124,11 +1124,21 @@ describe('shared/engine decide() (Phase 4A pure alert policy)', () => {
     });
     expect(back.nextState.unknownNoticeActive).toBe(false);
 
-    const u2 = stepPolicy({
+    const u2InsideCooldown = stepPolicy({
       state: back.nextState,
       level: 'UNKNOWN',
       stale: true,
       now: '2026-12-17T16:12:00+05:30',
+      src: '2026-12-17T16:07:00+05:30',
+    });
+    expect(u2InsideCooldown.shouldNotify).toBe(false);
+    expect(u2InsideCooldown.reason).toBe('UNKNOWN_COOLDOWN_ACTIVE');
+
+    const u2 = stepPolicy({
+      state: u2InsideCooldown.nextState,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:35:00+05:30',
       src: '2026-12-17T16:07:00+05:30',
     });
     expect(u2.shouldNotify).toBe(true);
@@ -1280,5 +1290,470 @@ describe('shared/engine decide() (Phase 4A pure alert policy)', () => {
     });
     expect(dup.shouldNotify).toBe(false);
     expect(dup.reason).toBe('MISSED_CONFIRMED_ALREADY_NOTIFIED');
+  });
+
+  // =========================================================================
+  // B6.1 PART 1 — CRITICAL REMINDER EPISODE CORRECTNESS REGRESSION TESTS
+  // =========================================================================
+
+  it('B6.1 Part 1: preserves CRITICAL reminder count across CRITICAL -> two fresh AT_RISK -> CRITICAL and never regenerates reminder keys', () => {
+    const t0 = '2026-12-17T15:00:00+05:30';
+    const d0 = stepPolicy({ state: emptyAlertState(), level: 'CRITICAL', now: t0, src: t0 });
+    expect(d0.shouldNotify).toBe(true);
+    expect(d0.notificationKey).toBe('ESCALATION:ep_1:CRITICAL:1');
+
+    // Deliver both episode reminders (+5m and +10m)
+    const r1 = stepPolicy({
+      state: d0.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T15:05:00+05:30',
+      src: t0,
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    });
+    expect(r1.notificationKey).toBe('REMINDER:ep_1:CRITICAL:1');
+
+    const r2 = stepPolicy({
+      state: r1.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T15:10:00+05:30',
+      src: t0,
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    });
+    expect(r2.notificationKey).toBe('REMINDER:ep_1:CRITICAL:2');
+    expect(r2.nextState.reminders).toBe(2);
+
+    // Intermediate recovery: CRITICAL -> two fresh AT_RISK ticks
+    const down1 = stepPolicy({
+      state: r2.nextState,
+      level: 'AT_RISK',
+      now: '2026-12-17T15:12:00+05:30',
+      src: '2026-12-17T15:12:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    });
+    expect(down1.shouldNotify).toBe(false);
+
+    const down2 = stepPolicy({
+      state: down1.nextState,
+      level: 'AT_RISK',
+      now: '2026-12-17T15:14:00+05:30',
+      src: '2026-12-17T15:14:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    });
+    expect(down2.shouldNotify).toBe(false);
+    expect(down2.reason).toBe('CONFIRMED_INTERMEDIATE_STEP_DOWN_NO_NOTIFY');
+    expect(down2.nextState.confirmedLevel).toBe('AT_RISK');
+    expect(down2.nextState.episodeActive).toBe(true);
+    expect(down2.nextState.reminders).toBe(2);
+
+    // Genuine re-deterioration back to CRITICAL must still notify immediately (no blanket CRITICAL cooldown)
+    const reEsc = stepPolicy({
+      state: down2.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T15:16:00+05:30',
+      src: '2026-12-17T15:16:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    });
+    expect(reEsc.shouldNotify).toBe(true);
+    expect(reEsc.alertKind).toBe('ESCALATION');
+    expect(reEsc.notificationKey).toBe('ESCALATION:ep_1:CRITICAL:2');
+    expect(reEsc.nextState.reminders).toBe(2);
+
+    // Subsequent CRITICAL ticks in ep_1 must NOT regenerate REMINDER:ep_1:CRITICAL:1 or :2
+    const afterReEsc = stepPolicy({
+      state: reEsc.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T15:21:00+05:30',
+      src: '2026-12-17T15:16:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    });
+    expect(afterReEsc.shouldNotify).toBe(false);
+    expect(afterReEsc.reason).toBe('CRITICAL_REMINDERS_EXHAUSTED');
+  });
+
+  it('B6.1 Part 1: preserves partial reminder count across CRITICAL -> two fresh WATCH -> CRITICAL and multiple cycles without duplicate keys', () => {
+    const t0 = '2026-12-17T15:00:00+05:30';
+    let state = stepPolicy({ state: emptyAlertState(), level: 'CRITICAL', now: t0, src: t0 }).nextState;
+
+    // Emit only Reminder #1 at +5m
+    const rem1 = stepPolicy({
+      state,
+      level: 'CRITICAL',
+      now: '2026-12-17T15:05:00+05:30',
+      src: t0,
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    });
+    expect(rem1.notificationKey).toBe('REMINDER:ep_1:CRITICAL:1');
+    state = rem1.nextState;
+
+    // Cycle 1: CRITICAL -> two fresh WATCH -> CRITICAL
+    state = stepPolicy({
+      state,
+      level: 'WATCH',
+      now: '2026-12-17T15:06:00+05:30',
+      src: '2026-12-17T15:06:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    }).nextState;
+    const watchDown = stepPolicy({
+      state,
+      level: 'WATCH',
+      now: '2026-12-17T15:08:00+05:30',
+      src: '2026-12-17T15:08:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    });
+    expect(watchDown.nextState.confirmedLevel).toBe('WATCH');
+    expect(watchDown.nextState.reminders).toBe(1);
+
+    const critAgain1 = stepPolicy({
+      state: watchDown.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T15:10:00+05:30',
+      src: '2026-12-17T15:10:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    });
+    expect(critAgain1.shouldNotify).toBe(true);
+    expect(critAgain1.notificationKey).toBe('ESCALATION:ep_1:CRITICAL:2');
+    expect(critAgain1.nextState.reminders).toBe(1);
+
+    // Next CRITICAL tick emits ONLY Reminder #2 (never re-emitting :1)
+    const rem2 = stepPolicy({
+      state: critAgain1.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T15:11:00+05:30',
+      src: '2026-12-17T15:10:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    });
+    expect(rem2.shouldNotify).toBe(true);
+    expect(rem2.reminderNumber).toBe(2);
+    expect(rem2.notificationKey).toBe('REMINDER:ep_1:CRITICAL:2');
+
+    // Cycle 2: CRITICAL -> two fresh AT_RISK -> CRITICAL stays exhausted (still <= 2 reminders per episode)
+    let c2 = stepPolicy({
+      state: rem2.nextState,
+      level: 'AT_RISK',
+      now: '2026-12-17T15:13:00+05:30',
+      src: '2026-12-17T15:13:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    }).nextState;
+    c2 = stepPolicy({
+      state: c2,
+      level: 'AT_RISK',
+      now: '2026-12-17T15:15:00+05:30',
+      src: '2026-12-17T15:15:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    }).nextState;
+    const critAgain2 = stepPolicy({
+      state: c2,
+      level: 'CRITICAL',
+      now: '2026-12-17T15:17:00+05:30',
+      src: '2026-12-17T15:17:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    });
+    expect(critAgain2.notificationKey).toBe('ESCALATION:ep_1:CRITICAL:3');
+
+    const exhausted = stepPolicy({
+      state: critAgain2.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T15:25:00+05:30',
+      src: '2026-12-17T15:17:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    });
+    expect(exhausted.shouldNotify).toBe(false);
+    expect(exhausted.reason).toBe('CRITICAL_REMINDERS_EXHAUSTED');
+
+    // Genuine SAFE recovery closes ep_1, and subsequent CRITICAL starts ep_2 with fresh reminder budget
+    let recState = stepPolicy({
+      state: exhausted.nextState,
+      level: 'SAFE',
+      now: '2026-12-17T15:27:00+05:30',
+      src: '2026-12-17T15:27:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    }).nextState;
+    const recDone = stepPolicy({
+      state: recState,
+      level: 'SAFE',
+      now: '2026-12-17T15:29:00+05:30',
+      src: '2026-12-17T15:29:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: t0,
+    });
+    expect(recDone.alertKind).toBe('RECOVERY');
+    expect(recDone.nextState.episodeActive).toBe(false);
+    expect(recDone.nextState.reminders).toBe(0);
+
+    const ep2Start = '2026-12-17T15:35:00+05:30';
+    const ep2Crit = stepPolicy({
+      state: recDone.nextState,
+      level: 'CRITICAL',
+      now: ep2Start,
+      src: ep2Start,
+    });
+    expect(ep2Crit.episodeKey).toBe('ep_2');
+    expect(ep2Crit.notificationKey).toBe('ESCALATION:ep_2:CRITICAL:1');
+
+    const ep2Rem1 = stepPolicy({
+      state: ep2Crit.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T15:40:00+05:30',
+      src: ep2Start,
+      hasDelivered: true,
+      criticalDeliveredAt: ep2Start,
+    });
+    expect(ep2Rem1.shouldNotify).toBe(true);
+    expect(ep2Rem1.notificationKey).toBe('REMINDER:ep_2:CRITICAL:1');
+  });
+
+  it('B6.1 Part 1: ACK prevents re-escalation CRITICAL & reminders in ep_1 while MISSED_CONFIRMED still fires immediately', () => {
+    const t0 = '2026-12-17T15:00:00+05:30';
+    let state = stepPolicy({ state: emptyAlertState(), level: 'CRITICAL', now: t0, src: t0 }).nextState;
+    const ack: AckRecord = {
+      journeyId: 'j1',
+      ackedLevel: 'CRITICAL',
+      ackedEpisodeId: 'ep_1',
+      ackedAt: '2026-12-17T15:02:00+05:30',
+      ackVersion: 1,
+      updatedAt: '2026-12-17T15:02:00+05:30',
+    };
+    state = stepPolicy({
+      state,
+      level: 'AT_RISK',
+      now: '2026-12-17T15:04:00+05:30',
+      src: '2026-12-17T15:04:00+05:30',
+      ack,
+    }).nextState;
+    state = stepPolicy({
+      state,
+      level: 'AT_RISK',
+      now: '2026-12-17T15:06:00+05:30',
+      src: '2026-12-17T15:06:00+05:30',
+      ack,
+    }).nextState;
+
+    const reCritSuppressed = stepPolicy({
+      state,
+      level: 'CRITICAL',
+      now: '2026-12-17T15:08:00+05:30',
+      src: '2026-12-17T15:08:00+05:30',
+      ack,
+    });
+    expect(reCritSuppressed.shouldNotify).toBe(false);
+    expect(reCritSuppressed.reason).toBe('CRITICAL_SUPPRESSED_BY_ACK');
+
+    const missedConfirmed = stepPolicy({
+      state: reCritSuppressed.nextState,
+      level: 'MISSED',
+      missedCertainty: 'CONFIRMED',
+      now: '2026-12-17T17:40:00+05:30',
+      src: '2026-12-17T17:40:00+05:30',
+      ack,
+    });
+    expect(missedConfirmed.shouldNotify).toBe(true);
+    expect(missedConfirmed.alertKind).toBe('MISSED_CONFIRMED');
+  });
+
+  // =========================================================================
+  // B6.1 PART 2 — UNKNOWN NOTIFICATION FLOOD PROTECTION REGRESSION TESTS
+  // =========================================================================
+
+  it('B6.1 Part 2: enforces 30-minute UNKNOWN cooldown across fresh/stale transitions without erasing cooldown on temporary recovery or SAFE closure', () => {
+    expect((POLICY_CONFIG as Record<string, unknown>).unknownCooldownMinutes).toBe(30);
+
+    const watchState: AlertState = {
+      confirmedLevel: 'WATCH',
+      pendingCount: 0,
+      lastFreshKey: '',
+      lastSourceUpdatedAtA: '2026-12-17T10:30:00.000Z',
+      lastSourceUpdatedAtB: '2026-12-17T10:30:00.000Z',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      reminders: 0,
+    };
+
+    // 1. First eligible UNKNOWN emits immediately at 16:00
+    const u1 = stepPolicy({
+      state: watchState,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:00:00+05:30',
+      src: '2026-12-17T15:00:00+05:30',
+    });
+    expect(u1.shouldNotify).toBe(true);
+    expect(u1.alertKind).toBe('UNKNOWN_NOTICE');
+    expect(u1.notificationKey).toBe('UNKNOWN:ep_1:1');
+
+    // 2. Uninterrupted UNKNOWN past 30m (16:45) does NOT repeat merely because cooldown expired
+    const uninterrupted = stepPolicy({
+      state: u1.nextState,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:45:00+05:30',
+      src: '2026-12-17T15:00:00+05:30',
+    });
+    expect(uninterrupted.shouldNotify).toBe(false);
+    expect(uninterrupted.reason).toBe('UNKNOWN_NOTICE_ALREADY_SENT');
+
+    // 3. Temporary fresh recovery at 16:05 clears unknownNoticeActive but preserves UNKNOWN cooldown timestamp
+    const freshBack = stepPolicy({
+      state: u1.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T16:05:00+05:30',
+      src: '2026-12-17T16:05:00+05:30',
+    });
+    expect(freshBack.nextState.unknownNoticeActive).toBe(false);
+
+    // 4. New outage inside 30-min cooldown (16:22) and at exact boundary - 1s (16:29:59) is suppressed
+    const insideCooldown = stepPolicy({
+      state: freshBack.nextState,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:22:00+05:30',
+      src: '2026-12-17T16:05:00+05:30',
+    });
+    expect(insideCooldown.shouldNotify).toBe(false);
+    expect(insideCooldown.reason).toBe('UNKNOWN_COOLDOWN_ACTIVE');
+    // Confirmed risk stays preserved while UI shows evaluation UNKNOWN
+    expect(insideCooldown.nextState.confirmedLevel).toBe('WATCH');
+
+    const oneSecBefore = stepPolicy({
+      state: insideCooldown.nextState,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:29:59+05:30',
+      src: '2026-12-17T16:05:00+05:30',
+    });
+    expect(oneSecBefore.shouldNotify).toBe(false);
+    expect(oneSecBefore.reason).toBe('UNKNOWN_COOLDOWN_ACTIVE');
+
+    // 5. Outage persists to exact 30m cooldown boundary (16:30:00) -> becomes eligible once!
+    const atBoundary = stepPolicy({
+      state: oneSecBefore.nextState,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:30:00+05:30',
+      src: '2026-12-17T16:05:00+05:30',
+    });
+    expect(atBoundary.shouldNotify).toBe(true);
+    expect(atBoundary.alertKind).toBe('UNKNOWN_NOTICE');
+    expect(atBoundary.notificationKey).toBe('UNKNOWN:ep_1:2');
+
+    // Rest of that continued outage stays quiet
+    const afterBoundary = stepPolicy({
+      state: atBoundary.nextState,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:35:00+05:30',
+      src: '2026-12-17T16:05:00+05:30',
+    });
+    expect(afterBoundary.shouldNotify).toBe(false);
+    expect(afterBoundary.reason).toBe('UNKNOWN_NOTICE_ALREADY_SENT');
+
+    // 6. SAFE recovery closes ep_1, yet MUST NOT erase UNKNOWN cooldown for subsequent outage inside 30m
+    let sSafe = stepPolicy({
+      state: atBoundary.nextState,
+      level: 'SAFE',
+      now: '2026-12-17T16:32:00+05:30',
+      src: '2026-12-17T16:32:00+05:30',
+      hasDelivered: true,
+    }).nextState;
+    sSafe = stepPolicy({
+      state: sSafe,
+      level: 'SAFE',
+      now: '2026-12-17T16:34:00+05:30',
+      src: '2026-12-17T16:34:00+05:30',
+      hasDelivered: true,
+    }).nextState;
+    expect(sSafe.episodeActive).toBe(false);
+
+    const safeOutageSuppressed = stepPolicy({
+      state: sSafe,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:50:00+05:30', // only 20m after 16:30 UNKNOWN_NOTICE
+      src: '2026-12-17T16:34:00+05:30',
+    });
+    expect(safeOutageSuppressed.shouldNotify).toBe(false);
+    expect(safeOutageSuppressed.reason).toBe('UNKNOWN_COOLDOWN_ACTIVE');
+
+    // 7. UNKNOWN followed immediately by fresh CRITICAL notifies CRITICAL immediately
+    const immCrit = stepPolicy({
+      state: safeOutageSuppressed.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:52:00+05:30',
+      src: '2026-12-17T16:52:00+05:30',
+    });
+    expect(immCrit.shouldNotify).toBe(true);
+    expect(immCrit.notifyLevel).toBe('CRITICAL');
+  });
+
+  it('B6.1 Part 2: supports legacy stored AlertState without lastUnknownNotifiedAt, independent journeys, and duplicate eval protection', () => {
+    // Legacy state with unknownNoticeActive=true and no lastUnknownNotifiedAt still suppresses ongoing outage
+    const legacyActive: AlertState = {
+      confirmedLevel: 'AT_RISK',
+      pendingCount: 0,
+      lastFreshKey: '',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      unknownNoticeActive: true,
+      unknownNoticeSeq: 1,
+      reminders: 0,
+    };
+    const legacyMid = stepPolicy({
+      state: legacyActive,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:10:00+05:30',
+      src: '2026-12-17T15:50:00+05:30',
+    });
+    expect(legacyMid.shouldNotify).toBe(false);
+    expect(legacyMid.reason).toBe('UNKNOWN_NOTICE_ALREADY_SENT');
+
+    // Legacy state not in outage emits first eligible UNKNOWN immediately
+    const legacyFresh: AlertState = { ...legacyActive, unknownNoticeActive: false, unknownNoticeSeq: 0 };
+    const journeyA1 = stepPolicy({
+      state: legacyFresh,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:10:00+05:30',
+      src: '2026-12-17T15:50:00+05:30',
+    });
+    expect(journeyA1.shouldNotify).toBe(true);
+
+    // Duplicate evaluation at identical timestamp does not re-emit
+    const dupEval = stepPolicy({
+      state: journeyA1.nextState,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:10:00+05:30',
+      src: '2026-12-17T15:50:00+05:30',
+    });
+    expect(dupEval.shouldNotify).toBe(false);
+
+    // Independent Journey B has its own AlertState and emits immediately despite Journey A cooldown
+    const journeyB1 = stepPolicy({
+      state: { ...legacyFresh },
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:12:00+05:30',
+      src: '2026-12-17T15:50:00+05:30',
+    });
+    expect(journeyB1.shouldNotify).toBe(true);
+    expect(journeyB1.notificationKey).toBe('UNKNOWN:ep_1:1');
   });
 });

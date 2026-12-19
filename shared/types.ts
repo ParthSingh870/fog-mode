@@ -95,6 +95,8 @@ export interface AlertState {
   missedConfirmedNotifiedInEpisode?: boolean;
   unknownNoticeSeq?: number;
   unknownNoticeActive?: boolean;
+  /** Timestamp (ISO-8601) of last emitted UNKNOWN_NOTICE; survives temporary fresh/SAFE recoveries. */
+  lastUnknownNotifiedAt?: string;
   /** Legacy mirror; authoritative ACK lives at PK=JOURNEY#<id>, SK=ACK */
   ackedLevel?: RiskLevel;
   ackedAt?: string;
