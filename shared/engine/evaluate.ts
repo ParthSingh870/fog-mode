@@ -59,19 +59,6 @@ function classifyMargin(pessimisticMarginMinutes: number): RiskLevel {
   return 'CRITICAL';
 }
 
-const SEVERITY_ORDER: Record<RiskLevel, number> = {
-  UNKNOWN: -1,
-  SAFE: 0,
-  WATCH: 1,
-  AT_RISK: 2,
-  CRITICAL: 3,
-  MISSED: 4,
-};
-
-function worstRiskLevel(a: RiskLevel, b: RiskLevel): RiskLevel {
-  return SEVERITY_ORDER[b] > SEVERITY_ORDER[a] ? b : a;
-}
-
 /**
  * Naive Train-A-only baseline (for side-by-side comparison in hero/replay demos).
  * Compares Train A's best arrival against Train B's SCHEDULED departure, ignoring Train B delays.
@@ -488,13 +475,11 @@ function evaluateCore(input: EvaluateInput): RiskEvaluation {
   let level: RiskLevel = gapLevel;
 
   if (transferState === 'ARRIVED_PROGRESS_UNKNOWN') {
-    // Remaining departure window after uncertainty buffer, without assuming transfer is complete
-    const pessimisticTimeLeft = timeUntilDepartureMinutes - totalBufferMinutes;
-    const departureWindowLevel = classifyMargin(pessimisticTimeLeft);
-    level = worstRiskLevel(gapLevel, departureWindowLevel);
-    if (departureWindowLevel !== 'SAFE' || timeUntilDepartureMinutes < ENGINE_CONFIG.thresholdsMinutes.safeMin) {
-      reasons.push('TRANSFER_PROGRESS_UNKNOWN');
+    if (mode === 'live' && timeUntilDepartureMinutes < 0) {
+      // Unconfirmed predicted/derived departure has already passed without observed departure
+      level = 'CRITICAL';
     }
+    reasons.push('TRANSFER_PROGRESS_UNKNOWN');
   } else if (transferState === 'TRANSFER_CONFIRMED') {
     const pessimisticTimeLeft = timeUntilDepartureMinutes - totalBufferMinutes;
     level = classifyMargin(pessimisticTimeLeft);

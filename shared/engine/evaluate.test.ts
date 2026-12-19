@@ -891,7 +891,7 @@ describe('shared/engine evaluate()', () => {
     expect(res.reasons).not.toContain('DELAY_FIELD_MISMATCH');
   });
 
-  it('live smoke regression: arrived 64m08s ago with 13m33s until predicted departure must not return SAFE', () => {
+  it('live smoke regression: arrived 64m08s ago with 13m33s left preserves SAFE gap level without countdown escalation', () => {
     const trainA = makeSnapshot({
       trainNumber: '12367',
       arrivalAt: '2026-12-17T17:08:19+05:30',
@@ -920,8 +920,7 @@ describe('shared/engine evaluate()', () => {
     expect(Math.round((res.elapsedSinceArrivalMinutes ?? 0) * 60)).toBe(64 * 60 + 8);
     expect(Math.round((res.timeUntilDepartureMinutes ?? 0) * 60)).toBe(13 * 60 + 33);
     expect(res.transferState).toBe('ARRIVED_PROGRESS_UNKNOWN');
-    expect(res.level).not.toBe('SAFE');
-    expect(res.level).toBe('WATCH');
+    expect(res.level).toBe('SAFE');
     expect(res.reasons).toContain('TRANSFER_PROGRESS_UNKNOWN');
   });
 
@@ -979,7 +978,7 @@ describe('shared/engine evaluate()', () => {
     expect(fiveMinLater.timeUntilDepartureMinutes).toBe(57);
     expect(fiveMinLater.level).toBe('SAFE');
 
-    // Connecting train departing shortly (2 min left, 3 min buffer -> CRITICAL)
+    // Connecting train departing shortly (2 min left on 62m gap): keeps SAFE gap classification without fake CRITICAL escalation
     const departingShortly = evaluate({
       trainA: {
         ...trainAArrived,
@@ -993,7 +992,10 @@ describe('shared/engine evaluate()', () => {
       requiredTransferMinutes: 25,
       now: '2026-12-17T18:08:00+05:30',
     });
-    expect(departingShortly.level).toBe('CRITICAL');
+    expect(departingShortly.transferState).toBe('ARRIVED_PROGRESS_UNKNOWN');
+    expect(departingShortly.timeUntilDepartureMinutes).toBe(2);
+    expect(departingShortly.level).toBe('SAFE');
+    expect(departingShortly.reasons).toContain('TRANSFER_PROGRESS_UNKNOWN');
 
     // Explicit transferCompleted=true overrides unknown transfer progress
     const confirmed = evaluate({
@@ -1076,7 +1078,9 @@ describe('shared/engine evaluate()', () => {
     expect(res.connectionGapMinutes).toBe(78);
     expect(res.elapsedSinceArrivalMinutes).toBe(65);
     expect(res.timeUntilDepartureMinutes).toBe(13);
-    expect(res.level).toBe('WATCH');
+    expect(res.transferState).toBe('ARRIVED_PROGRESS_UNKNOWN');
+    expect(res.level).toBe('SAFE');
+    expect(res.reasons).toContain('TRANSFER_PROGRESS_UNKNOWN');
   });
 
   it('rejects missing/future sourceUpdatedAt, future observed events, and mixed labels (Fixes D & E)', () => {
@@ -1247,5 +1251,137 @@ describe('shared/engine evaluate()', () => {
     });
     expect(stalePred.level).toBe('UNKNOWN');
     expect(stalePred.reasons).toContain('STALE_DATA');
+  });
+
+  it('B7.1: keeps post-arrival 120m gap SAFE across 11:34/11:54/11:58 clock ticks and handles genuine escalation, overdue prediction, stale post-arrival, and departure outcome', () => {
+    const trainA = makeSnapshot({
+      trainNumber: '12367',
+      arrivalAt: '2026-12-17T10:00:00+05:30',
+      arrivalProvenance: 'observed',
+      sourceUpdatedAt: '2026-12-17T11:32:00+05:30',
+    });
+    const trainB = makeSnapshot({
+      trainNumber: '20801',
+      departureAt: '2026-12-17T12:00:00+05:30',
+      departureProvenance: 'predicted',
+      sourceUpdatedAt: '2026-12-17T11:32:00+05:30',
+    });
+
+    // 1. Fresh ticks at 11:34, 11:54, 11:58 stay SAFE with accurate remaining time and TRANSFER_PROGRESS_UNKNOWN
+    for (const [nowIso, expectedRemaining] of [
+      ['2026-12-17T11:34:00+05:30', 26],
+      ['2026-12-17T11:54:00+05:30', 6],
+      ['2026-12-17T11:58:00+05:30', 2],
+    ] as const) {
+      const ev = evaluate({
+        trainA: { ...trainA, sourceUpdatedAt: nowIso },
+        trainB: { ...trainB, sourceUpdatedAt: nowIso },
+        interchangeStation: 'PNBE',
+        requiredTransferMinutes: 15,
+        now: nowIso,
+        mode: 'live',
+      });
+      expect(ev.level).toBe('SAFE');
+      expect(ev.transferState).toBe('ARRIVED_PROGRESS_UNKNOWN');
+      expect(ev.timeUntilDepartureMinutes).toBe(expectedRemaining);
+      expect(ev.connectionGapMinutes).toBe(120);
+      expect(ev.reasons).toContain('TRANSFER_PROGRESS_UNKNOWN');
+    }
+
+    // 2. Genuine escalation when fresh snapshot moves Train B earlier to 10:15 (0 min margin minus buffer -> CRITICAL)
+    const movedEarlier = evaluate({
+      trainA: { ...trainA, sourceUpdatedAt: '2026-12-17T10:05:00+05:30' },
+      trainB: makeSnapshot({
+        trainNumber: '20801',
+        departureAt: '2026-12-17T10:15:00+05:30',
+        departureProvenance: 'predicted',
+        sourceUpdatedAt: '2026-12-17T10:05:00+05:30',
+      }),
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      now: '2026-12-17T10:06:00+05:30',
+      mode: 'live',
+    });
+    expect(movedEarlier.level).toBe('CRITICAL');
+
+    // 3. Genuine tight gap post-arrival (10:00 -> 10:22, req 15, buf 3 -> +4m -> AT_RISK) stays AT_RISK
+    const tightGap = evaluate({
+      trainA: { ...trainA, sourceUpdatedAt: '2026-12-17T10:05:00+05:30' },
+      trainB: makeSnapshot({
+        trainNumber: '20801',
+        departureAt: '2026-12-17T10:22:00+05:30',
+        departureProvenance: 'predicted',
+        sourceUpdatedAt: '2026-12-17T10:05:00+05:30',
+      }),
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      now: '2026-12-17T10:06:00+05:30',
+      mode: 'live',
+    });
+    expect(tightGap.level).toBe('AT_RISK');
+
+    // 4. Unconfirmed predicted departure past due without expiration stays CRITICAL
+    const overduePred = evaluate({
+      trainA: { ...trainA, sourceUpdatedAt: '2026-12-17T12:01:00+05:30' },
+      trainB: { ...trainB, sourceUpdatedAt: '2026-12-17T12:01:00+05:30' },
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      now: '2026-12-17T12:02:00+05:30',
+      mode: 'live',
+    });
+    expect(overduePred.level).toBe('CRITICAL');
+    expect(overduePred.timeUntilDepartureMinutes).toBe(-2);
+
+    // 5. Stale feed post-arrival still returns UNKNOWN STALE_DATA
+    const stalePostArrival = evaluate({
+      trainA: { ...trainA, sourceUpdatedAt: '2026-12-17T10:05:00+05:30' },
+      trainB: { ...trainB, sourceUpdatedAt: '2026-12-17T10:05:00+05:30' },
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      now: '2026-12-17T11:34:00+05:30',
+      mode: 'live',
+    });
+    expect(stalePostArrival.level).toBe('UNKNOWN');
+    expect(stalePostArrival.stale).toBe(true);
+    expect(stalePostArrival.reasons).toContain('STALE_DATA');
+
+    // 6. Observed departure at 12:00 after Train A observed arrival 10:00 -> B_DEPARTED_OUTCOME_UNKNOWN
+    const departedOutcome = evaluate({
+      trainA: { ...trainA, sourceUpdatedAt: '2026-12-17T12:00:00+05:30' },
+      trainB: makeSnapshot({
+        trainNumber: '20801',
+        departureAt: '2026-12-17T12:00:00+05:30',
+        departureProvenance: 'observed',
+        sourceUpdatedAt: '2026-12-17T12:00:00+05:30',
+      }),
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      now: '2026-12-17T12:00:00+05:30',
+      mode: 'live',
+    });
+    expect(departedOutcome.level).toBe('UNKNOWN');
+    expect(departedOutcome.reasons).toContain('B_DEPARTED_OUTCOME_UNKNOWN');
+
+    // 7. Genuine MISSED_CONFIRMED when B observed departed before A observed arrived
+    const missedConfirmed = evaluate({
+      trainA: makeSnapshot({
+        trainNumber: '12367',
+        arrivalAt: '2026-12-17T10:10:00+05:30',
+        arrivalProvenance: 'observed',
+        sourceUpdatedAt: '2026-12-17T10:11:00+05:30',
+      }),
+      trainB: makeSnapshot({
+        trainNumber: '20801',
+        departureAt: '2026-12-17T10:05:00+05:30',
+        departureProvenance: 'observed',
+        sourceUpdatedAt: '2026-12-17T10:11:00+05:30',
+      }),
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      now: '2026-12-17T10:11:00+05:30',
+      mode: 'live',
+    });
+    expect(missedConfirmed.level).toBe('MISSED');
+    expect(missedConfirmed.missedCertainty).toBe('CONFIRMED');
   });
 });

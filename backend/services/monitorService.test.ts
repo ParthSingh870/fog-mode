@@ -516,7 +516,8 @@ describe('monitorService, budget sync, watchdog & partial batch isolation', () =
 
     const after = await repos.journeys.getById('j_ack_transfer');
     expect(after?.lastRisk?.transferState).toBe('ARRIVED_PROGRESS_UNKNOWN');
-    expect(after?.lastRisk?.level).toBe('WATCH');
+    expect(after?.lastRisk?.level).toBe('SAFE');
+    expect(after?.lastRisk?.reasons).toContain('TRANSFER_PROGRESS_UNKNOWN');
   });
 
   it('rejects expired leases during slow provider calls and prevents stale worker overwrites/intents (Fix B)', async () => {

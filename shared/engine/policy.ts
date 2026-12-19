@@ -274,6 +274,38 @@ export function decide(input: DecideInput): PolicyDecision {
     // Preserve previous confirmedLevel; never treat UNKNOWN as recovery
     next.confirmedLevel = prev.confirmedLevel;
 
+    if (ev.reasons.includes('B_DEPARTED_OUTCOME_UNKNOWN')) {
+      if (prev.departureOutcomeUnknownNotified) {
+        return {
+          action: 'NONE',
+          shouldNotify: false,
+          episodeKey: prev.episodeId,
+          reason: 'DEPARTURE_OUTCOME_UNKNOWN_ALREADY_NOTIFIED',
+          isFreshUpdate: false,
+          nextState: next,
+        };
+      }
+
+      const nextUnknownSeq = (prev.unknownNoticeSeq ?? 0) + 1;
+      next.unknownNoticeSeq = nextUnknownSeq;
+      next.unknownNoticeActive = true;
+      next.departureOutcomeUnknownNotified = true;
+      next.staleNotified = true;
+      next.lastUnknownNotifiedAt = input.now;
+      const scope = prev.episodeId ?? 'pre';
+      return {
+        action: 'NOTIFY_STALE',
+        shouldNotify: true,
+        alertKind: 'UNKNOWN_NOTICE',
+        notifyLevel: 'UNKNOWN',
+        episodeKey: prev.episodeId ?? scope,
+        notificationKey: `UNKNOWN:${scope}:${nextUnknownSeq}`,
+        reason: 'B_DEPARTED_OUTCOME_UNKNOWN',
+        isFreshUpdate: false,
+        nextState: next,
+      };
+    }
+
     const targetIso = input.interchangeTargetIso ?? ev.etaA?.at ?? input.scheduledArrivalA;
     const targetMs = parseMs(targetIso);
     const minsUntilInterchange =

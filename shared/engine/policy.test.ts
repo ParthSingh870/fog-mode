@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { AckRecord, AlertState, RiskEvaluation, RiskLevel } from '../types';
-import { decide, POLICY_CONFIG } from './index';
+import type { AckRecord, AlertState, RiskEvaluation, RiskLevel, TrainSnapshot } from '../types';
+import { buildPolicyNotificationText, decide, evaluate, formatTelegramAlertText, POLICY_CONFIG } from './index';
 
 const CREATED_AT = '2026-12-17T10:00:00+05:30';
 const SCHED_A = '2026-12-17T16:48:00+05:30';
@@ -1755,5 +1755,291 @@ describe('shared/engine decide() (Phase 4A pure alert policy)', () => {
     });
     expect(journeyB1.shouldNotify).toBe(true);
     expect(journeyB1.notificationKey).toBe('UNKNOWN:ep_1:1');
+  });
+
+  it('B7.1 end-to-end: post-arrival 120m gap emits zero false alerts before departure, emits one truthful UNKNOWN_NOTICE at departure, and suppresses repeats', () => {
+    const mkSnap = (
+      trainNumber: string,
+      opts: {
+        arrivalAt?: string;
+        arrivalProvenance?: 'observed' | 'predicted';
+        departureAt?: string;
+        departureProvenance?: 'observed' | 'predicted';
+        sourceUpdatedAt: string;
+      }
+    ): TrainSnapshot => ({
+      trainNumber,
+      startDate: '2026-12-17',
+      calls: [
+        {
+          stationCode: 'PNBE',
+          arrival: opts.arrivalAt
+            ? { at: opts.arrivalAt, provenance: opts.arrivalProvenance ?? 'observed' }
+            : undefined,
+          departure: opts.departureAt
+            ? { at: opts.departureAt, provenance: opts.departureProvenance ?? 'predicted' }
+            : undefined,
+        },
+      ],
+      sourceUpdatedAt: opts.sourceUpdatedAt,
+      fetchedAt: opts.sourceUpdatedAt,
+      label: 'LIVE',
+      source: 'railradar',
+    });
+
+    const evalOpts = (nowIso: string, depAt: string, depProv: 'observed' | 'predicted') =>
+      evaluate({
+        trainA: mkSnap('12367', {
+          arrivalAt: '2026-12-17T10:00:00+05:30',
+          arrivalProvenance: 'observed',
+          sourceUpdatedAt: nowIso,
+        }),
+        trainB: mkSnap('20801', {
+          departureAt: depAt,
+          departureProvenance: depProv,
+          sourceUpdatedAt: nowIso,
+        }),
+        interchangeStation: 'PNBE',
+        requiredTransferMinutes: 15,
+        now: nowIso,
+        mode: 'live',
+      });
+
+    let state = emptyAlertState();
+    const emitted: Array<{ at: string; kind?: string; reason: string; textEn: string }> = [];
+
+    // Pre-departure fresh ticks at 11:34, 11:54, 11:58 remain SAFE and emit 0 alerts
+    for (const nowIso of [
+      '2026-12-17T11:34:00+05:30',
+      '2026-12-17T11:54:00+05:30',
+      '2026-12-17T11:58:00+05:30',
+    ]) {
+      const ev = evalOpts(nowIso, '2026-12-17T12:00:00+05:30', 'predicted');
+      expect(ev.level).toBe('SAFE');
+      const d = decide({
+        previousState: state,
+        evaluation: ev,
+        now: nowIso,
+        journeyStatus: 'ACTIVE',
+        journeyCreatedAt: '2026-12-17T08:00:00+05:30',
+        scheduledArrivalA: '2026-12-17T10:00:00+05:30',
+        scheduledDepartureB: '2026-12-17T12:00:00+05:30',
+      });
+      expect(d.shouldNotify).toBe(false);
+      state = d.nextState;
+    }
+
+    // 12:00 observed departure -> emits ONE UNKNOWN_NOTICE with truthful non-stale text
+    const depEv = evalOpts('2026-12-17T12:00:00+05:30', '2026-12-17T12:00:00+05:30', 'observed');
+    expect(depEv.level).toBe('UNKNOWN');
+    expect(depEv.reasons).toContain('B_DEPARTED_OUTCOME_UNKNOWN');
+    const depDecision = decide({
+      previousState: state,
+      evaluation: depEv,
+      now: '2026-12-17T12:00:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: '2026-12-17T08:00:00+05:30',
+      scheduledArrivalA: '2026-12-17T10:00:00+05:30',
+      scheduledDepartureB: '2026-12-17T12:00:00+05:30',
+    });
+    expect(depDecision.shouldNotify).toBe(true);
+    expect(depDecision.alertKind).toBe('UNKNOWN_NOTICE');
+    expect(depDecision.reason).toBe('B_DEPARTED_OUTCOME_UNKNOWN');
+    const msg = buildPolicyNotificationText({
+      evaluation: depEv,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: depDecision.alertKind!,
+    });
+    emitted.push({ at: '12:00', kind: depDecision.alertKind, reason: depDecision.reason, textEn: msg.en });
+    expect(msg.en).toContain('20801 departed PNBE at 12:00 IST after 12367 arrived at 10:00 IST');
+    expect(msg.en.toLowerCase()).not.toContain('stale');
+    expect(msg.en.toLowerCase()).not.toContain('incomplete');
+    state = depDecision.nextState;
+
+    // Repeated tick at 12:05 and 12:35 (past 30-min cooldown) must not emit repeat UNKNOWN_NOTICE
+    for (const laterIso of ['2026-12-17T12:05:00+05:30', '2026-12-17T12:35:00+05:30']) {
+      const laterEv = evalOpts(laterIso, '2026-12-17T12:00:00+05:30', 'observed');
+      const repeatDec = decide({
+        previousState: state,
+        evaluation: laterEv,
+        now: laterIso,
+        journeyStatus: 'ACTIVE',
+        journeyCreatedAt: '2026-12-17T08:00:00+05:30',
+        scheduledArrivalA: '2026-12-17T10:00:00+05:30',
+        scheduledDepartureB: '2026-12-17T12:00:00+05:30',
+      });
+      expect(repeatDec.shouldNotify).toBe(false);
+      expect(repeatDec.reason).toBe('DEPARTURE_OUTCOME_UNKNOWN_ALREADY_NOTIFIED');
+      state = repeatDec.nextState;
+    }
+
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.kind).toBe('UNKNOWN_NOTICE');
+
+    // Genuine earlier B departure update (10:15 CRITICAL) on fresh ticks still escalates and notifies normally
+    const sCrit1 = evaluate({
+      trainA: mkSnap('12367', {
+        arrivalAt: '2026-12-17T10:00:00+05:30',
+        arrivalProvenance: 'observed',
+        sourceUpdatedAt: '2026-12-17T10:05:00+05:30',
+      }),
+      trainB: mkSnap('20801', {
+        departureAt: '2026-12-17T10:15:00+05:30',
+        departureProvenance: 'predicted',
+        sourceUpdatedAt: '2026-12-17T10:05:00+05:30',
+      }),
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      now: '2026-12-17T10:06:00+05:30',
+      mode: 'live',
+    });
+    expect(sCrit1.level).toBe('CRITICAL');
+    const dCrit1 = decide({
+      previousState: emptyAlertState(),
+      evaluation: sCrit1,
+      now: '2026-12-17T10:06:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: '2026-12-17T08:00:00+05:30',
+      scheduledArrivalA: '2026-12-17T10:00:00+05:30',
+      scheduledDepartureB: '2026-12-17T12:00:00+05:30',
+    });
+    expect(dCrit1.shouldNotify).toBe(true);
+    expect(dCrit1.notifyLevel).toBe('CRITICAL');
+
+    // Even after an earlier stale outage, B_DEPARTED_OUTCOME_UNKNOWN notifies once and suppresses repeats,
+    // while genuine MISSED_CONFIRMED still notifies immediately.
+    const outageDec = stepPolicy({
+      state: { ...emptyAlertState(), confirmedLevel: 'AT_RISK', episodeId: 'ep_1', episodeSeq: 1, episodeActive: true },
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T11:30:00+05:30',
+      src: '2026-12-17T10:50:00+05:30',
+    });
+    expect(outageDec.shouldNotify).toBe(true);
+
+    const depAfterOutage = decide({
+      previousState: outageDec.nextState,
+      evaluation: depEv,
+      now: '2026-12-17T12:00:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: '2026-12-17T08:00:00+05:30',
+      scheduledArrivalA: '2026-12-17T10:00:00+05:30',
+      scheduledDepartureB: '2026-12-17T12:00:00+05:30',
+    });
+    expect(depAfterOutage.shouldNotify).toBe(true);
+    expect(depAfterOutage.reason).toBe('B_DEPARTED_OUTCOME_UNKNOWN');
+
+    const missedConfEv = evaluate({
+      trainA: mkSnap('12367', {
+        arrivalAt: '2026-12-17T12:05:00+05:30',
+        arrivalProvenance: 'observed',
+        sourceUpdatedAt: '2026-12-17T12:06:00+05:30',
+      }),
+      trainB: mkSnap('20801', {
+        departureAt: '2026-12-17T12:00:00+05:30',
+        departureProvenance: 'observed',
+        sourceUpdatedAt: '2026-12-17T12:06:00+05:30',
+      }),
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      now: '2026-12-17T12:06:00+05:30',
+      mode: 'live',
+    });
+    const missedDec = decide({
+      previousState: depAfterOutage.nextState,
+      evaluation: missedConfEv,
+      now: '2026-12-17T12:06:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: '2026-12-17T08:00:00+05:30',
+      scheduledArrivalA: '2026-12-17T10:00:00+05:30',
+      scheduledDepartureB: '2026-12-17T12:00:00+05:30',
+    });
+    expect(missedDec.shouldNotify).toBe(true);
+    expect(missedDec.alertKind).toBe('MISSED_CONFIRMED');
+
+    const tgCheck = formatTelegramAlertText({
+      evaluation: depEv,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'UNKNOWN_NOTICE',
+      language: 'en',
+    });
+    expect(tgCheck).toContain('Whether you boarded cannot be verified');
+
+    // B7.1A: verify deterministic keys, JSON persistence reload, ACK bypass/preservation, and reminder counters
+    const ackedState: AlertState = {
+      confirmedLevel: 'CRITICAL',
+      pendingCount: 0,
+      lastFreshKey: '2026-12-17T11:30:00Z|2026-12-17T11:30:00Z',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      channelNotifiedInEpisode: true,
+      reminders: 1,
+      lastReminderAt: '2026-12-17T11:50:00+05:30',
+    };
+    const ackRecord: AckRecord = {
+      journeyId: 'j_b71a',
+      ackedAt: '2026-12-17T11:52:00+05:30',
+      updatedAt: '2026-12-17T11:52:00+05:30',
+      ackVersion: 1,
+      ackedEpisodeId: 'ep_1',
+      ackedLevel: 'CRITICAL',
+    };
+
+    const depWhileAcked = decide({
+      previousState: ackedState,
+      evaluation: depEv,
+      ack: ackRecord,
+      hasDeliveredAlertInEpisode: true,
+      now: '2026-12-17T12:00:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: '2026-12-17T08:00:00+05:30',
+      scheduledArrivalA: '2026-12-17T10:00:00+05:30',
+      scheduledDepartureB: '2026-12-17T12:00:00+05:30',
+    });
+    expect(depWhileAcked.shouldNotify).toBe(true);
+    expect(depWhileAcked.alertKind).toBe('UNKNOWN_NOTICE');
+    expect(depWhileAcked.notificationKey).toBe('UNKNOWN:ep_1:1');
+    expect(depWhileAcked.nextState.reminders).toBe(1);
+    expect(depWhileAcked.nextState.departureOutcomeUnknownNotified).toBe(true);
+
+    // Reload serialized AlertState (simulates DynamoDB/repo reload) -> repeat suppressed, reminders unchanged
+    const reloadedState = JSON.parse(JSON.stringify(depWhileAcked.nextState)) as AlertState;
+    const depReloadRepeat = decide({
+      previousState: reloadedState,
+      evaluation: evalOpts('2026-12-17T12:35:00+05:30', '2026-12-17T12:00:00+05:30', 'observed'),
+      ack: ackRecord,
+      hasDeliveredAlertInEpisode: true,
+      now: '2026-12-17T12:35:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: '2026-12-17T08:00:00+05:30',
+      scheduledArrivalA: '2026-12-17T10:00:00+05:30',
+      scheduledDepartureB: '2026-12-17T12:00:00+05:30',
+    });
+    expect(depReloadRepeat.shouldNotify).toBe(false);
+    expect(depReloadRepeat.reason).toBe('DEPARTURE_OUTCOME_UNKNOWN_ALREADY_NOTIFIED');
+    expect(depReloadRepeat.nextState.reminders).toBe(1);
+
+    // Subsequent MISSED_CONFIRMED still fires immediately and bypasses ACK & departureOutcomeUnknownNotified
+    const missedAfterAck = decide({
+      previousState: depReloadRepeat.nextState,
+      evaluation: missedConfEv,
+      ack: ackRecord,
+      hasDeliveredAlertInEpisode: true,
+      now: '2026-12-17T12:36:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: '2026-12-17T08:00:00+05:30',
+      scheduledArrivalA: '2026-12-17T10:00:00+05:30',
+      scheduledDepartureB: '2026-12-17T12:00:00+05:30',
+    });
+    expect(missedAfterAck.shouldNotify).toBe(true);
+    expect(missedAfterAck.alertKind).toBe('MISSED_CONFIRMED');
+    expect(missedAfterAck.notificationKey).toBe('MISSED_CONFIRMED:ep_1:MISSED');
   });
 });

@@ -436,8 +436,8 @@ describe('liveSmoke CLI args, timezone, preconditions & mocked execution', () =>
     expect(summary.connection.elapsedSinceArrivalFormatted).toBe('64 min 8 s');
     expect(summary.connection.timeUntilDepartureFormatted).toBe('13 min 33 s');
     expect(summary.risk.transferState).toBe('ARRIVED_PROGRESS_UNKNOWN');
-    expect(summary.risk.level).not.toBe('SAFE');
-    expect(summary.risk.level).toBe('WATCH');
+    expect(summary.risk.level).toBe('SAFE');
+    expect(summary.risk.reasons).toContain('TRANSFER_PROGRESS_UNKNOWN');
     expect(summary.risk.explanationEn).toContain('13 min 33 s');
     expect(summary.risk.explanationEn).not.toContain('77 min 41 s');
     expect(summary.risk.explanationEn.toLowerCase()).not.toContain('comfortable');

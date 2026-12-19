@@ -41,10 +41,15 @@ function actionLine(
 ): TemplatedExplanation {
   switch (level) {
     case 'SAFE':
-      return {
-        en: 'Connection looks comfortable right now.',
-        hinglish: 'Abhi connection aaram se milne ki umeed hai.',
-      };
+      return aAlreadyArrived
+        ? {
+            en: 'Transfer progress is unconfirmed; check platform announcements until departure.',
+            hinglish: 'Transfer progress confirm nahi hua hai; departure tak platform announcements par dhyaan rakhein.',
+          }
+        : {
+            en: 'Connection looks comfortable right now.',
+            hinglish: 'Abhi connection aaram se milne ki umeed hai.',
+          };
     case 'WATCH':
       return {
         en: 'Keep watching updates.',
@@ -96,6 +101,45 @@ function formatIstHm(iso: string | undefined): string {
   return `${hh}:${mm}`;
 }
 
+function formatDepartureOutcomeText(ctx: ExplanationContext): TemplatedExplanation {
+  const { evaluation: ev, trainANumber, trainBNumber, interchangeStation } = ctx;
+  const arrHm = formatIstHm(ev.etaA?.at);
+  const depHm = formatIstHm(ev.etdB?.at);
+  const aObserved = ev.etaA?.provenance === 'observed';
+  const bObserved = ev.etdB?.provenance === 'observed';
+  const etaMs = ev.etaA ? Date.parse(ev.etaA.at) : Number.NaN;
+  const etdMs = ev.etdB ? Date.parse(ev.etdB.at) : Number.NaN;
+  const timestampsEqual = !Number.isNaN(etaMs) && !Number.isNaN(etdMs) && etaMs === etdMs;
+
+  if (aObserved && bObserved && timestampsEqual) {
+    return {
+      en: `[${ev.dataLabel}] Both trains (${trainANumber} and ${trainBNumber}) recorded their respective arrival and departure at ${interchangeStation} at ${depHm} IST. Train timings alone cannot confirm whether you boarded. If you did not board ${trainBNumber}, check alternative trains.`,
+      hinglish: `[${ev.dataLabel}] Dono trains (${trainANumber} aur ${trainBNumber}) ka arrival aur departure ${interchangeStation} par ek hi samay ${depHm} IST par record hua hai. Sirf train timings se yeh confirm nahi ho sakta ki aap board kar paaye ya nahi. Agar aap ${trainBNumber} mein board nahi kar paaye hain, toh alternative trains check karein.`,
+    };
+  }
+
+  const aEstimatedProv =
+    ev.etaA?.provenance === 'predicted' || ev.etaA?.provenance === 'derived'
+      ? ev.etaA.provenance
+      : undefined;
+
+  const arrivalClauseEn = aObserved
+    ? ` after ${trainANumber} arrived at ${arrHm} IST`
+    : aEstimatedProv
+      ? ` while ${trainANumber} arrival (${arrHm} IST, ${aEstimatedProv}) is not yet observed`
+      : '';
+  const arrivalClauseHi = aObserved
+    ? ` (${trainANumber} ${arrHm} IST par pahunchi thi)`
+    : aEstimatedProv
+      ? ` (jabki ${trainANumber} ka ${aEstimatedProv} arrival ${arrHm} IST abhi observe nahi hua hai)`
+      : '';
+
+  return {
+    en: `[${ev.dataLabel}] Connecting train ${trainBNumber} departed ${interchangeStation} at ${depHm} IST${arrivalClauseEn}. Whether you boarded cannot be verified from train timing data alone. If you did not board ${trainBNumber}, check alternative trains.`,
+    hinglish: `[${ev.dataLabel}] Connecting train ${trainBNumber} ${interchangeStation} se ${depHm} IST par nikal chuki hai${arrivalClauseHi}. Train timing data se yeh verify nahi ho sakta ki aap board kar paaye ya nahi. Agar aap ${trainBNumber} mein board nahi kar paaye hain, toh alternative trains check karein.`,
+  };
+}
+
 /**
  * Deterministic English and Hinglish message templates (no LLM).
  * Explains what both trains are doing, exact available vs required time, and next action.
@@ -106,6 +150,10 @@ export function buildExplanation(ctx: ExplanationContext): TemplatedExplanation 
   const { evaluation: ev, trainANumber, trainBNumber, interchangeStation, requiredTransferMinutes } = ctx;
 
   if (ev.level === 'UNKNOWN') {
+    if (ev.reasons.includes('B_DEPARTED_OUTCOME_UNKNOWN')) {
+      return formatDepartureOutcomeText(ctx);
+    }
+
     const reasonHintEn = ev.reasons.includes('STALE_DATA')
       ? 'Railway feed is stale.'
       : ev.reasons.includes('MISSING_SOURCE_FRESHNESS')
@@ -123,9 +171,7 @@ export function buildExplanation(ctx: ExplanationContext): TemplatedExplanation 
                   ? 'One or both trains are reported cancelled or terminated.'
                   : ev.reasons.includes('EXPIRED_PREDICTION')
                     ? `Predicted timing has expired without an observed update.`
-                    : ev.reasons.includes('B_DEPARTED_OUTCOME_UNKNOWN')
-                      ? `${trainBNumber} has already departed ${interchangeStation} after ${trainANumber} arrived; transfer outcome cannot be confirmed.`
-                      : 'Live arrival or departure times are incomplete.';
+                    : 'Live arrival or departure times are incomplete.';
 
     const reasonHintHi = ev.reasons.includes('STALE_DATA')
       ? 'Railway update purana (stale) hai.'
@@ -144,9 +190,7 @@ export function buildExplanation(ctx: ExplanationContext): TemplatedExplanation 
                   ? 'Ek ya dono trains cancelled ya terminated batayi gayi hain.'
                   : ev.reasons.includes('EXPIRED_PREDICTION')
                     ? `Predicted samay beet chuka hai aur observed update nahi aaya.`
-                    : ev.reasons.includes('B_DEPARTED_OUTCOME_UNKNOWN')
-                      ? `${trainBNumber} ${interchangeStation} se nikal chuki hai aur ${trainANumber} pehle pahunchi thi; outcome confirm nahi hai.`
-                      : 'Live arrival ya departure samay adhura hai.';
+                    : 'Live arrival ya departure samay adhura hai.';
 
     const tail = actionLine('UNKNOWN', false);
     return {
@@ -166,7 +210,14 @@ export function buildExplanation(ctx: ExplanationContext): TemplatedExplanation 
     const remText = formatMinutesAndSeconds(remMins);
     const depLabelEn = ev.etdB?.provenance === 'observed' ? 'departed' : 'expected to depart';
 
-    if (remMins <= 0) {
+    if (remMins === 0) {
+      return {
+        en: `[${ev.dataLabel}] Your incoming train ${trainANumber} arrived at ${arrHm}. ${trainBNumber} departure is due now (${depHm}) and remains unconfirmed. Go now — check your platform immediately and look for alternatives.`,
+        hinglish: `[${ev.dataLabel}] Aapki train ${trainANumber} ${arrHm} par pahunch chuki hai. ${trainBNumber} ka departure abhi (${depHm}) due hai aur abhi confirm nahi hua hai. Turant niklein — platform check karein aur alternatives dekhein.`,
+      };
+    }
+
+    if (remMins < 0) {
       return {
         en: `[${ev.dataLabel}] Your incoming train ${trainANumber} arrived at ${arrHm}. ${trainBNumber} expected departure (${depHm}) has passed without observed departure confirmation. Go now — check your platform immediately and look for alternatives.`,
         hinglish: `[${ev.dataLabel}] Aapki train ${trainANumber} ${arrHm} par pahunch chuki hai. ${trainBNumber} ka expected departure (${depHm}) beet chuka hai, par departure confirm nahi hua hai. Turant niklein — platform check karein aur alternatives dekhein.`,
@@ -291,6 +342,40 @@ export function buildPolicyNotificationText(
   const { evaluation: ev, trainANumber, trainBNumber, interchangeStation, alertKind } = ctx;
 
   if (alertKind === 'RECOVERY') {
+    if (ev.transferState === 'ARRIVED_PROGRESS_UNKNOWN') {
+      const depHm = formatIstHm(ev.etdB?.at);
+      if (ev.timeUntilDepartureMinutes !== undefined) {
+        const remMins = ev.timeUntilDepartureMinutes;
+        const remText = formatMinutesAndSeconds(remMins);
+        if (remMins === 0) {
+          return {
+            en: `[${ev.dataLabel}] Update at ${interchangeStation}: ${trainBNumber} departure is due now (${depHm} IST) and remains unconfirmed. Transfer progress is not confirmed — check your platform immediately and look for alternatives.`,
+            hinglish: `[${ev.dataLabel}] ${interchangeStation} par update: ${trainBNumber} ka departure abhi (${depHm} IST) due hai aur abhi confirm nahi hua hai. Transfer progress confirm nahi hai — turant platform check karein aur alternatives dekhein.`,
+          };
+        }
+        if (remMins < 0) {
+          return {
+            en: `[${ev.dataLabel}] Update at ${interchangeStation}: ${trainBNumber} expected departure (${depHm} IST) has passed without observed departure confirmation. Transfer progress is not confirmed — check your platform immediately and look for alternatives.`,
+            hinglish: `[${ev.dataLabel}] ${interchangeStation} par update: ${trainBNumber} ka expected departure (${depHm} IST) bina departure confirmation ke beet chuka hai. Transfer progress confirm nahi hai — turant platform check karein aur alternatives dekhein.`,
+          };
+        }
+        if (remMins < 30) {
+          return {
+            en: `[${ev.dataLabel}] Update at ${interchangeStation}: ${trainBNumber} departure is expected at ${depHm} IST, easing the original transfer gap, but only ${remText} remain before departure and transfer progress is unconfirmed. Check your platform immediately and proceed promptly.`,
+            hinglish: `[${ev.dataLabel}] ${interchangeStation} par update: ${trainBNumber} ab ${depHm} IST par nikalne ki ummeed hai jisse original transfer gap behtar hua hai, lekin departure mein ab sirf ${remText} bache hain aur transfer progress confirm nahi hai. Turant platform check karein aur jaldi pahunchein.`,
+          };
+        }
+        return {
+          en: `[${ev.dataLabel}] Update at ${interchangeStation}: the transfer gap between ${trainANumber} and ${trainBNumber} has eased (${remText} remaining until expected ${depHm} IST departure; transfer progress is not confirmed). Continue monitoring platform announcements.`,
+          hinglish: `[${ev.dataLabel}] ${interchangeStation} par update: ${trainANumber} aur ${trainBNumber} ke beech original transfer gap behtar hua hai (${depHm} IST expected departure mein abhi ${remText} bache hain; transfer progress confirm nahi hai). Platform announcements par dhyaan rakhein.`,
+        };
+      }
+      return {
+        en: `[${ev.dataLabel}] Update at ${interchangeStation}: the original transfer gap between ${trainANumber} and ${trainBNumber} has eased, while physical transfer progress remains unconfirmed. Check platform announcements until departure.`,
+        hinglish: `[${ev.dataLabel}] ${interchangeStation} par update: ${trainANumber} aur ${trainBNumber} ke beech original transfer gap behtar hua hai, lekin transfer progress abhi confirm nahi hai. Departure tak platform announcements dekhte rahein.`,
+      };
+    }
+
     return {
       en: `[${ev.dataLabel}] Confirmed connection update at ${interchangeStation}: risk between ${trainANumber} and ${trainBNumber} has recovered to SAFE. Continue monitoring platform announcements until departure.`,
       hinglish: `[${ev.dataLabel}] ${interchangeStation} par confirmed update: ${trainANumber} aur ${trainBNumber} ka connection ab SAFE zone mein aa gaya hai. Departure tak platform announcements par dhyaan rakhein.`,
@@ -305,6 +390,10 @@ export function buildPolicyNotificationText(
   }
 
   if (alertKind === 'UNKNOWN_NOTICE') {
+    if (ev.reasons.includes('B_DEPARTED_OUTCOME_UNKNOWN')) {
+      return formatDepartureOutcomeText(ctx);
+    }
+
     return {
       en: `[${ev.dataLabel}] Connection status between ${trainANumber} and ${trainBNumber} at ${interchangeStation} is temporarily UNKNOWN due to incomplete or stale railway data. Do not assume it is safe.`,
       hinglish: `[${ev.dataLabel}] ${interchangeStation} par ${trainANumber} aur ${trainBNumber} ke connection ki sthiti abhi UNKNOWN hai kyunki live railway data adhura ya purana hai. Isse safe na maanein.`,
@@ -424,9 +513,13 @@ export function formatTelegramAlertText(
     ev.timeUntilDepartureMinutes !== undefined
   ) {
     const remStr =
-      ev.timeUntilDepartureMinutes >= 0
+      ev.timeUntilDepartureMinutes > 0
         ? `${formatMinutesAndSeconds(ev.timeUntilDepartureMinutes)} left before departure`
-        : `Departure overdue by ${formatMinutesAndSeconds(Math.abs(ev.timeUntilDepartureMinutes))}`;
+        : ev.timeUntilDepartureMinutes === 0
+          ? lang === 'hinglish'
+            ? 'Departure abhi due hai (unconfirmed)'
+            : 'Departure due now (unconfirmed)'
+          : `Departure overdue by ${formatMinutesAndSeconds(Math.abs(ev.timeUntilDepartureMinutes))}`;
     const gapStr =
       ev.availableMinutes !== undefined && ev.availableMinutes >= 0
         ? ` (original gap ${formatMinutesAndSeconds(ev.availableMinutes)})`
