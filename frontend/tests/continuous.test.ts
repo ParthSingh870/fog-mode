@@ -1,0 +1,149 @@
+import { strict as assert } from 'node:assert';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { startDevStack } from '../../backend/dev/devStack';
+import { PROFILE_MINUTES } from '../../shared/types';
+import { journeyApi } from '../src/api';
+import { continuousDemo, demo, prepare } from '../src/journey';
+import { monitorJourney, readRecords, reconcile, type Check } from '../src/monitoring';
+import { Assessment, Monitor, RiskHistory } from '../src/Monitor';
+import { JourneyControls } from '../src/JourneyControls';
+import { simulatedScenarios } from '../dev/replayScenarios';
+
+const signal = new AbortController().signal;
+const initial = '2026-01-04T23:55:00+05:30';
+async function stackFor(t: TestContext, automatic = false) {
+  const stack = await startDevStack({ port: 0, initialSimNowIso: initial,
+    autoStartLoop: automatic, tickIntervalMs: 65 });
+  t.after(() => stack.stop());
+  const api = journeyApi(stack.url, 3000);
+  const prepared = prepare(continuousDemo(new Date(initial)), 'SIMULATED');
+  assert.ok('input' in prepared);
+  const journey = await api.create(prepared.input, signal);
+  return { api, journey, stack, input: prepared.input };
+}
+
+test('B1 automatic loop: polling catches intervening checks, dashboard ACK, bounded clock and stop', async t => {
+  const { api, journey, stack } = await stackFor(t, true);
+  const snapshots: Check[] = [];
+  const cancel = monitorJourney(api, journey, true, check => snapshots.push(check), 145);
+  t.after(cancel);
+  for (let i = 0; i < 100 && snapshots.at(-1)?.confirmed !== 'CRITICAL'; i++) await wait(40);
+  cancel();
+  const check = snapshots.at(-1)!;
+  assert.equal(check.stalled, false);
+  assert.equal(check.confirmed, 'CRITICAL');
+  assert.equal(check.summary?.lifecycle.status, 'ACTIVE');
+  assert.equal(check.summary?.journey.telegramLinked, false);
+  assert.equal(check.result?.evaluation.ageMinutesA, 0);
+  assert.equal(check.result?.evaluation.ageMinutesB, 0);
+  assert.equal(Date.parse(check.result!.evaluation.evaluatedAt) - Date.parse(initial), 90 * 60000);
+  assert.deepEqual(check.transitions?.history.map(h => h.level),
+    ['SAFE','WATCH','WATCH','AT_RISK','AT_RISK','CRITICAL']);
+  assert.deepEqual(check.history?.dashboardNotifications.map(n => n.level), ['WATCH','AT_RISK','CRITICAL']);
+  const html = renderToStaticMarkup(createElement(JourneyControls, { api, journey, check,
+    closed: false, busy: false, setBusy() {}, close() {} }));
+  assert.match(html, /Mock Telegram link — no Telegram bot active locally/);
+  assert.match(html, /Available on dashboard/);
+  assert.match(html, /Got it/);
+  assert.doesNotMatch(html, /mock_dev_link|Open Telegram|Bearer /);
+  const timeline = renderToStaticMarkup(createElement(RiskHistory, { check, mode: 'SIMULATED' }));
+  assert.equal(timeline.match(/<li>/g)?.length, 6);
+  assert.match(timeline, /Waiting for another fresh update/);
+  const current = renderToStaticMarkup(createElement(Assessment, { journey, result: check.result!,
+    continuous: true, confirmed: check.confirmed }));
+  assert.match(current, /Confirmed alert level: CRITICAL/);
+  assert.match(current, /Scheduled:/);
+  const key = check.history!.dashboardNotifications.at(-1)!.notificationKey;
+  const ack = await api.acknowledge(journey, signal, key);
+  assert.equal(ack.ack.ackedNotificationKey, key);
+  await wait(90);
+  assert.equal((await api.history(journey, signal)).ack?.ackedLevel, 'CRITICAL');
+  assert.equal((await api.summary(journey, signal)).lifecycle.status, 'ACTIVE');
+  assert.equal(stack.getJourneySimStatus(journey.journeyId)?.paused, true);
+  assert.equal(await api.stop(journey, signal), 'STOPPED_BY_USER');
+  const final = await readRecords(api, journey, signal);
+  assert.equal(final.history?.status, 'STOPPED_BY_USER');
+  assert.equal(final.history?.dashboardNotifications.length, 3);
+  assert.deepEqual(final.transitions?.history, check.transitions?.history);
+});
+
+test('B1 identical trains have isolated clocks and credentials; mock links cannot open', async t => {
+  const { api, journey, stack, input } = await stackFor(t);
+  await stack.runNextTick();
+  await stack.runNextTick();
+  const second = await api.create({ ...input, profilePreset: 'custom', requiredTransferMinutes: 39 }, signal);
+  await stack.runNextTick();
+  const a = await api.summary(journey, signal);
+  const b = await api.summary(second, signal);
+  assert.equal(a.currentRisk.evaluation.level, 'WATCH');
+  assert.equal(b.currentRisk.evaluation.level, 'SAFE');
+  assert.equal(b.journey.requiredTransferMinutes, 39);
+  assert.equal((await api.history(second, signal)).notifications.length, 0);
+  await assert.rejects(api.history({ ...journey, journeyId: second.journeyId }, signal), /access unavailable/);
+  for (let i = 0; i < 2; i++) {
+    const link = await api.telegram(second, signal);
+    assert.ok(link.mock);
+    assert.equal(link.expiresInSeconds, 900);
+    link.open();
+  }
+  for (const profilePreset of Object.keys(PROFILE_MINUTES) as (keyof typeof PROFILE_MINUTES)[]) {
+    const j = await api.create({ ...input, profilePreset }, signal);
+    assert.equal(j.requiredTransferMinutes, PROFILE_MINUTES[profilePreset]);
+  }
+});
+
+test('out-of-order reads do not attach stale policy state or restore earlier risk', async t => {
+  const { api, journey, stack } = await stackFor(t);
+  await stack.runNextTick();
+  const early = await api.summary(journey, signal);
+  const older = await api.risk(journey, signal);
+  await stack.runNextTick();
+  const summary = await api.summary(journey, signal);
+  const result = await api.risk(journey, signal);
+  assert.equal(reconcile({ summary: early, result }).confirmed, undefined);
+  assert.equal(reconcile({ summary, result: older }).result, undefined);
+  const mismatch = reconcile({ summary, result: older });
+  assert.equal(reconcile({ result: older }, mismatch.latestEvaluation).result, undefined);
+  assert.equal(reconcile({ result }, mismatch.latestEvaluation).result, result);
+  assert.equal(reconcile({ result: older }, Date.parse(result.evaluation.evaluatedAt)).result, undefined);
+  assert.equal(reconcile({ summary, result }).confirmed, 'SAFE');
+  assert.equal(result.evaluation.level, 'WATCH');
+  const history = await api.history(journey, signal);
+  assert.equal(reconcile({ summary, history: { ...history, status: 'STOPPED_BY_USER' } }).terminal, 'STOPPED_BY_USER');
+});
+
+test('returning to a stopped Monitor never offers active controls', async t => {
+  const { api, journey } = await stackFor(t);
+  const closed = await api.stop(journey, signal);
+  const html = renderToStaticMarkup(createElement(Monitor, {
+    api, journey, continuous: true, closed, setClosed() {},
+  }));
+  assert.match(html, /STOPPED_BY_USER/);
+  assert.doesNotMatch(html, /Stop monitoring|Checking both trains|Refresh|Open Telegram/);
+});
+
+test('failed stop leaves B1 active; delayed reads after cancellation cannot publish', async t => {
+  const { api, journey, stack } = await stackFor(t);
+  await stack.runNextTick();
+  const request = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) =>
+    url.endsWith('/stop') ? new Response('unavailable', { status: 503 }) : request(url, init));
+  await assert.rejects(api.stop(journey, signal), /unavailable/);
+  assert.equal((await api.summary(journey, signal)).lifecycle.status, 'ACTIVE');
+  const old = await api.risk(journey, signal);
+  let published = 0;
+  const cancel = monitorJourney({ ...api, async risk() { await wait(25); return old; } },
+    journey, true, () => published++, 1);
+  cancel();
+  await wait(50);
+  assert.equal(published, 0);
+});
+
+test('continuous defaults use IST; fixed and offline inputs remain separate', () => {
+  assert.equal(continuousDemo(new Date('2026-12-20T19:00:00Z')).trainBDate, '2026-12-21');
+  assert.equal(demo.trainADate, '2026-12-17');
+  assert.equal(simulatedScenarios().length, 7);
+});
