@@ -91,6 +91,18 @@ export interface AlertState {
   lastCooldownByLevel?: Partial<Record<RiskLevel, string>>;
   /** True once a non-UNKNOWN alert in the active episode was delivered on channel */
   channelNotifiedInEpisode?: boolean;
+  /** True once a CRITICAL or AT_RISK actionable warning was emitted in the active episode */
+  actionableWarningNotifiedInEpisode?: boolean;
+  /** Monotonic count of actionable AT_RISK/CRITICAL notifications emitted in the active episode */
+  actionableWarningSeq?: number;
+  /** Actionable warning sequence already satisfied by an emitted WATCH improvement notification */
+  lastImprovementActionableSeq?: number;
+  /** Escalation sequence at the time of the latest emitted WATCH improvement notification */
+  lastImprovementEscalationSeq?: number;
+  /** Timestamp of the latest emitted WATCH improvement notification */
+  lastImprovementAt?: string;
+  /** Monotonic counter for confirmed WATCH improvement notifications in the active episode */
+  improvementSeq?: number;
   missedEstimatedNotifiedInEpisode?: boolean;
   missedConfirmedNotifiedInEpisode?: boolean;
   unknownNoticeSeq?: number;

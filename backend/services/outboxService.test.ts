@@ -1,10 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { validatePurgeConfig } from '../../scripts/purge-local-queue';
 import { decide } from '../../shared/engine';
+import type { Journey, NotificationRecord } from '../../shared/types';
 import { createInMemoryRepos } from '../repositories/inMemoryRepo';
 import { FakeOutboxSink } from './notificationSink';
 import { runMonitorTick } from './monitorService';
-import { evaluateSuppressionReason, runOutboxOnce } from './outboxService';
+import {
+  evaluateSuppressionReason,
+  hasChannelActionableWarningInCycle,
+  runOutboxOnce,
+} from './outboxService';
 import { ScenarioProvider, SnapshotCoordinator } from './snapshotProviders';
 import { TelegramApiError, type ITelegramClient } from './telegramClient';
 
@@ -903,5 +908,858 @@ describe('backend/services/outboxService & queue purge safety', () => {
     expect(tick3.intentsClaimedCount).toBe(1);
     expect(sentTg).toHaveLength(2);
     expect(sentTg[1]).toContain('REMINDER #1');
+  });
+
+  it('B7.2: enforces channel-aware improvement eligibility and suppresses delayed improvement notices after re-escalation, UNKNOWN, SAFE, or MISSED', async () => {
+    const repos = createInMemoryRepos();
+    const baseAt = '2026-12-17T15:00:00+05:30';
+    await repos.journeys.create({
+      journeyId: 'j_b72_ob',
+      tokenHash: 'hash_b72',
+      trainANumber: '12367',
+      trainADate: '2026-12-17',
+      trainBNumber: '20801',
+      trainBDate: '2026-12-17',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      profilePreset: 'luggage',
+      language: 'en',
+      dataMode: 'SIMULATED',
+      telegramChatId: '99887766',
+      status: 'ACTIVE',
+      nextCheckAt: baseAt,
+      alertState: {
+        confirmedLevel: 'WATCH',
+        pendingCount: 0,
+        lastFreshKey: 'k2',
+        episodeId: 'ep_1',
+        episodeSeq: 1,
+        episodeActive: true,
+        escalationSeq: 1,
+        actionableWarningNotifiedInEpisode: true,
+        actionableWarningSeq: 1,
+        improvementSeq: 1,
+        lastImprovementActionableSeq: 1,
+        lastImprovementEscalationSeq: 1,
+        lastImprovementAt: '2026-12-17T15:06:00+05:30',
+        reminders: 0,
+      },
+      lastRisk: {
+        level: 'WATCH',
+        reasons: ['WATCH_BUFFER_TIGHT'],
+        dataLabel: 'SIMULATED',
+        evaluatedAt: '2026-12-17T15:06:00+05:30',
+        stale: false,
+      },
+      createdAt: baseAt,
+      updatedAt: '2026-12-17T15:06:00+05:30',
+    });
+
+    // Cycle 1: Dashboard CRITICAL was SENT; Telegram CRITICAL FAILED (never received warning on Telegram)
+    await repos.notifications.claim({
+      journeyId: 'j_b72_ob',
+      level: 'CRITICAL',
+      episode: 'ep_1',
+      notificationKey: 'ESCALATION:ep_1:CRITICAL:1',
+      schemaVersion: 2,
+      alertKind: 'ESCALATION',
+      status: 'SENT',
+      channel: 'DASHBOARD',
+      messageText: 'crit dash',
+      createdAt: '2026-12-17T15:00:00+05:30',
+      sentAt: '2026-12-17T15:00:01+05:30',
+      retryCount: 0,
+    });
+    await repos.notifications.claim({
+      journeyId: 'j_b72_ob',
+      level: 'CRITICAL',
+      episode: 'ep_1',
+      notificationKey: 'TG:ESCALATION:ep_1:CRITICAL:1',
+      schemaVersion: 2,
+      alertKind: 'ESCALATION',
+      status: 'PERMANENT_FAILED',
+      channel: 'TELEGRAM',
+      messageText: 'crit tg failed',
+      createdAt: '2026-12-17T15:00:00+05:30',
+      retryCount: 3,
+    });
+
+    // Queue improvement #1 on BOTH channels
+    await repos.notifications.claim({
+      journeyId: 'j_b72_ob',
+      level: 'WATCH',
+      episode: 'ep_1',
+      notificationKey: 'RECOVERY:ep_1:WATCH:1',
+      schemaVersion: 2,
+      alertKind: 'RECOVERY',
+      status: 'PENDING',
+      channel: 'DASHBOARD',
+      messageText: 'improved dash',
+      createdAt: '2026-12-17T15:06:00+05:30',
+      nextAttemptAt: '2026-12-17T09:36:00.000Z',
+      retryCount: 0,
+      maxAttempts: 3,
+    });
+    await repos.notifications.claim({
+      journeyId: 'j_b72_ob',
+      level: 'WATCH',
+      episode: 'ep_1',
+      notificationKey: 'TG:RECOVERY:ep_1:WATCH:1',
+      schemaVersion: 2,
+      alertKind: 'RECOVERY',
+      status: 'PENDING',
+      channel: 'TELEGRAM',
+      messageText: 'improved tg',
+      createdAt: '2026-12-17T15:06:00+05:30',
+      nextAttemptAt: '2026-12-17T09:36:00.000Z',
+      retryCount: 0,
+      maxAttempts: 3,
+    });
+
+    const sentTg: string[] = [];
+    const ob1 = await runOutboxOnce({
+      repos,
+      telegramClient: {
+        async getMe() { return { id: 1, is_bot: true, username: 'test_bot' }; },
+        async sendMessage(req) { sentTg.push(req.text); return { message_id: sentTg.length }; },
+        async getUpdates() { return []; },
+        async answerCallbackQuery() { return true; },
+        async editMessageReplyMarkup() { return true; },
+      },
+      nowIso: () => '2026-12-17T15:06:10+05:30',
+    });
+    expect(ob1.sentCount).toBe(1); // Dashboard only!
+    expect(ob1.suppressedCount).toBe(1); // Telegram improvement suppressed!
+    expect(sentTg).toHaveLength(0);
+    const items = await repos.notifications.listByJourney('j_b72_ob');
+    expect(items.find((n) => n.notificationKey === 'TG:RECOVERY:ep_1:WATCH:1')?.suppressedReason).toBe(
+      'SUPPRESSED_IMPROVEMENT_NO_PRIOR_CHANNEL_WARNING'
+    );
+
+    // Delayed improvement suppression checks across invalidating states
+    const watchRec: NotificationRecord = {
+      journeyId: 'j_b72_ob',
+      level: 'WATCH',
+      episode: 'ep_1',
+      notificationKey: 'RECOVERY:ep_1:WATCH:1',
+      schemaVersion: 2,
+      alertKind: 'RECOVERY',
+      status: 'PENDING',
+      channel: 'DASHBOARD',
+      messageText: 'delayed watch improvement',
+      createdAt: '2026-12-17T15:20:00+05:30',
+      retryCount: 0,
+    };
+    const baseJourney = (await repos.journeys.getById('j_b72_ob'))!;
+
+    // Re-escalated to CRITICAL -> SUPPRESSED_BY_RENEWED_ESCALATION
+    expect(
+      evaluateSuppressionReason({
+        record: watchRec,
+        journey: { ...baseJourney, alertState: { ...baseJourney.alertState, confirmedLevel: 'CRITICAL' } },
+        ack: null,
+      })
+    ).toBe('SUPPRESSED_BY_RENEWED_ESCALATION');
+
+    // Currently UNKNOWN / stale -> SUPPRESSED_WHILE_UNKNOWN
+    expect(
+      evaluateSuppressionReason({
+        record: watchRec,
+        journey: { ...baseJourney, lastRisk: { ...baseJourney.lastRisk!, level: 'UNKNOWN', stale: true } },
+        ack: null,
+      })
+    ).toBe('SUPPRESSED_WHILE_UNKNOWN');
+
+    // Already recovered to SAFE (episode closed) -> SUPPRESSED_BY_RENEWED_ESCALATION
+    expect(
+      evaluateSuppressionReason({
+        record: watchRec,
+        journey: {
+          ...baseJourney,
+          alertState: { ...baseJourney.alertState, confirmedLevel: 'SAFE', episodeActive: false },
+        },
+        ack: null,
+      })
+    ).toBe('SUPPRESSED_BY_RENEWED_ESCALATION');
+
+    // Confirmed missed -> SUPPRESSED_BY_CONFIRMED_MISSED
+    expect(
+      evaluateSuppressionReason({
+        record: watchRec,
+        journey: { ...baseJourney, status: 'RESOLVED_MISSED_CONFIRMED' },
+        ack: null,
+      })
+    ).toBe('SUPPRESSED_BY_CONFIRMED_MISSED');
+  });
+
+  // =========================================================================
+  // B7.2A — STALE IMPROVEMENT DELIVERY PROTECTION REGRESSION SUITE (10 TESTS)
+  // =========================================================================
+
+  function makeB72aJourney(overrides: Partial<Journey> = {}): Journey {
+    return {
+      journeyId: 'j_b72a',
+      tokenHash: 'hash_b72a',
+      trainANumber: '12367',
+      trainADate: '2026-12-17',
+      trainBNumber: '20801',
+      trainBDate: '2026-12-17',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      profilePreset: 'luggage',
+      language: 'en',
+      dataMode: 'SIMULATED',
+      telegramChatId: '888999',
+      status: 'ACTIVE',
+      nextCheckAt: '2026-12-17T10:05:00+05:30',
+      alertState: {
+        confirmedLevel: 'WATCH',
+        pendingCount: 0,
+        lastFreshKey: 'k_b72a',
+        episodeId: 'ep_1',
+        episodeSeq: 1,
+        episodeActive: true,
+        escalationSeq: 2,
+        actionableWarningSeq: 2,
+        improvementSeq: 2,
+        lastImprovementActionableSeq: 2,
+        lastImprovementEscalationSeq: 2,
+        lastImprovementAt: '2026-12-17T10:05:00+05:30',
+        reminders: 0,
+      },
+      lastRisk: {
+        level: 'WATCH',
+        reasons: ['WATCH_BUFFER_TIGHT'],
+        dataLabel: 'SIMULATED',
+        evaluatedAt: '2026-12-17T10:05:00+05:30',
+        stale: false,
+      },
+      createdAt: '2026-12-17T09:50:00+05:30',
+      updatedAt: '2026-12-17T10:05:00+05:30',
+      ...overrides,
+    };
+  }
+
+  function makeWatchImpRec(params: {
+    seq?: number;
+    key?: string;
+    channel?: 'DASHBOARD' | 'TELEGRAM';
+    createdAt?: string;
+  } = {}): NotificationRecord {
+    const channel = params.channel ?? 'DASHBOARD';
+    const seq = params.seq ?? 1;
+    const baseKey = params.key ?? `RECOVERY:ep_1:WATCH:${seq}`;
+    const key = channel === 'TELEGRAM' && !baseKey.startsWith('TG:') && params.key === undefined
+      ? `TG:${baseKey}`
+      : baseKey;
+    return {
+      journeyId: 'j_b72a',
+      level: 'WATCH',
+      episode: 'ep_1',
+      notificationKey: key,
+      schemaVersion: 2,
+      alertKind: 'RECOVERY',
+      status: 'PENDING',
+      channel,
+      messageText: `watch improvement ${key}`,
+      createdAt: params.createdAt ?? '2026-12-17T10:02:00+05:30',
+      nextAttemptAt: '2026-12-17T04:32:00.000Z',
+      retryCount: 0,
+      maxAttempts: 3,
+    };
+  }
+
+  it('B7.2A (1): suppresses old WATCH improvement pending across two cycles (Dashboard, TG, malformed keys, and legacy state)', async () => {
+    const repos = createInMemoryRepos();
+    const journey = makeB72aJourney();
+    await repos.journeys.create(journey);
+
+    await repos.notifications.claim({
+      journeyId: 'j_b72a',
+      level: 'CRITICAL',
+      episode: 'ep_1',
+      notificationKey: 'ESCALATION:ep_1:CRITICAL:1',
+      schemaVersion: 2,
+      alertKind: 'ESCALATION',
+      status: 'SENT',
+      channel: 'DASHBOARD',
+      messageText: 'crit1',
+      createdAt: '2026-12-17T10:00:00+05:30',
+      sentAt: '2026-12-17T10:00:01+05:30',
+      retryCount: 0,
+    });
+    const oldDash = makeWatchImpRec({ seq: 1, channel: 'DASHBOARD', createdAt: '2026-12-17T10:02:00+05:30' });
+    const oldTg = makeWatchImpRec({ seq: 1, channel: 'TELEGRAM', createdAt: '2026-12-17T10:02:00+05:30' });
+    const malformed = makeWatchImpRec({ key: 'RECOVERY:ep_1:WATCH:0', channel: 'DASHBOARD', createdAt: '2026-12-17T10:05:00+05:30' });
+    const wrongEp = makeWatchImpRec({ key: 'RECOVERY:ep_2:WATCH:2', channel: 'DASHBOARD', createdAt: '2026-12-17T10:05:00+05:30' });
+    await repos.notifications.claim(oldDash);
+    await repos.notifications.claim(oldTg);
+    await repos.notifications.claim(malformed);
+    await repos.notifications.claim(wrongEp);
+
+    await repos.notifications.claim({
+      journeyId: 'j_b72a',
+      level: 'CRITICAL',
+      episode: 'ep_1',
+      notificationKey: 'ESCALATION:ep_1:CRITICAL:2',
+      schemaVersion: 2,
+      alertKind: 'ESCALATION',
+      status: 'SENT',
+      channel: 'DASHBOARD',
+      messageText: 'crit2',
+      createdAt: '2026-12-17T10:03:00+05:30',
+      sentAt: '2026-12-17T10:03:01+05:30',
+      retryCount: 0,
+    });
+
+    const summary = await runOutboxOnce({ repos, nowIso: () => '2026-12-17T10:06:00+05:30' });
+    expect(summary.sentCount).toBe(0);
+    expect(summary.suppressedCount).toBe(4);
+    expect(
+      hasChannelActionableWarningInCycle({
+        notifications: await repos.notifications.listByJourney('j_b72a'),
+        channel: 'DASHBOARD',
+        episode: 'ep_1',
+        forItem: oldDash,
+      })
+    ).toBe(false);
+
+    // Legacy AlertState without improvementSeq/lastImprovementAt still accepts valid WATCH:1 while rejecting malformed keys
+    const legacyJourney = makeB72aJourney({
+      alertState: {
+        confirmedLevel: 'WATCH',
+        pendingCount: 0,
+        lastFreshKey: 'k_leg',
+        episodeId: 'ep_1',
+        episodeSeq: 1,
+        episodeActive: true,
+        reminders: 0,
+      },
+    });
+    expect(evaluateSuppressionReason({ record: oldDash, journey: legacyJourney, ack: null })).toBeUndefined();
+    expect(evaluateSuppressionReason({ record: malformed, journey: legacyJourney, ack: null })).toBe(
+      'SUPPRESSED_BY_SUPERSEDED_IMPROVEMENT'
+    );
+  });
+
+  it('B7.2A (2): keeps current WATCH improvement (WATCH:2) eligible while suppressing obsolete WATCH:1 in the same episode', async () => {
+    const repos = createInMemoryRepos();
+    const journey = makeB72aJourney();
+    await repos.journeys.create(journey);
+
+    for (const rec of [
+      {
+        journeyId: 'j_b72a',
+        level: 'CRITICAL' as const,
+        episode: 'ep_1',
+        notificationKey: 'ESCALATION:ep_1:CRITICAL:1',
+        schemaVersion: 2 as const,
+        alertKind: 'ESCALATION' as const,
+        status: 'SENT' as const,
+        channel: 'DASHBOARD' as const,
+        messageText: 'crit1',
+        createdAt: '2026-12-17T10:00:00+05:30',
+        sentAt: '2026-12-17T10:00:01+05:30',
+        retryCount: 0,
+      },
+      makeWatchImpRec({ seq: 1, channel: 'DASHBOARD', createdAt: '2026-12-17T10:02:00+05:30' }),
+      {
+        journeyId: 'j_b72a',
+        level: 'CRITICAL' as const,
+        episode: 'ep_1',
+        notificationKey: 'ESCALATION:ep_1:CRITICAL:2',
+        schemaVersion: 2 as const,
+        alertKind: 'ESCALATION' as const,
+        status: 'SENT' as const,
+        channel: 'DASHBOARD' as const,
+        messageText: 'crit2',
+        createdAt: '2026-12-17T10:03:00+05:30',
+        sentAt: '2026-12-17T10:03:01+05:30',
+        retryCount: 0,
+      },
+      makeWatchImpRec({ seq: 2, channel: 'DASHBOARD', createdAt: '2026-12-17T10:05:00+05:30' }),
+    ]) {
+      await repos.notifications.claim(rec);
+    }
+
+    const res = await runOutboxOnce({ repos, nowIso: () => '2026-12-17T10:06:00+05:30' });
+    expect(res.sentCount).toBe(1);
+    expect(res.suppressedCount).toBe(1);
+
+    const dash = await repos.notifications.listDashboardNotifications('j_b72a');
+    expect(dash.items.map((d) => d.notificationKey)).toEqual([
+      'RECOVERY:ep_1:WATCH:2',
+    ]);
+    const all = await repos.notifications.listByJourney('j_b72a');
+    expect(all.find((n) => n.notificationKey === 'RECOVERY:ep_1:WATCH:1')?.suppressedReason).toBe(
+      'SUPPRESSED_BY_SUPERSEDED_IMPROVEMENT'
+    );
+  });
+
+  it('B7.2A (3): suppresses pending WATCH improvement when latest evaluation already deteriorated to AT_RISK while confirmedLevel is still WATCH', async () => {
+    const repos = createInMemoryRepos();
+    const journey = makeB72aJourney({
+      nextCheckAt: '2026-12-17T10:03:00+05:30',
+      alertState: {
+        confirmedLevel: 'WATCH',
+        pendingCount: 0,
+        pendingAtRiskCount: 1,
+        lastFreshKey: 'k2',
+        episodeId: 'ep_1',
+        episodeSeq: 1,
+        episodeActive: true,
+        escalationSeq: 1,
+        actionableWarningSeq: 1,
+        improvementSeq: 1,
+        lastImprovementActionableSeq: 1,
+        lastImprovementEscalationSeq: 1,
+        lastImprovementAt: '2026-12-17T10:02:00+05:30',
+        reminders: 0,
+      },
+      lastRisk: {
+        level: 'AT_RISK',
+        reasons: ['AT_RISK_MARGIN_TIGHT'],
+        dataLabel: 'SIMULATED',
+        evaluatedAt: '2026-12-17T10:04:00+05:30',
+        stale: false,
+      },
+    });
+    await repos.journeys.create(journey);
+    await repos.notifications.claim({
+      journeyId: 'j_b72a',
+      level: 'CRITICAL',
+      episode: 'ep_1',
+      notificationKey: 'ESCALATION:ep_1:CRITICAL:1',
+      schemaVersion: 2,
+      alertKind: 'ESCALATION',
+      status: 'SENT',
+      channel: 'DASHBOARD',
+      messageText: 'crit',
+      createdAt: '2026-12-17T10:00:00+05:30',
+      sentAt: '2026-12-17T10:00:01+05:30',
+      retryCount: 0,
+    });
+    await repos.notifications.claim(makeWatchImpRec({ seq: 1, channel: 'DASHBOARD', createdAt: '2026-12-17T10:02:00+05:30' }));
+
+    const ob = await runOutboxOnce({ repos, nowIso: () => '2026-12-17T10:05:00+05:30' });
+    expect(ob.sentCount).toBe(0);
+    expect(ob.suppressedCount).toBe(1);
+    const items = await repos.notifications.listByJourney('j_b72a');
+    expect(items.find((n) => n.notificationKey === 'RECOVERY:ep_1:WATCH:1')?.suppressedReason).toBe(
+      'SUPPRESSED_BY_LATEST_RISK_DETERIORATION'
+    );
+  });
+
+  it('B7.2A (4): suppresses pending WATCH improvement when latest evaluation is CRITICAL', async () => {
+    const journey = makeB72aJourney({
+      lastRisk: {
+        level: 'CRITICAL',
+        reasons: ['CRITICAL_MARGIN_NEGATIVE'],
+        dataLabel: 'SIMULATED',
+        evaluatedAt: '2026-12-17T10:06:00+05:30',
+        stale: false,
+      },
+    });
+    const rec = makeWatchImpRec({ seq: 2, createdAt: '2026-12-17T10:05:00+05:30' });
+    expect(evaluateSuppressionReason({ record: rec, journey, ack: null })).toBe(
+      'SUPPRESSED_BY_LATEST_RISK_DETERIORATION'
+    );
+  });
+
+  it('B7.2A (5): suppresses pending WATCH improvement on UNKNOWN, stale evaluation, missing lastRisk, or observed connecting departure', async () => {
+    const rec = makeWatchImpRec({ seq: 2, createdAt: '2026-12-17T10:05:00+05:30' });
+    const base = makeB72aJourney();
+
+    expect(
+      evaluateSuppressionReason({
+        record: rec,
+        journey: { ...base, lastRisk: { ...base.lastRisk!, level: 'UNKNOWN', stale: true } },
+        ack: null,
+      })
+    ).toBe('SUPPRESSED_WHILE_UNKNOWN');
+
+    expect(
+      evaluateSuppressionReason({
+        record: rec,
+        journey: { ...base, lastRisk: { ...base.lastRisk!, level: 'WATCH', stale: true } },
+        ack: null,
+      })
+    ).toBe('SUPPRESSED_MISSING_OR_STALE_EVALUATION');
+
+    expect(
+      evaluateSuppressionReason({
+        record: rec,
+        journey: { ...base, lastRisk: undefined },
+        ack: null,
+      })
+    ).toBe('SUPPRESSED_MISSING_OR_STALE_EVALUATION');
+
+    expect(
+      evaluateSuppressionReason({
+        record: rec,
+        journey: {
+          ...base,
+          lastRisk: {
+            ...base.lastRisk!,
+            level: 'WATCH',
+            transferState: 'CONNECTING_DEPARTED',
+            etdB: { at: '2026-12-17T10:05:30+05:30', provenance: 'observed' },
+          },
+        },
+        ack: null,
+      })
+    ).toBe('SUPPRESSED_BY_CONNECTING_DEPARTED');
+  });
+
+  it('B7.2A (6): enforces Dashboard and Telegram channel isolation across cycles and simultaneous timestamps', async () => {
+    const repos = createInMemoryRepos();
+    const journey = makeB72aJourney();
+    await repos.journeys.create(journey);
+
+    // Cycle 1: BOTH channels received CRITICAL at 10:00 -> Improvement #1 at 10:02
+    // Cycle 2: ONLY Telegram received CRITICAL:2 (`sentAt` 10:03:01 > `10:02`); Dashboard FAILED permanently
+    for (const rec of [
+      {
+        journeyId: 'j_b72a',
+        level: 'CRITICAL' as const,
+        episode: 'ep_1',
+        notificationKey: 'ESCALATION:ep_1:CRITICAL:1',
+        schemaVersion: 2 as const,
+        alertKind: 'ESCALATION' as const,
+        status: 'SENT' as const,
+        channel: 'DASHBOARD' as const,
+        messageText: 'dash c1',
+        createdAt: '2026-12-17T10:00:00+05:30',
+        sentAt: '2026-12-17T10:00:01+05:30',
+        retryCount: 0,
+      },
+      {
+        journeyId: 'j_b72a',
+        level: 'CRITICAL' as const,
+        episode: 'ep_1',
+        notificationKey: 'TG:ESCALATION:ep_1:CRITICAL:1',
+        schemaVersion: 2 as const,
+        alertKind: 'ESCALATION' as const,
+        status: 'SENT' as const,
+        channel: 'TELEGRAM' as const,
+        messageText: 'tg c1',
+        createdAt: '2026-12-17T10:00:00+05:30',
+        sentAt: '2026-12-17T10:00:01+05:30',
+        retryCount: 0,
+      },
+      { ...makeWatchImpRec({ seq: 1, channel: 'DASHBOARD', createdAt: '2026-12-17T10:02:00+05:30' }), status: 'SENT' as const },
+      { ...makeWatchImpRec({ seq: 1, channel: 'TELEGRAM', createdAt: '2026-12-17T10:02:00+05:30' }), status: 'SENT' as const },
+      {
+        journeyId: 'j_b72a',
+        level: 'CRITICAL' as const,
+        episode: 'ep_1',
+        notificationKey: 'ESCALATION:ep_1:CRITICAL:2',
+        schemaVersion: 2 as const,
+        alertKind: 'ESCALATION' as const,
+        status: 'PERMANENT_FAILED' as const,
+        channel: 'DASHBOARD' as const,
+        messageText: 'dash c2 failed',
+        createdAt: '2026-12-17T10:02:00+05:30',
+        retryCount: 3,
+      },
+      {
+        journeyId: 'j_b72a',
+        level: 'CRITICAL' as const,
+        episode: 'ep_1',
+        notificationKey: 'TG:ESCALATION:ep_1:CRITICAL:2',
+        schemaVersion: 2 as const,
+        alertKind: 'ESCALATION' as const,
+        status: 'SENT' as const,
+        channel: 'TELEGRAM' as const,
+        messageText: 'tg c2 sent',
+        createdAt: '2026-12-17T10:02:00+05:30', // simultaneous with WATCH:1 createdAt, but delivered at 10:02:01!
+        sentAt: '2026-12-17T10:02:01+05:30',
+        retryCount: 0,
+      },
+      makeWatchImpRec({ seq: 2, channel: 'DASHBOARD', createdAt: '2026-12-17T10:05:00+05:30' }),
+      makeWatchImpRec({ seq: 2, channel: 'TELEGRAM', createdAt: '2026-12-17T10:05:00+05:30' }),
+    ]) {
+      await repos.notifications.claim(rec);
+    }
+
+    const tgSent: string[] = [];
+    const ob = await runOutboxOnce({
+      repos,
+      telegramClient: {
+        async getMe() { return { id: 1, is_bot: true, username: 'test_bot' }; },
+        async sendMessage(req) { tgSent.push(req.text); return { message_id: tgSent.length }; },
+        async getUpdates() { return []; },
+        async answerCallbackQuery() { return true; },
+        async editMessageReplyMarkup() { return true; },
+      },
+      nowIso: () => '2026-12-17T10:06:00+05:30',
+    });
+    expect(ob.sentCount).toBe(1); // Telegram WATCH:2 SENT
+    expect(ob.suppressedCount).toBe(1); // Dashboard WATCH:2 suppressed (c2 failed on Dashboard)
+    expect(tgSent).toHaveLength(1);
+    const items = await repos.notifications.listByJourney('j_b72a');
+    expect(items.find((n) => n.notificationKey === 'RECOVERY:ep_1:WATCH:2')?.suppressedReason).toBe(
+      'SUPPRESSED_IMPROVEMENT_NO_PRIOR_CHANNEL_WARNING'
+    );
+  });
+
+  it('B7.2A (7): suppresses retried WATCH improvement after transient delivery failure followed by renewed escalation', async () => {
+    const repos = createInMemoryRepos();
+    const journey = makeB72aJourney({
+      nextCheckAt: '2026-12-17T10:03:00+05:30',
+      alertState: {
+        confirmedLevel: 'WATCH',
+        pendingCount: 0,
+        lastFreshKey: 'k1',
+        episodeId: 'ep_1',
+        episodeSeq: 1,
+        episodeActive: true,
+        escalationSeq: 1,
+        actionableWarningSeq: 1,
+        improvementSeq: 1,
+        lastImprovementActionableSeq: 1,
+        lastImprovementEscalationSeq: 1,
+        lastImprovementAt: '2026-12-17T10:02:00+05:30',
+        reminders: 0,
+      },
+    });
+    await repos.journeys.create(journey);
+    await repos.notifications.claim({
+      journeyId: 'j_b72a',
+      level: 'CRITICAL',
+      episode: 'ep_1',
+      notificationKey: 'TG:ESCALATION:ep_1:CRITICAL:1',
+      schemaVersion: 2,
+      alertKind: 'ESCALATION',
+      status: 'SENT',
+      channel: 'TELEGRAM',
+      messageText: 'crit',
+      createdAt: '2026-12-17T10:00:00+05:30',
+      sentAt: '2026-12-17T10:00:01+05:30',
+      retryCount: 0,
+    });
+    await repos.notifications.claim(makeWatchImpRec({ seq: 1, channel: 'TELEGRAM', createdAt: '2026-12-17T10:02:00+05:30' }));
+
+    // Attempt 1 fails retryably on Telegram
+    let fail = true;
+    const obRetry = await runOutboxOnce({
+      repos,
+      telegramClient: {
+        async getMe() { return { id: 1, is_bot: true, username: 'test_bot' }; },
+        async sendMessage() {
+          if (fail) throw new TelegramApiError({ message: 'Temp 503', statusCode: 503, retryable: true });
+          return { message_id: 99 };
+        },
+        async getUpdates() { return []; },
+        async answerCallbackQuery() { return true; },
+        async editMessageReplyMarkup() { return true; },
+      },
+      nowIso: () => '2026-12-17T10:02:05+05:30',
+    });
+    expect(obRetry.failedRetryableCount).toBe(1);
+
+    // Meanwhile journey re-escalates to CRITICAL before retry backoff expires
+    fail = false;
+    const lease = (await repos.journeys.claimLease('j_b72a', 'w2', '2026-12-17T10:03:00+05:30', '2026-12-17T10:04:00+05:30'))!;
+    await repos.journeys.updateAfterEvaluation('j_b72a', {
+      leaseToken: lease,
+      nowIso: '2026-12-17T10:03:00+05:30',
+      alertState: { ...journey.alertState, confirmedLevel: 'CRITICAL', escalationSeq: 2 },
+      lastRisk: { level: 'CRITICAL', reasons: ['CRITICAL_MARGIN_NEGATIVE'], dataLabel: 'SIMULATED', evaluatedAt: '2026-12-17T10:03:00+05:30', stale: false },
+      nextCheckAt: '2026-12-17T10:05:00+05:30',
+      updatedAt: '2026-12-17T10:03:00+05:30',
+    });
+
+    const obAfterEsc = await runOutboxOnce({
+      repos,
+      telegramClient: {
+        async getMe() { return { id: 1, is_bot: true, username: 'test_bot' }; },
+        async sendMessage() { throw new Error('Should not send superseded retry'); },
+        async getUpdates() { return []; },
+        async answerCallbackQuery() { return true; },
+        async editMessageReplyMarkup() { return true; },
+      },
+      nowIso: () => '2026-12-17T10:04:00+05:30',
+    });
+    expect(obAfterEsc.sentCount).toBe(0);
+    expect(obAfterEsc.suppressedCount).toBe(1);
+    const items = await repos.notifications.listByJourney('j_b72a');
+    expect(items.find((n) => n.notificationKey === 'TG:RECOVERY:ep_1:WATCH:1')?.suppressedReason).toBe(
+      'SUPPRESSED_BY_RENEWED_ESCALATION'
+    );
+  });
+
+  it('B7.2A (8): preserves cycle suppression and eligibility across repository restart with serialized JSON Journey state', async () => {
+    const rawJourney = JSON.parse(JSON.stringify(makeB72aJourney())) as Journey;
+    const reposAfterRestart = createInMemoryRepos();
+    await reposAfterRestart.journeys.create(rawJourney);
+
+    for (const rec of [
+      JSON.parse(JSON.stringify({
+        journeyId: 'j_b72a',
+        level: 'CRITICAL',
+        episode: 'ep_1',
+        notificationKey: 'ESCALATION:ep_1:CRITICAL:1',
+        schemaVersion: 2,
+        alertKind: 'ESCALATION',
+        status: 'SENT',
+        channel: 'DASHBOARD',
+        messageText: 'c1',
+        createdAt: '2026-12-17T10:00:00+05:30',
+        sentAt: '2026-12-17T10:00:01+05:30',
+        retryCount: 0,
+      })) as NotificationRecord,
+      JSON.parse(JSON.stringify(makeWatchImpRec({ seq: 1, createdAt: '2026-12-17T10:02:00+05:30' }))) as NotificationRecord,
+      JSON.parse(JSON.stringify({
+        journeyId: 'j_b72a',
+        level: 'CRITICAL',
+        episode: 'ep_1',
+        notificationKey: 'ESCALATION:ep_1:CRITICAL:2',
+        schemaVersion: 2,
+        alertKind: 'ESCALATION',
+        status: 'SENT',
+        channel: 'DASHBOARD',
+        messageText: 'c2',
+        createdAt: '2026-12-17T10:03:00+05:30',
+        sentAt: '2026-12-17T10:03:01+05:30',
+        retryCount: 0,
+      })) as NotificationRecord,
+      JSON.parse(JSON.stringify(makeWatchImpRec({ seq: 2, createdAt: '2026-12-17T10:05:00+05:30' }))) as NotificationRecord,
+    ]) {
+      await reposAfterRestart.notifications.claim(rec);
+    }
+
+    const res = await runOutboxOnce({ repos: reposAfterRestart, nowIso: () => '2026-12-17T10:06:00+05:30' });
+    expect(res.sentCount).toBe(1);
+    expect(res.suppressedCount).toBe(1);
+    const dash = await reposAfterRestart.notifications.listDashboardNotifications('j_b72a');
+    expect(dash.items.map((d) => d.notificationKey)).toEqual(['RECOVERY:ep_1:WATCH:2']);
+  });
+
+  it('B7.2A (9): delivers existing SAFE recovery while suppressing pending WATCH:1 once SAFE closes the episode', async () => {
+    const repos = createInMemoryRepos();
+    const closedJourney = makeB72aJourney({
+      alertState: {
+        confirmedLevel: 'SAFE',
+        pendingCount: 0,
+        lastFreshKey: 'k_safe',
+        episodeId: 'ep_1',
+        episodeSeq: 1,
+        episodeActive: false,
+        escalationSeq: 0,
+        actionableWarningSeq: 0,
+        improvementSeq: 0,
+        reminders: 0,
+      },
+      lastRisk: {
+        level: 'SAFE',
+        reasons: ['SAFE_MARGIN'],
+        dataLabel: 'SIMULATED',
+        evaluatedAt: '2026-12-17T10:10:00+05:30',
+        stale: false,
+      },
+    });
+    await repos.journeys.create(closedJourney);
+    await repos.notifications.claim({
+      journeyId: 'j_b72a',
+      level: 'CRITICAL',
+      episode: 'ep_1',
+      notificationKey: 'ESCALATION:ep_1:CRITICAL:1',
+      schemaVersion: 2,
+      alertKind: 'ESCALATION',
+      status: 'SENT',
+      channel: 'DASHBOARD',
+      messageText: 'crit',
+      createdAt: '2026-12-17T10:00:00+05:30',
+      sentAt: '2026-12-17T10:00:01+05:30',
+      retryCount: 0,
+    });
+    await repos.notifications.claim(makeWatchImpRec({ seq: 1, createdAt: '2026-12-17T10:02:00+05:30' }));
+    await repos.notifications.claim({
+      journeyId: 'j_b72a',
+      level: 'SAFE',
+      episode: 'ep_1',
+      notificationKey: 'RECOVERY:ep_1:SAFE',
+      schemaVersion: 2,
+      alertKind: 'RECOVERY',
+      status: 'PENDING',
+      channel: 'DASHBOARD',
+      messageText: 'safe recovery',
+      createdAt: '2026-12-17T10:10:00+05:30',
+      nextAttemptAt: '2026-12-17T04:40:00.000Z',
+      retryCount: 0,
+      maxAttempts: 3,
+    });
+
+    const ob = await runOutboxOnce({ repos, nowIso: () => '2026-12-17T10:11:00+05:30' });
+    expect(ob.sentCount).toBe(1);
+    expect(ob.suppressedCount).toBe(1);
+    const dash = await repos.notifications.listDashboardNotifications('j_b72a');
+    expect(dash.items.map((d) => d.notificationKey)).toEqual(['RECOVERY:ep_1:SAFE']);
+  });
+
+  it('B7.2A (10): prioritizes confirmed MISSED delivery while suppressing obsolete pending WATCH improvement', async () => {
+    const repos = createInMemoryRepos();
+    const missedJourney = makeB72aJourney({
+      status: 'RESOLVED_MISSED_CONFIRMED',
+      alertState: {
+        confirmedLevel: 'MISSED',
+        pendingCount: 0,
+        lastFreshKey: 'k_missed',
+        episodeId: 'ep_1',
+        episodeSeq: 1,
+        episodeActive: true,
+        missedConfirmedNotifiedInEpisode: true,
+        improvementSeq: 1,
+        reminders: 0,
+      },
+      lastRisk: {
+        level: 'MISSED',
+        missedCertainty: 'CONFIRMED',
+        transferState: 'CONNECTING_DEPARTED',
+        reasons: ['MISSED_CONFIRMED'],
+        dataLabel: 'SIMULATED',
+        evaluatedAt: '2026-12-17T10:12:00+05:30',
+        stale: false,
+      },
+    });
+    await repos.journeys.create(missedJourney);
+    await repos.notifications.claim({
+      journeyId: 'j_b72a',
+      level: 'CRITICAL',
+      episode: 'ep_1',
+      notificationKey: 'ESCALATION:ep_1:CRITICAL:1',
+      schemaVersion: 2,
+      alertKind: 'ESCALATION',
+      status: 'SENT',
+      channel: 'DASHBOARD',
+      messageText: 'crit',
+      createdAt: '2026-12-17T10:00:00+05:30',
+      sentAt: '2026-12-17T10:00:01+05:30',
+      retryCount: 0,
+    });
+    await repos.notifications.claim(makeWatchImpRec({ seq: 1, createdAt: '2026-12-17T10:02:00+05:30' }));
+    await repos.notifications.claim({
+      journeyId: 'j_b72a',
+      level: 'MISSED',
+      episode: 'ep_1',
+      notificationKey: 'MISSED_CONFIRMED:ep_1:MISSED',
+      schemaVersion: 2,
+      alertKind: 'MISSED_CONFIRMED',
+      missedCertainty: 'CONFIRMED',
+      status: 'PENDING',
+      channel: 'DASHBOARD',
+      messageText: 'confirmed missed',
+      createdAt: '2026-12-17T10:12:00+05:30',
+      nextAttemptAt: '2026-12-17T04:42:00.000Z',
+      retryCount: 0,
+      maxAttempts: 3,
+    });
+
+    const ob = await runOutboxOnce({ repos, nowIso: () => '2026-12-17T10:13:00+05:30' });
+    expect(ob.sentCount).toBe(1);
+    expect(ob.suppressedCount).toBe(1);
+    const dash = await repos.notifications.listDashboardNotifications('j_b72a');
+    expect(dash.items.map((d) => d.notificationKey)).toEqual(['MISSED_CONFIRMED:ep_1:MISSED']);
   });
 });

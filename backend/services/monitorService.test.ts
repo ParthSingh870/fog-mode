@@ -6,6 +6,7 @@ import { createMonitorTickHandler } from '../handlers/monitorTick';
 import { InvalidMonitorTickError, resolveLogicalTick, runMonitorTick } from './monitorService';
 import { FakeSink } from './notificationSink';
 import { SimulatedProvider, SnapshotCoordinator } from './snapshotProviders';
+import type { ITelegramClient } from './telegramClient';
 import { evaluateWatchdogHealth } from './watchdogHealth';
 
 function makeJourney(id: string, nextCheckAt = '2026-12-17T16:00:00+05:30'): Journey {
@@ -670,5 +671,103 @@ describe('monitorService, budget sync, watchdog & partial batch isolation', () =
     const updatedLive = await repos.journeys.getById('j_mode_mismatch');
     expect(updatedLive?.lastRisk?.level).toBe('UNKNOWN');
     expect(updatedLive?.lastRisk?.reasons).toContain('DATA_MODE_MISMATCH');
+  });
+
+  it('B7.2: emits channel-aware WATCH improvement in runMonitorTick, persists across repo reloads, and prevents duplicate-tick re-emission', async () => {
+    const repos = createInMemoryRepos();
+    await repos.journeys.create({
+      ...makeJourney('j_imp_e2e', '2026-12-17T16:00:00+05:30'),
+      dataMode: 'SIMULATED',
+      telegramChatId: '556677',
+    });
+
+    const etaA = '2026-12-17T16:00:00+05:30';
+    let currentDepGapMin = 20; // CRITICAL
+    let stepUpdatedAt = '2026-12-17T16:05:00+05:30';
+
+    const dynamicProvider = new SimulatedProvider();
+    const setFrames = (updatedAt: string, gapMin: number) => {
+      const etdB = new Date(Date.parse(etaA) + (gapMin + 3) * 60_000).toISOString();
+      dynamicProvider.register('12367', '2026-12-17', {
+        trainNumber: '12367',
+        startDate: '2026-12-17',
+        calls: [{ stationCode: 'PNBE', arrival: { at: etaA, provenance: 'observed' } }],
+        sourceUpdatedAt: updatedAt,
+        fetchedAt: updatedAt,
+        label: 'SIMULATED',
+        source: 'simulated',
+      });
+      dynamicProvider.register('20801', '2026-12-17', {
+        trainNumber: '20801',
+        startDate: '2026-12-17',
+        calls: [{ stationCode: 'PNBE', departure: { at: etdB, provenance: 'predicted' } }],
+        sourceUpdatedAt: updatedAt,
+        fetchedAt: updatedAt,
+        label: 'SIMULATED',
+        source: 'simulated',
+      });
+    };
+
+    const coord = new SnapshotCoordinator(repos.snapshots, dynamicProvider);
+    const tgSent: string[] = [];
+    const tgFailOnce = true;
+    const tgClient: ITelegramClient = {
+      async getMe() { return { id: 1, is_bot: true, username: 'test_bot' }; },
+      async sendMessage(req) {
+        if (tgFailOnce) throw new Error('Telegram transient failure');
+        tgSent.push(req.text);
+        return { message_id: tgSent.length };
+      },
+      async getUpdates() { return []; },
+      async answerCallbackQuery() { return true; },
+      async editMessageReplyMarkup() { return true; },
+    };
+
+    // Tick 1 (16:05): CRITICAL -> Dashboard SENT, Telegram FAILS
+    setFrames(stepUpdatedAt, currentDepGapMin);
+    const tick1 = await runMonitorTick(
+      { scheduledAt: '2026-12-17T16:05:00+05:30' },
+      { repos, coordinator: coord, telegramClient: tgClient, nowIso: () => '2026-12-17T16:05:00+05:30', bypassSnapshotCache: true }
+    );
+    expect(tick1.processedCount).toBe(1);
+    expect(tick1.outboxSummary?.sentCount).toBe(1); // Dashboard SENT
+
+    // Keep Telegram failing through WATCH #1 -> WATCH #2 so Telegram NEVER received CRITICAL
+    currentDepGapMin = 40;
+    const due1 = (await repos.journeys.getById('j_imp_e2e'))!.nextCheckAt;
+    setFrames(due1, currentDepGapMin);
+    const tickWatch1 = await runMonitorTick(
+      { scheduledAt: due1 },
+      { repos, coordinator: coord, telegramClient: tgClient, nowIso: () => due1, bypassSnapshotCache: true }
+    );
+    expect(tickWatch1.processedCount).toBe(1);
+    expect(tickWatch1.intentsClaimedCount).toBe(0);
+
+    const due2 = (await repos.journeys.getById('j_imp_e2e'))!.nextCheckAt;
+    setFrames(due2, currentDepGapMin);
+    const tickWatch2 = await runMonitorTick(
+      { scheduledAt: due2 },
+      { repos, coordinator: coord, telegramClient: tgClient, nowIso: () => due2, bypassSnapshotCache: true }
+    );
+    expect(tickWatch2.processedCount).toBe(1);
+    expect(tickWatch2.intentsClaimedCount).toBe(1); // Dashboard improvement intent only (Telegram ineligible)
+
+    const dashItems = await repos.notifications.listDashboardNotifications('j_imp_e2e');
+    expect(dashItems.items.map((d) => d.notificationKey)).toEqual([
+      'ESCALATION:ep_1:CRITICAL:1',
+      'RECOVERY:ep_1:WATCH:1',
+    ]);
+    expect(dashItems.items[1]!.messageText).toContain('has improved since the earlier warning');
+    expect(tgSent).toHaveLength(0);
+
+    // Duplicate logical tick replay for due2 must skip cleanly and not emit another improvement
+    const afterImp = (await repos.journeys.getById('j_imp_e2e'))!;
+    const dupAt = afterImp.nextCheckAt;
+    const dupTick = await runMonitorTick(
+      { scheduledAt: due2 }, // exact duplicate logical tick
+      { repos, coordinator: coord, telegramClient: tgClient, nowIso: () => dupAt, bypassSnapshotCache: true }
+    );
+    expect(dupTick.skippedDuplicateOrStaleCount).toBe(1);
+    expect((await repos.notifications.listDashboardNotifications('j_imp_e2e')).items).toHaveLength(2);
   });
 });

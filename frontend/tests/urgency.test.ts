@@ -96,7 +96,8 @@ test('same-episode cooldown survives urgent re-entry', () => {
   const input = frames(stressScenario('oscillation', [[0, 0, 32], [1, 0, 45], [2, 0, 45], [3, 0, 32]]), 3);
   const result = trial(input, combined);
   assert.equal(result.trace.at(-1)!.reason, 'AT_RISK_COOLDOWN_ACTIVE');
-  assert.equal(result.events.length, 1);
+  // B7.2: one AT_RISK warning + one confirmed WATCH improvement; urgent AT_RISK re-entry inside cooldown remains suppressed
+  assert.deepEqual(result.events.map(e => [e.kind, e.level]), [['ESCALATION', 'AT_RISK'], ['RECOVERY', 'WATCH']]);
 });
 
 test('benchmark and stress stay separate, matched timing and adverse results remain visible', () => {

@@ -661,5 +661,74 @@ describe('shared/engine messages', () => {
     expect(overdueExpl.hinglish).toContain('beet chuka hai');
     expect(overdueRec.en).toContain('has passed without observed departure confirmation');
     expect(overdueRec.hinglish).toContain('beet chuka hai');
+
+    // B7.2: pre-arrival & post-arrival WATCH improvement messages (English, Hinglish, Telegram)
+    const preArrivalImpEval: RiskEvaluation = {
+      level: 'WATCH',
+      stale: false,
+      reasons: ['WATCH_BUFFER_TIGHT'],
+      dataLabel: 'LIVE',
+      transferState: 'BEFORE_ARRIVAL',
+      etaA: { at: '2026-12-17T10:20:00+05:30', provenance: 'predicted' },
+      etdB: { at: '2026-12-17T10:50:00+05:30', provenance: 'predicted' },
+      availableMinutes: 30,
+      evaluatedAt: '2026-12-17T10:00:00+05:30',
+    };
+    const preImpMsg = buildPolicyNotificationText({
+      evaluation: preArrivalImpEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'RECOVERY',
+      notifyLevel: 'WATCH',
+    });
+    expect(preImpMsg.en).toContain('has improved since the earlier warning. The transfer is still tight. Continue monitoring both trains and check platform updates.');
+    expect(preImpMsg.hinglish).toContain('pehle se behtar hua hai. Transfer abhi bhi tight hai.');
+    for (const forbidden of ['guaranteed', 'successful transfer', 'confirmed boarding', 'no further action', 'safe']) {
+      expect(preImpMsg.en.toLowerCase()).not.toContain(forbidden);
+      expect(preImpMsg.hinglish.toLowerCase()).not.toContain(forbidden);
+    }
+
+    const preImpTgEn = formatTelegramAlertText({
+      evaluation: preArrivalImpEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'RECOVERY',
+      notifyLevel: 'WATCH',
+      language: 'en',
+    });
+    expect(preImpTgEn).toContain('FOG MODE CONNECTION IMPROVED [LIVE]');
+    expect(preImpTgEn).toContain('has improved since the earlier warning');
+
+    const postArrivalImpEval: RiskEvaluation = {
+      level: 'WATCH',
+      stale: false,
+      reasons: ['TRANSFER_PROGRESS_UNKNOWN', 'WATCH_BUFFER_TIGHT'],
+      dataLabel: 'LIVE',
+      transferState: 'ARRIVED_PROGRESS_UNKNOWN',
+      etaA: { at: '2026-12-17T10:00:00+05:30', provenance: 'observed' },
+      etdB: { at: '2026-12-17T10:35:00+05:30', provenance: 'predicted' },
+      connectionGapMinutes: 35,
+      elapsedSinceArrivalMinutes: 15,
+      timeUntilDepartureMinutes: 20,
+      availableMinutes: 35,
+      evaluatedAt: '2026-12-17T10:15:00+05:30',
+    };
+    const postImpMsg = buildPolicyNotificationText({
+      evaluation: postArrivalImpEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'RECOVERY',
+      notifyLevel: 'WATCH',
+    });
+    expect(postImpMsg.en).toContain('20 min remain');
+    expect(postImpMsg.en).toContain('transfer progress is unconfirmed');
+    expect(postImpMsg.hinglish).toContain('20 min bache hain');
+    expect(postImpMsg.hinglish).toContain('transfer progress confirm nahi hai');
   });
 });

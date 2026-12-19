@@ -86,7 +86,8 @@ test('same-episode re-escalation inside cooldown is not a second warning', () =>
   const frames = replay({ ...get('infeasible').scenario, observations }, luggage, { now: () => at('16:56') });
   const actual = policyTrace(frames);
   assert.equal(actual.trace.at(-1)!.reason, 'AT_RISK_COOLDOWN_ACTIVE');
-  assert.equal(actual.events.length, 1);
+  // B7.2: emits one actionable AT_RISK warning followed by one confirmed WATCH improvement; cooldown suppresses repeat AT_RISK warning
+  assert.deepEqual(actual.events.map(e => [e.kind, e.level]), [['ESCALATION', 'AT_RISK'], ['RECOVERY', 'WATCH']]);
 });
 
 test('estimated miss stays active, confirmed chronology closes even after ACK', () => {

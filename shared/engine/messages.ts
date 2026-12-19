@@ -337,11 +337,56 @@ export function buildExplanation(ctx: ExplanationContext): TemplatedExplanation 
  * Never presents MISSED_ESTIMATED as confirmed and never claims the passenger boarded on recovery.
  */
 export function buildPolicyNotificationText(
-  ctx: ExplanationContext & { alertKind: AlertKind; reminderNumber?: number }
+  ctx: ExplanationContext & {
+    alertKind: AlertKind;
+    notifyLevel?: RiskLevel;
+    reminderNumber?: number;
+  }
 ): TemplatedExplanation {
   const { evaluation: ev, trainANumber, trainBNumber, interchangeStation, alertKind } = ctx;
 
   if (alertKind === 'RECOVERY') {
+    if (ctx.notifyLevel === 'WATCH' || ev.level === 'WATCH') {
+      if (ev.transferState === 'ARRIVED_PROGRESS_UNKNOWN') {
+        const depHm = formatIstHm(ev.etdB?.at);
+        if (ev.timeUntilDepartureMinutes !== undefined) {
+          const remMins = ev.timeUntilDepartureMinutes;
+          const remText = formatMinutesAndSeconds(remMins);
+          if (remMins === 0) {
+            return {
+              en: `[${ev.dataLabel}] Update at ${interchangeStation}: ${trainBNumber} departure is due now (${depHm} IST) and remains unconfirmed. Transfer progress is not confirmed — check your platform immediately and look for alternatives.`,
+              hinglish: `[${ev.dataLabel}] ${interchangeStation} par update: ${trainBNumber} ka departure abhi (${depHm} IST) due hai aur abhi confirm nahi hua hai. Transfer progress confirm nahi hai — turant platform check karein aur alternatives dekhein.`,
+            };
+          }
+          if (remMins < 0) {
+            return {
+              en: `[${ev.dataLabel}] Update at ${interchangeStation}: ${trainBNumber} expected departure (${depHm} IST) has passed without observed departure confirmation. Transfer progress is not confirmed — check your platform immediately and look for alternatives.`,
+              hinglish: `[${ev.dataLabel}] ${interchangeStation} par update: ${trainBNumber} ka expected departure (${depHm} IST) bina departure confirmation ke beet chuka hai. Transfer progress confirm nahi hai — turant platform check karein aur alternatives dekhein.`,
+            };
+          }
+          if (remMins < 30) {
+            return {
+              en: `[${ev.dataLabel}] Update at ${interchangeStation}: your connection between ${trainANumber} and ${trainBNumber} has improved since the earlier warning, while only ${remText} remain before expected ${depHm} IST departure and transfer progress is unconfirmed. Check your platform immediately and proceed promptly.`,
+              hinglish: `[${ev.dataLabel}] ${interchangeStation} par update: pichle warning ke baad ${trainANumber} aur ${trainBNumber} ka connection pehle se behtar hua hai, lekin ${depHm} IST expected departure mein sirf ${remText} bache hain aur transfer progress confirm nahi hai. Turant platform check karein aur jaldi niklein.`,
+            };
+          }
+          return {
+            en: `[${ev.dataLabel}] Update at ${interchangeStation}: your connection between ${trainANumber} and ${trainBNumber} has improved since the earlier warning (${remText} remaining until expected ${depHm} IST departure). The transfer is still tight and progress is not confirmed — continue monitoring both trains and check platform updates.`,
+            hinglish: `[${ev.dataLabel}] ${interchangeStation} par update: pichle warning ke baad ${trainANumber} aur ${trainBNumber} ka connection pehle se behtar hua hai (${depHm} IST expected departure mein ${remText} bache hain). Transfer abhi bhi tight hai aur progress confirm nahi hai — dono trains aur platform updates par nazar rakhein.`,
+          };
+        }
+        return {
+          en: `[${ev.dataLabel}] Update at ${interchangeStation}: your connection between ${trainANumber} and ${trainBNumber} has improved since the earlier warning, while physical transfer progress remains unconfirmed. The transfer is still tight — continue monitoring both trains and check platform updates.`,
+          hinglish: `[${ev.dataLabel}] ${interchangeStation} par update: pichle warning ke baad ${trainANumber} aur ${trainBNumber} ka connection pehle se behtar hua hai, lekin transfer progress confirm nahi hai. Transfer abhi bhi tight hai — dono trains aur platform updates par nazar rakhein.`,
+        };
+      }
+
+      return {
+        en: `[${ev.dataLabel}] Your connection between ${trainANumber} and ${trainBNumber} at ${interchangeStation} has improved since the earlier warning. The transfer is still tight. Continue monitoring both trains and check platform updates.`,
+        hinglish: `[${ev.dataLabel}] ${interchangeStation} par ${trainANumber} aur ${trainBNumber} ka connection pichle warning ke baad pehle se behtar hua hai. Transfer abhi bhi tight hai. Dono trains aur platform updates par nazar rakhein.`,
+      };
+    }
+
     if (ev.transferState === 'ARRIVED_PROGRESS_UNKNOWN') {
       const depHm = formatIstHm(ev.etdB?.at);
       if (ev.timeUntilDepartureMinutes !== undefined) {
@@ -470,6 +515,7 @@ function formatFreshnessSummary(ev: RiskEvaluation, lang: 'en' | 'hinglish'): st
 export function formatTelegramAlertText(
   ctx: ExplanationContext & {
     alertKind: AlertKind;
+    notifyLevel?: RiskLevel;
     language?: 'en' | 'hinglish';
     reminderNumber?: number;
   }
@@ -549,11 +595,13 @@ export function formatTelegramAlertText(
       : ev.level;
 
   const header =
-    ctx.alertKind === 'RECOVERY'
-      ? `FOG MODE RECOVERY [${ev.dataLabel}]`
-      : ctx.alertKind === 'REMINDER'
-        ? `FOG MODE REMINDER #${ctx.reminderNumber ?? 1} [${ev.dataLabel}]`
-        : `FOG MODE ALERT: ${riskBadge} [${ev.dataLabel}]`;
+    ctx.alertKind === 'RECOVERY' && (ctx.notifyLevel === 'WATCH' || ev.level === 'WATCH')
+      ? `FOG MODE CONNECTION IMPROVED [${ev.dataLabel}]`
+      : ctx.alertKind === 'RECOVERY'
+        ? `FOG MODE RECOVERY [${ev.dataLabel}]`
+        : ctx.alertKind === 'REMINDER'
+          ? `FOG MODE REMINDER #${ctx.reminderNumber ?? 1} [${ev.dataLabel}]`
+          : `FOG MODE ALERT: ${riskBadge} [${ev.dataLabel}]`;
 
   const freshness = formatFreshnessSummary(ev, lang);
 

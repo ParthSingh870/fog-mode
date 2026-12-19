@@ -43,13 +43,18 @@ export function trial(frames: AssessmentFrame[], variant: Variant, ack?: AckReco
     if (seen.has(now)) continue;
     seen.add(now);
     const sent = receipt && state.episodeActive ? events.filter(e => e.episode === state.episodeId) : [];
+    const lastWatchImp = sent.filter(e => e.kind === 'RECOVERY' && e.level === 'WATCH').at(-1);
+    const sentInCycle = lastWatchImp ? sent.slice(sent.lastIndexOf(lastWatchImp) + 1) : sent;
     const criticalDeliveredAt = sent.find(e => e.kind === 'ESCALATION' && e.level === 'CRITICAL')?.at;
     const input: DecideInput = {
       previousState: state, evaluation: ev, now: at, journeyCreatedAt: frames[0]!.at,
       journeyStatus: 'ACTIVE', scheduledArrivalA: ev.scheduledArrivalA,
       interchangeTargetIso: ev.etaA?.at ?? ev.scheduledArrivalA,
       ack: ack && Date.parse(ack.ackedAt) <= now ? ack : null,
-      hasDeliveredAlertInEpisode: sent.some(e => e.kind !== 'UNKNOWN_NOTICE'), criticalDeliveredAt,
+      hasDeliveredAlertInEpisode: sent.some(e => e.kind !== 'UNKNOWN_NOTICE'),
+      hasDeliveredActionableAlertInEpisode: sentInCycle.some(e =>
+        (e.kind === 'ESCALATION' || e.kind === 'REMINDER') && (e.level === 'CRITICAL' || e.level === 'AT_RISK')),
+      criticalDeliveredAt,
     };
     const standard = decide(input);
     let decision = standard;

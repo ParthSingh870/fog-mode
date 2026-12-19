@@ -307,7 +307,7 @@ describe('shared/engine decide() (Phase 4A pure alert policy)', () => {
     expect(crit.episodeKey).toBe('ep_1');
   });
 
-  it('requires 2 fresh evaluations for AT_RISK -> WATCH step-down without sending recovery notice', () => {
+  it('B7.2: emits one confirmed improvement notification on CRITICAL/AT_RISK -> WATCH -> WATCH while keeping CRITICAL -> AT_RISK silent and preserving active episode', () => {
     let state: AlertState = {
       confirmedLevel: 'CRITICAL',
       pendingCount: 0,
@@ -340,8 +340,12 @@ describe('shared/engine decide() (Phase 4A pure alert policy)', () => {
       src: '2026-12-17T16:07:00+05:30',
       hasDelivered: true,
     });
-    expect(step2.shouldNotify).toBe(false);
-    expect(step2.reason).toBe('CONFIRMED_INTERMEDIATE_STEP_DOWN_NO_NOTIFY');
+    expect(step2.shouldNotify).toBe(true);
+    expect(step2.action).toBe('NOTIFY_RECOVERY');
+    expect(step2.alertKind).toBe('RECOVERY');
+    expect(step2.notifyLevel).toBe('WATCH');
+    expect(step2.notificationKey).toBe('RECOVERY:ep_1:WATCH:1');
+    expect(step2.reason).toBe('CONFIRMED_IMPROVEMENT_TO_WATCH');
     expect(step2.nextState.confirmedLevel).toBe('WATCH');
     expect(step2.nextState.episodeActive).toBe(true);
   });
@@ -2041,5 +2045,320 @@ describe('shared/engine decide() (Phase 4A pure alert policy)', () => {
     expect(missedAfterAck.shouldNotify).toBe(true);
     expect(missedAfterAck.alertKind).toBe('MISSED_CONFIRMED');
     expect(missedAfterAck.notificationKey).toBe('MISSED_CONFIRMED:ep_1:MISSED');
+  });
+
+  // =========================================================================
+  // B7.2 — CONFIRMED CONNECTION IMPROVEMENT TO WATCH REGRESSION TESTS
+  // =========================================================================
+
+  it('B7.2: covers AT_RISK -> WATCH -> WATCH, repeated/cached WATCH, ACK preservation, reminder preservation, multi-cycle keys, and restart persistence', () => {
+    const t0 = '2026-12-17T15:00:00+05:30';
+    // 1. AT_RISK -> AT_RISK confirmed warning delivered
+    let state = stepPolicy({ state: emptyAlertState(), level: 'AT_RISK', now: t0, src: t0 }).nextState;
+    const atRisk2 = stepPolicy({
+      state,
+      level: 'AT_RISK',
+      now: '2026-12-17T15:02:00+05:30',
+      src: '2026-12-17T15:02:00+05:30',
+    });
+    expect(atRisk2.shouldNotify).toBe(true);
+    expect(atRisk2.alertKind).toBe('ESCALATION');
+    expect(atRisk2.notifyLevel).toBe('AT_RISK');
+    state = atRisk2.nextState;
+
+    // 2. Cached WATCH and clock-only tick never confirm improvement
+    const cachedWatch = stepPolicy({
+      state,
+      level: 'WATCH',
+      now: '2026-12-17T15:03:00+05:30',
+      src: '2026-12-17T15:02:00+05:30', // unchanged source
+      hasDelivered: true,
+    });
+    expect(cachedWatch.shouldNotify).toBe(false);
+    expect(cachedWatch.reason).toBe('CACHED_READ_NO_RECOVERY');
+
+    // 3. Two fresh WATCH ticks -> emits improvement #1 even if AT_RISK was acknowledged
+    const ackAtRisk: AckRecord = {
+      journeyId: 'j_imp',
+      ackedAt: '2026-12-17T15:02:30+05:30',
+      updatedAt: '2026-12-17T15:02:30+05:30',
+      ackVersion: 1,
+      ackedEpisodeId: 'ep_1',
+      ackedLevel: 'AT_RISK',
+    };
+    const w1 = stepPolicy({
+      state: cachedWatch.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T15:04:00+05:30',
+      src: '2026-12-17T15:04:00+05:30',
+      ack: ackAtRisk,
+      hasDelivered: true,
+    });
+    expect(w1.shouldNotify).toBe(false);
+    expect(w1.reason).toBe('AWAITING_RECOVERY_CONFIRMATION');
+
+    const w2 = decide({
+      previousState: JSON.parse(JSON.stringify(w1.nextState)) as AlertState,
+      evaluation: makeEval({
+        level: 'WATCH',
+        now: '2026-12-17T15:06:00+05:30',
+        srcA: '2026-12-17T15:06:00+05:30',
+        srcB: '2026-12-17T15:06:00+05:30',
+      }),
+      now: '2026-12-17T15:06:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: CREATED_AT,
+      scheduledArrivalA: SCHED_A,
+      scheduledDepartureB: SCHED_B,
+      ack: ackAtRisk,
+      hasDeliveredAlertInEpisode: true,
+      hasDeliveredActionableAlertInEpisode: true,
+    });
+    expect(w2.shouldNotify).toBe(true);
+    expect(w2.alertKind).toBe('RECOVERY');
+    expect(w2.notifyLevel).toBe('WATCH');
+    expect(w2.notificationKey).toBe('RECOVERY:ep_1:WATCH:1');
+    expect(w2.reason).toBe('CONFIRMED_IMPROVEMENT_TO_WATCH');
+    expect(w2.nextState.episodeActive).toBe(true);
+
+    // 4. Subsequent steady/cached WATCH ticks never generate a second improvement message
+    const steadyWatch = stepPolicy({
+      state: w2.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T15:08:00+05:30',
+      src: '2026-12-17T15:08:00+05:30',
+      hasDelivered: true,
+    });
+    expect(steadyWatch.shouldNotify).toBe(false);
+    expect(steadyWatch.reason).toBe('STEADY_WATCH');
+
+    // 5. Genuine Cycle 2: higher escalation to CRITICAL (bypasses AT_RISK ACK), REMINDER #1, then CRITICAL -> UNKNOWN -> WATCH -> WATCH -> Improvement #2!
+    const crit2 = stepPolicy({
+      state: steadyWatch.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T15:10:00+05:30',
+      src: '2026-12-17T15:10:00+05:30',
+      ack: ackAtRisk,
+      hasDelivered: true,
+    });
+    expect(crit2.shouldNotify).toBe(true);
+    expect(crit2.notifyLevel).toBe('CRITICAL');
+    expect(crit2.notificationKey).toBe('ESCALATION:ep_1:CRITICAL:2');
+
+    const rem1 = stepPolicy({
+      state: crit2.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T15:15:00+05:30',
+      src: '2026-12-17T15:10:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: '2026-12-17T15:10:00+05:30',
+    });
+    expect(rem1.notificationKey).toBe('REMINDER:ep_1:CRITICAL:1');
+    expect(rem1.nextState.reminders).toBe(1);
+
+    // Brief UNKNOWN outage does NOT count as recovery or break actionable eligibility
+    const unkMid = stepPolicy({
+      state: rem1.nextState,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T15:17:00+05:30',
+      src: '2026-12-17T15:10:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: '2026-12-17T15:10:00+05:30',
+    });
+    expect(unkMid.nextState.confirmedLevel).toBe('CRITICAL');
+
+    const cw1 = stepPolicy({
+      state: unkMid.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T15:19:00+05:30',
+      src: '2026-12-17T15:19:00+05:30',
+      hasDelivered: true,
+      criticalDeliveredAt: '2026-12-17T15:10:00+05:30',
+    });
+    expect(cw1.shouldNotify).toBe(false);
+
+    const cw2 = decide({
+      previousState: cw1.nextState,
+      evaluation: makeEval({
+        level: 'WATCH',
+        now: '2026-12-17T15:21:00+05:30',
+        srcA: '2026-12-17T15:21:00+05:30',
+        srcB: '2026-12-17T15:21:00+05:30',
+      }),
+      now: '2026-12-17T15:21:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: CREATED_AT,
+      scheduledArrivalA: SCHED_A,
+      scheduledDepartureB: SCHED_B,
+      hasDeliveredAlertInEpisode: true,
+      hasDeliveredActionableAlertInEpisode: true,
+      criticalDeliveredAt: '2026-12-17T15:10:00+05:30',
+    });
+    expect(cw2.shouldNotify).toBe(true);
+    expect(cw2.alertKind).toBe('RECOVERY');
+    expect(cw2.notifyLevel).toBe('WATCH');
+    expect(cw2.notificationKey).toBe('RECOVERY:ep_1:WATCH:2');
+    expect(cw2.nextState.reminders).toBe(1); // Reminder counter preserved!
+    expect(cw2.nextState.episodeActive).toBe(true);
+
+    // 6. Existing SAFE recovery after WATCH improvement still emits RECOVERY:ep_1:SAFE & closes ep_1
+    const safe1 = stepPolicy({
+      state: cw2.nextState,
+      level: 'SAFE',
+      now: '2026-12-17T15:23:00+05:30',
+      src: '2026-12-17T15:23:00+05:30',
+      hasDelivered: true,
+    });
+    const safe2 = stepPolicy({
+      state: safe1.nextState,
+      level: 'SAFE',
+      now: '2026-12-17T15:25:00+05:30',
+      src: '2026-12-17T15:25:00+05:30',
+      hasDelivered: true,
+    });
+    expect(safe2.shouldNotify).toBe(true);
+    expect(safe2.alertKind).toBe('RECOVERY');
+    expect(safe2.notifyLevel).toBe('SAFE');
+    expect(safe2.notificationKey).toBe('RECOVERY:ep_1:SAFE');
+    expect(safe2.nextState.episodeActive).toBe(false);
+    expect(safe2.nextState.reminders).toBe(0);
+  });
+
+  it('B7.2: blocks improvement when no CRITICAL/AT_RISK warning was delivered (incl. WATCH-only legacy state, failed delivery, or ACK-silenced cycle) and yields to MISSED_CONFIRMED', () => {
+    // 1. Legacy AlertState with ONLY WATCH notified never emits WATCH improvement after unnotified AT_RISK ACK
+    const legacyWatchOnly: AlertState = {
+      confirmedLevel: 'AT_RISK',
+      pendingCount: 0,
+      lastFreshKey: '2026-12-17T10:30:00.000Z|2026-12-17T10:30:00.000Z',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      escalationSeq: 2,
+      lastNotifiedLevel: 'WATCH',
+      channelNotifiedInEpisode: true,
+      reminders: 0,
+    };
+    const leg1 = stepPolicy({
+      state: legacyWatchOnly,
+      level: 'WATCH',
+      now: '2026-12-17T16:05:00+05:30',
+      src: '2026-12-17T16:05:00+05:30',
+      hasDelivered: true,
+    });
+    const leg2 = stepPolicy({
+      state: leg1.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T16:07:00+05:30',
+      src: '2026-12-17T16:07:00+05:30',
+      hasDelivered: true,
+    });
+    expect(leg2.shouldNotify).toBe(false);
+    expect(leg2.reason).toBe('CONFIRMED_IMPROVEMENT_TO_WATCH_NO_ELIGIBLE_WARNING');
+    expect(leg2.nextState.confirmedLevel).toBe('WATCH');
+
+    // 2. Legacy AlertState with CRITICAL notified (`lastNotifiedLevel: 'CRITICAL'`) emits once, never twice
+    const legacyCrit: AlertState = {
+      ...legacyWatchOnly,
+      confirmedLevel: 'CRITICAL',
+      lastNotifiedLevel: 'CRITICAL',
+    };
+    const lc1 = stepPolicy({
+      state: legacyCrit,
+      level: 'WATCH',
+      now: '2026-12-17T16:10:00+05:30',
+      src: '2026-12-17T16:10:00+05:30',
+      hasDelivered: true,
+    });
+    const lc2 = stepPolicy({
+      state: lc1.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T16:12:00+05:30',
+      src: '2026-12-17T16:12:00+05:30',
+      hasDelivered: true,
+    });
+    expect(lc2.shouldNotify).toBe(true);
+    expect(lc2.notificationKey).toBe('RECOVERY:ep_1:WATCH:1');
+
+    // 3. Re-escalation silenced by ACK -> step back down to WATCH must NOT emit Cycle 2 improvement
+    const critAck: AckRecord = {
+      journeyId: 'j_leg',
+      ackedAt: '2026-12-17T16:13:00+05:30',
+      updatedAt: '2026-12-17T16:13:00+05:30',
+      ackVersion: 1,
+      ackedEpisodeId: 'ep_1',
+      ackedLevel: 'CRITICAL',
+    };
+    const ackedCrit = stepPolicy({
+      state: lc2.nextState,
+      level: 'CRITICAL',
+      now: '2026-12-17T16:14:00+05:30',
+      src: '2026-12-17T16:14:00+05:30',
+      ack: critAck,
+      hasDelivered: true,
+    });
+    expect(ackedCrit.shouldNotify).toBe(false);
+    expect(ackedCrit.reason).toBe('CRITICAL_SUPPRESSED_BY_ACK');
+
+    const backToWatch1 = stepPolicy({
+      state: ackedCrit.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T16:16:00+05:30',
+      src: '2026-12-17T16:16:00+05:30',
+      ack: critAck,
+      hasDelivered: true,
+    });
+    const backToWatch2 = stepPolicy({
+      state: backToWatch1.nextState,
+      level: 'WATCH',
+      now: '2026-12-17T16:18:00+05:30',
+      src: '2026-12-17T16:18:00+05:30',
+      ack: critAck,
+      hasDelivered: true,
+    });
+    expect(backToWatch2.shouldNotify).toBe(false);
+    expect(backToWatch2.reason).toBe('CONFIRMED_IMPROVEMENT_TO_WATCH_NO_ELIGIBLE_WARNING');
+
+    // 4. Undelivered original warning (`hasDeliveredActionableAlertInEpisode: false`) blocks improvement
+    const undeliveredCrit = stepPolicy({
+      state: emptyAlertState(),
+      level: 'CRITICAL',
+      now: '2026-12-17T16:20:00+05:30',
+      src: '2026-12-17T16:20:00+05:30',
+    });
+    const u1 = decide({
+      previousState: undeliveredCrit.nextState,
+      evaluation: makeEval({ level: 'WATCH', now: '2026-12-17T16:22:00+05:30', srcA: '2026-12-17T16:22:00+05:30', srcB: '2026-12-17T16:22:00+05:30' }),
+      now: '2026-12-17T16:22:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: CREATED_AT,
+      scheduledArrivalA: SCHED_A,
+      scheduledDepartureB: SCHED_B,
+      hasDeliveredActionableAlertInEpisode: false,
+    });
+    const u2 = decide({
+      previousState: u1.nextState,
+      evaluation: makeEval({ level: 'WATCH', now: '2026-12-17T16:24:00+05:30', srcA: '2026-12-17T16:24:00+05:30', srcB: '2026-12-17T16:24:00+05:30' }),
+      now: '2026-12-17T16:24:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: CREATED_AT,
+      scheduledArrivalA: SCHED_A,
+      scheduledDepartureB: SCHED_B,
+      hasDeliveredActionableAlertInEpisode: false,
+    });
+    expect(u2.shouldNotify).toBe(false);
+    expect(u2.reason).toBe('CONFIRMED_IMPROVEMENT_TO_WATCH_NO_ELIGIBLE_WARNING');
+
+    // 5. Confirmed MISSED always overrides recovery/improvement immediately
+    const missedAfterImp = stepPolicy({
+      state: lc2.nextState,
+      level: 'MISSED',
+      missedCertainty: 'CONFIRMED',
+      now: '2026-12-17T17:40:00+05:30',
+      src: '2026-12-17T17:40:00+05:30',
+      ack: critAck,
+    });
+    expect(missedAfterImp.shouldNotify).toBe(true);
+    expect(missedAfterImp.alertKind).toBe('MISSED_CONFIRMED');
   });
 });
