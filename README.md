@@ -203,22 +203,22 @@ The local proof uses temporary resources and simulated data (`12367 -> 20801 @ P
 
 ## 12. Testing & Verification
 
-Directly re-verified on branch `backend-b7` (`14ac036`), plus previously recorded Docker, host-browser/junction, and private runs from the unchanged `14ac036` / `d56f02c` baseline:
+Run the following reproducible verification commands from the repository root (`fog-mode/`):
 
-| Suite / Command | Recorded Result | Verification Timing / Environment Notes |
-|---|---|---|
-| `npm run typecheck` | **PASS** | **Fresh on `14ac036`:** root `tsc --noEmit` |
-| `npm test` | **365 passed, 1 skipped** (`34` files) | **Fresh on `14ac036`:** offline unit suite; `1` Windows `EPERM` symlink test skipped in `privateSamplePath.test.ts` |
-| `npm --prefix frontend run typecheck` | **PASS** | **Fresh on `14ac036`:** frontend `tsc --noEmit` |
-| `npm --prefix frontend test` | **99 passed** (prior host run) | **Recorded pre-audit (`d56f02c`):** includes the `36` backtesting cases below; unprivileged sandboxed Windows shells hit `EPERM` on `historical.test.ts:118` symlink/junction check |
-| `npm run test:backtest` | **36 passed** (subset of `99` frontend tests) | **Recorded pre-audit (`d56f02c`):** runs `frontend/tests/{backtest,policy-backtest,urgency,historical,stations}.test.ts` (never double-counted on top of `99`) |
-| `npm run test:private` | **6 passed** (prior run) | **Recorded pre-commit (`14ac036`):** gitignored private fixture normalisation, hero & alternatives checks |
-| `npm run test:ddb` | **23 passed** (prior run) | **Recorded pre-commit (`14ac036`):** DynamoDB Local integration (`dynamoRepo.ddb.test.ts` + `outbox.ddb.test.ts`) |
-| `npm run test:localstack` | **5 passed** (prior run) | **Recorded (`d56f02c`):** LocalStack + DDB integration (`localstack.e2e.test.ts` + `awsProof.localstack.test.ts`) |
-| `npm run build:lambdas`, `frontend run build`, `sam validate --lint` | **PASS** (prior runs) | **Recorded pre-commit:** `dist/lambdas/{api,monitorTick}.js`, `frontend/dist/`, and SAM template lint |
-| `npm audit` & `npm --prefix frontend audit` | **0 vulnerabilities** (prior run) | **Recorded (`d56f02c`)** |
-
-*(Unique automated test count across suites without double-counting `36` backtest cases inside `99` frontend tests: `365` root offline + `6` private + `23` DynamoDB + `5` LocalStack + `99` frontend = **`498` unique passed** across latest recorded suite runs, with **`1`** Windows backend symlink test skipped.)*
+| Suite / Command | Scope & Environment Notes |
+|---|---|
+| `npm run typecheck` | Root TypeScript check (`tsc --noEmit`) |
+| `npm test` | Offline backend & shared engine unit/service suite (`1` Windows `EPERM` symlink test in `privateSamplePath.test.ts` skips in non-elevated shells without Developer Mode) |
+| `npm --prefix frontend run typecheck` | Frontend TypeScript check (`tsc --noEmit`) |
+| `npm --prefix frontend test` | Frontend & backtest suites (unprivileged Windows shells hit `EPERM` on `historical.test.ts` symlink/junction check without Developer Mode) |
+| `npm run test:backtest` | Runs `frontend/tests/{backtest,policy-backtest,urgency,historical,stations}.test.ts` (subset of `npm --prefix frontend test`) |
+| `npm run test:private` | Private fixture normalisation, hero & alternatives checks (requires gitignored `backend/samples/private/` fixtures) |
+| `npm run test:ddb` | DynamoDB Local integration (`dynamoRepo.ddb.test.ts`, `outbox.ddb.test.ts`; requires Docker DynamoDB Local on `127.0.0.1:8000`) |
+| `npm run test:localstack` | LocalStack + DynamoDB integration (`localstack.e2e.test.ts`, `awsProof.localstack.test.ts`; requires Docker DynamoDB Local on `127.0.0.1:8000` + LocalStack on `127.0.0.1:4566`) |
+| `npm run build:lambdas` | Bundles `dist/lambdas/{api,monitorTick}.js` |
+| `npm --prefix frontend run build` | Builds production SPA assets in `frontend/dist/` |
+| `sam validate --lint --region us-east-1` | Validates `template.yaml` with AWS SAM CLI |
+| `npm audit` & `npm --prefix frontend audit` | Dependency vulnerability checks |
 
 ---
 
@@ -288,7 +288,7 @@ fog-mode/
 
 ## 19. AI-Assisted Development Disclosure
 
-AI coding assistants (**Gemini via Antigravity**, **Claude**, and **ChatGPT**) were used during planning, implementation drafting, independent code review, and documentation verification. The risk and notification rules run in TypeScript without an LLM at runtime. See section 12 for recorded test results.
+AI coding assistants (**Gemini via Antigravity**, **Claude**, **ChatGPT**, and **OpenAI Codex**) were used during planning, implementation drafting, independent code review, and documentation verification. The risk and notification rules run in TypeScript without an LLM at runtime. See section 12 for reproducible verification commands.
 
 ---
 
