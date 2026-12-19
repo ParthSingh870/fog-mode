@@ -475,9 +475,15 @@ function evaluateCore(input: EvaluateInput): RiskEvaluation {
   let level: RiskLevel = gapLevel;
 
   if (transferState === 'ARRIVED_PROGRESS_UNKNOWN') {
-    if (mode === 'live' && timeUntilDepartureMinutes < 0) {
-      // Unconfirmed predicted/derived departure has already passed without observed departure
-      level = 'CRITICAL';
+    // Passing an estimate alone cannot establish a missed transfer.
+    // Keep an independently tight or negative buffered margin actionable.
+    if (
+      timeUntilDepartureMinutes < 0 &&
+      !bObservedDeparted &&
+      (gapLevel === 'SAFE' || gapLevel === 'WATCH')
+    ) {
+      level = 'UNKNOWN';
+      reasons.push('DEPARTURE_DUE_UNCONFIRMED');
     }
     reasons.push('TRANSFER_PROGRESS_UNKNOWN');
   } else if (transferState === 'TRANSFER_CONFIRMED') {

@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { DataLabel, Provenance, StationCall, TrainSnapshot } from '../types';
 import { evaluate, evaluateNaiveAOnly } from './evaluate';
+import { decide } from './policy';
+import { buildExplanation, buildPolicyNotificationText, formatTelegramAlertText } from './messages';
+import type { AlertState } from '../types';
 
 function makeSnapshot(params: {
   trainNumber: string;
@@ -1030,7 +1033,7 @@ describe('shared/engine evaluate()', () => {
       sourceUpdatedAt: '2026-12-17T18:27:00+05:30',
     });
 
-    // 2 min past predicted departure (within staleThreshold) -> CRITICAL, never MISSED
+    // 2 min past predicted departure (within staleThreshold) -> UNKNOWN, never MISSED
     const justPast = evaluate({
       trainA,
       trainB,
@@ -1039,7 +1042,8 @@ describe('shared/engine evaluate()', () => {
       now: '2026-12-17T18:28:00+05:30',
     });
     expect(justPast.timeUntilDepartureMinutes).toBe(-2);
-    expect(justPast.level).toBe('CRITICAL');
+    expect(justPast.level).toBe('UNKNOWN');
+    expect(justPast.reasons).toContain('DEPARTURE_DUE_UNCONFIRMED');
     expect(justPast.level).not.toBe('MISSED');
 
     // 20 min past predicted departure without observed update -> UNKNOWN (EXPIRED_PREDICTION), never MISSED
@@ -1320,7 +1324,7 @@ describe('shared/engine evaluate()', () => {
     });
     expect(tightGap.level).toBe('AT_RISK');
 
-    // 4. Unconfirmed predicted departure past due without expiration stays CRITICAL
+    // 4. A comfortable gap with overdue unconfirmed departure becomes UNKNOWN
     const overduePred = evaluate({
       trainA: { ...trainA, sourceUpdatedAt: '2026-12-17T12:01:00+05:30' },
       trainB: { ...trainB, sourceUpdatedAt: '2026-12-17T12:01:00+05:30' },
@@ -1329,7 +1333,8 @@ describe('shared/engine evaluate()', () => {
       now: '2026-12-17T12:02:00+05:30',
       mode: 'live',
     });
-    expect(overduePred.level).toBe('CRITICAL');
+    expect(overduePred.level).toBe('UNKNOWN');
+    expect(overduePred.reasons).toContain('DEPARTURE_DUE_UNCONFIRMED');
     expect(overduePred.timeUntilDepartureMinutes).toBe(-2);
 
     // 5. Stale feed post-arrival still returns UNKNOWN STALE_DATA
@@ -1383,5 +1388,58 @@ describe('shared/engine evaluate()', () => {
     });
     expect(missedConfirmed.level).toBe('MISSED');
     expect(missedConfirmed.missedCertainty).toBe('CONFIRMED');
+  });
+});
+
+describe('Post-arrival unconfirmed departure', () => {
+  const at = (hm: string) => '2026-12-10T' + hm + ':00+05:30';
+  function check(hm: string, minutes: number, provenance: Provenance = 'predicted') {
+    const now = at(hm);
+    return evaluate({
+      trainA: makeSnapshot({ trainNumber: '99201', arrivalAt: at('10:00'), sourceUpdatedAt: now }),
+      trainB: makeSnapshot({ trainNumber: '99202', departureAt: at('11:18'),
+        departureProvenance: provenance, sourceUpdatedAt: now }),
+      requiredTransferMinutes: minutes, interchangeStation: 'PNBE', now, mode: 'live',
+    });
+  }
+
+  it('sends one neutral notice without critical reminders and accepts a later observed departure', () => {
+    let state: AlertState = { confirmedLevel: 'UNKNOWN', pendingCount: 0, lastFreshKey: '', reminders: 0 };
+    const notices: string[] = [];
+    for (const hm of ['11:17', '11:18', '11:20', '11:26', '11:31', '11:34']) {
+      const now = at(hm);
+      const evaluation = check(hm, 25, hm === '11:34' ? 'observed' : 'predicted');
+      const d = decide({ previousState: state, evaluation, now, journeyStatus: 'ACTIVE',
+        sourceUpdatedAtA: now, sourceUpdatedAtB: now, journeyCreatedAt: at('09:00'),
+        scheduledArrivalA: at('10:00'), scheduledDepartureB: at('11:18') });
+      state = d.nextState;
+      if (d.shouldNotify) notices.push(d.alertKind ?? 'missing');
+      expect(state.confirmedLevel).toBe('SAFE');
+      expect(state.reminders).toBe(0);
+      if (hm <= '11:18') expect(evaluation.level).toBe('SAFE');
+      else if (hm === '11:34') expect(evaluation.reasons).toContain('B_DEPARTED_OUTCOME_UNKNOWN');
+      else {
+        expect(evaluation.level).toBe('UNKNOWN');
+        expect(evaluation.reasons).not.toContain('CRITICAL_MARGIN_NEGATIVE');
+        expect(evaluation.pessimisticMarginMinutes).toBe(50);
+        const ctx = { evaluation, requiredTransferMinutes: 25, interchangeStation: 'PNBE',
+          trainANumber: '99201', trainBNumber: '99202', alertKind: 'UNKNOWN_NOTICE' as const };
+        const copy = buildExplanation(ctx);
+        expect(copy.en).toContain('Departure is unconfirmed');
+        expect(copy.hinglish).toContain('Departure abhi confirm nahi');
+        expect(buildPolicyNotificationText(ctx)).toEqual(copy);
+        expect(formatTelegramAlertText(ctx)).toContain(copy.en);
+        expect(formatTelegramAlertText({ ...ctx, language: 'hinglish' })).toContain(copy.hinglish);
+      }
+    }
+    expect(notices).toEqual(['UNKNOWN_NOTICE', 'UNKNOWN_NOTICE']);
+  });
+
+  it('preserves genuine gap risk and handles overdue derived and WATCH estimates', () => {
+    expect(check('11:20', 25, 'derived').level).toBe('UNKNOWN');
+    expect(check('11:18', 55).level).toBe('WATCH');
+    expect(check('11:20', 55).level).toBe('UNKNOWN');
+    expect(check('11:20', 70).level).toBe('AT_RISK');
+    expect(check('11:20', 80).level).toBe('CRITICAL');
   });
 });
