@@ -6,7 +6,9 @@ import { createDemoHandler } from '../dev/demo';
 import { demo, prepare, type FormValues } from '../src/journey';
 import { describeError, isConfirmedMiss, journeyApi, readMode } from '../src/api';
 import { buildExplanation, evaluate } from '../../shared/engine';
-import { Assessment } from '../src/Monitor';
+import { Assessment, RiskHistory } from '../src/Monitor';
+import { JourneyControls } from '../src/JourneyControls';
+import type { Check } from '../src/monitoring';
 import { PROFILE_MINUTES } from '../../shared/types';
 
 const api = journeyApi('http://localhost');
@@ -176,4 +178,151 @@ test('timeouts and caller cancellation interrupt pending requests', async t => {
   const pending = api.create(input(), controller.signal);
   controller.abort();
   await assert.rejects(pending, { name: 'AbortError' });
+});
+
+test('B7 post-arrival SAFE with 2 min remaining avoids green SAFE verdict while preserving evaluated risk', async t => {
+  t.mock.method(globalThis, 'fetch', await handlerTransport());
+  const j = await api.create(input(), signal);
+  const now = '2026-12-17T17:58:00+05:30';
+  const common = { sourceUpdatedAt: now, fetchedAt: now, label: 'SIMULATED', source: 'simulated' } as const;
+  const evaluation = evaluate({
+    ...j, now,
+    trainA: { ...common, trainNumber: j.trainANumber, startDate: j.trainADate, calls: [
+      { stationCode: j.interchangeStation, arrival: { at: '2026-12-17T17:00:00+05:30', provenance: 'observed' } },
+    ] },
+    trainB: { ...common, trainNumber: j.trainBNumber, startDate: j.trainBDate, calls: [
+      { stationCode: j.interchangeStation, departure: { at: '2026-12-17T18:00:00+05:30', provenance: 'predicted' } },
+    ] },
+  });
+  assert.equal(evaluation.level, 'SAFE');
+  assert.equal(evaluation.transferState, 'ARRIVED_PROGRESS_UNKNOWN');
+  assert.equal(evaluation.timeUntilDepartureMinutes, 2);
+  const result = { journeyId: j.journeyId, evaluation, explanation: buildExplanation({ ...j, evaluation }) };
+  const html = renderToStaticMarkup(createElement(Assessment, {
+    journey: j, result, continuous: true, confirmed: 'SAFE',
+  }));
+  assert.match(html, /class="panel verdict WATCH"/);
+  assert.doesNotMatch(html, /class="panel verdict SAFE"/);
+  assert.match(html, /Departure approaching/);
+  assert.match(html, /2 min until expected departure\./);
+  assert.match(html, /Your transfer progress is unknown\. Check your platform and connecting train status now\./);
+  assert.match(html, /Evaluated risk is SAFE based on the original transfer gap \(60 min\)/);
+  assert.match(html, /risk-badge risk-SAFE/);
+  assert.match(html, /Evaluated risk: SAFE/);
+  assert.match(html, /Confirmed alert level: SAFE/);
+  assert.match(html, /Original gap margin/);
+  assert.doesNotMatch(html, /comfortable|before you transfer|Remaining margin|Available gap|running|boarded/i);
+
+  // Defensive check: contradictory legacy explanation is overridden narrowly without mutating ev.level
+  const badHtml = renderToStaticMarkup(createElement(Assessment, {
+    journey: j,
+    result: { ...result, explanation: { en: '[SIMULATED] You have 60 min; Connection looks comfortable right now.', hinglish: '' } },
+  }));
+  assert.doesNotMatch(badHtml, /comfortable|You have 60 min/i);
+  assert.match(badHtml, /2 min until expected departure\. Your transfer progress is unknown\./);
+
+  // Observed departure with unknown outcome stays cautious
+  const depEval = evaluate({
+    ...j, now: '2026-12-17T18:02:00+05:30',
+    trainA: { ...common, sourceUpdatedAt: '2026-12-17T18:02:00+05:30', fetchedAt: '2026-12-17T18:02:00+05:30',
+      trainNumber: j.trainANumber, startDate: j.trainADate, calls: [
+        { stationCode: j.interchangeStation, arrival: { at: '2026-12-17T17:00:00+05:30', provenance: 'observed' } },
+      ] },
+    trainB: { ...common, sourceUpdatedAt: '2026-12-17T18:02:00+05:30', fetchedAt: '2026-12-17T18:02:00+05:30',
+      trainNumber: j.trainBNumber, startDate: j.trainBDate, calls: [
+        { stationCode: j.interchangeStation, departure: { at: '2026-12-17T18:00:00+05:30', provenance: 'observed' } },
+      ] },
+  });
+  const depHtml = renderToStaticMarkup(createElement(Assessment, {
+    journey: j, result: { journeyId: j.journeyId, evaluation: depEval, explanation: buildExplanation({ ...j, evaluation: depEval }) },
+  }));
+  assert.match(depHtml, /class="panel verdict UNKNOWN"/);
+  assert.match(depHtml, /Departure observed · boarding unknown/);
+  assert.match(depHtml, /Train times alone cannot tell us whether you boarded\./);
+});
+
+test('WATCH-level RECOVERY is validated, displayed without implying SAFE, and not ACK-eligible', async t => {
+  const transport = await handlerTransport();
+  let mockNotifications: unknown;
+  t.mock.method(globalThis, 'fetch', (url: string | URL | Request, init?: RequestInit) =>
+    String(url).includes('/notifications') && mockNotifications
+      ? Response.json(mockNotifications)
+      : transport(url, init));
+  const j = await api.create(input(), signal);
+  const at = '2026-12-17T17:10:00+05:30';
+  mockNotifications = {
+    journeyId: j.journeyId,
+    status: 'ACTIVE',
+    notifications: [{
+      journeyId: j.journeyId,
+      level: 'WATCH',
+      episode: 'ep_1',
+      notificationKey: 'RECOVERY:ep_1:WATCH:1',
+      alertKind: 'RECOVERY',
+      status: 'SENT',
+      channel: 'DASHBOARD',
+      messageText: 'Improved but still tight',
+      createdAt: at,
+      retryCount: 0,
+    }],
+    dashboardNotifications: [{
+      journeyId: j.journeyId,
+      notificationKey: 'RECOVERY:ep_1:WATCH:1',
+      episode: 'ep_1',
+      level: 'WATCH',
+      alertKind: 'RECOVERY',
+      messageText: '[SIMULATED] Improved since earlier warning. The transfer is still tight.',
+      availableAt: at,
+      channel: 'DASHBOARD',
+      externalDeliveryStatus: 'NOT_APPLICABLE_PHASE_4A',
+    }],
+  };
+  const page = await api.history(j, signal);
+  assert.equal(page.notifications[0]?.alertKind, 'RECOVERY');
+  assert.equal(page.notifications[0]?.level, 'WATCH');
+  const check: Check = {
+    history: page,
+    transitions: {
+      journeyId: j.journeyId,
+      status: 'ACTIVE',
+      dataMode: 'SIMULATED',
+      history: [{
+        evaluatedAt: at,
+        level: 'WATCH',
+        missedCertainty: null,
+        transferState: 'ARRIVED_PROGRESS_UNKNOWN',
+        connectionGapMinutes: 40,
+        availableMinutes: 40,
+        timeUntilDepartureMinutes: 30,
+        marginMinutes: 15,
+        totalBufferMinutes: 3,
+        pessimisticMarginMinutes: 12,
+        reasons: ['TRANSFER_PROGRESS_UNKNOWN', 'WATCH_BUFFER_TIGHT'],
+        dataLabel: 'SIMULATED',
+        stale: false,
+        decisionReason: 'CONFIRMED_IMPROVEMENT_TO_WATCH',
+        alertDecision: 'INTENT_TRIGGERED',
+        notificationIntentStatus: 'PERSISTED_CLAIMED',
+        notified: false,
+      }],
+      notifications: [],
+    },
+  };
+  const controlsHtml = renderToStaticMarkup(createElement(JourneyControls, {
+    api, journey: j, check, closed: false, busy: false, setBusy() {}, close() {}, section: 'notifications',
+  }));
+  assert.match(controlsHtml, /risk-badge risk-WATCH/);
+  assert.match(controlsHtml, /WATCH · Improved · still tight/);
+  assert.match(controlsHtml, /still tight/);
+  assert.doesNotMatch(controlsHtml, /Got it|risk-SAFE/);
+
+  const historyHtml = renderToStaticMarkup(createElement(RiskHistory, { check, mode: 'SIMULATED' }));
+  assert.match(historyHtml, /Improved to WATCH\. Transfer is still tight\./);
+
+  // Invalid alertKind still fails closed
+  mockNotifications = {
+    ...(mockNotifications as object),
+    notifications: [{ ...((mockNotifications as { notifications: object[] }).notifications[0]), alertKind: 'BOGUS_KIND' }],
+  };
+  await assert.rejects(api.history(j, signal), /incomplete or inconsistent/);
 });

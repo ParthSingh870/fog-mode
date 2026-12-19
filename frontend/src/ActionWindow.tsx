@@ -17,6 +17,58 @@ export const IMMEDIATE_ADVICE: Record<RiskLevel, string> = {
   UNKNOWN: 'Confirm both trains on the official station board or with station staff.',
 };
 
+export interface VerdictPresentation {
+  tone: RiskLevel;
+  headline?: string;
+  advice: string;
+  qualifySafe: boolean;
+}
+
+export function verdictPresentation(ev: RiskEvaluation, required?: number): VerdictPresentation {
+  if (ev.stale) {
+    return { tone: 'UNKNOWN', headline: 'Updates unreliable', advice: IMMEDIATE_ADVICE.UNKNOWN, qualifySafe: false };
+  }
+  if (ev.transferState === 'CONNECTING_DEPARTED') {
+    return ev.level === 'MISSED'
+      ? { tone: 'MISSED', advice: IMMEDIATE_ADVICE.MISSED, qualifySafe: false }
+      : {
+          tone: 'UNKNOWN',
+          headline: 'Departure observed · boarding unknown',
+          advice: IMMEDIATE_ADVICE.UNKNOWN,
+          qualifySafe: false,
+        };
+  }
+  if (ev.level === 'UNKNOWN') {
+    return { tone: 'UNKNOWN', advice: IMMEDIATE_ADVICE.UNKNOWN, qualifySafe: false };
+  }
+  if (ev.transferState === 'ARRIVED_PROGRESS_UNKNOWN' && ev.level === 'SAFE') {
+    const rem = ev.timeUntilDepartureMinutes;
+    if (rem !== undefined && Number.isFinite(rem) && rem <= 0) {
+      return {
+        tone: 'UNKNOWN',
+        headline: 'Expected departure time passed',
+        advice: 'Your transfer progress is unknown. Check the official station board or ask station staff now.',
+        qualifySafe: true,
+      };
+    }
+    if (rem !== undefined && Number.isFinite(rem) && required !== undefined && rem < required) {
+      return {
+        tone: 'WATCH',
+        headline: 'Departure approaching',
+        advice: 'Your transfer progress is unknown. Check your platform and connecting train status now.',
+        qualifySafe: true,
+      };
+    }
+    return {
+      tone: 'UNKNOWN',
+      headline: 'Transfer progress unknown',
+      advice: 'Your transfer progress is unknown. Check your platform and departure updates.',
+      qualifySafe: true,
+    };
+  }
+  return { tone: ev.level, advice: IMMEDIATE_ADVICE[ev.level], qualifySafe: false };
+}
+
 // Consistency checks only. The evaluator owns both margins, the buffer and risk.
 export function actionWindow(ev: RiskEvaluation, required: number) {
   if (ev.stale) return { phase: 'unknown' } as const;
@@ -134,10 +186,12 @@ export function ActionWindow({ evaluation: ev, required }: { evaluation: RiskEva
   const width = (value: number) => ({ width: Math.max(0, value) / scale * 100 + '%' });
   const passed = w.latest !== undefined && w.latest < w.now;
 
+  const presentation = verdictPresentation(ev, required);
+
   return (
     <section className="panel action-window" aria-label="Action window">
       {heading}
-      <p className="aw-advice">{IMMEDIATE_ADVICE[ev.level]}</p>
+      <p className="aw-advice">{presentation.advice}</p>
 
       {w.latest !== undefined ? (
         <div className={`aw-deadline-card${passed ? ' passed' : ''}`}>
@@ -161,7 +215,7 @@ export function ActionWindow({ evaluation: ev, required }: { evaluation: RiskEva
           <div className="aw-deadline-label">Until expected departure at check</div>
           <div className="aw-deadline-time tabular">{duration(w.remaining)}</div>
           <p className="aw-deadline-note">
-            Original gap: {duration(w.gap)}. Your transfer progress is unknown. Use the remaining time below.
+            Original gap: {duration(w.gap)}. Your transfer progress is unknown. Refer to the remaining time above, not the original gap.
           </p>
         </div>
       )}
@@ -179,8 +233,12 @@ export function ActionWindow({ evaluation: ev, required }: { evaluation: RiskEva
           <span>Uncertainty buffer</span>
           <b className="tabular">{duration(w.buffer)}</b>
         </div>
-        <div className={`aw-metric ${w.buffered >= 0 ? 'positive' : 'negative'}`}>
-          <span>{w.buffered >= 0 ? 'Remaining margin' : 'Insufficient margin'}</span>
+        <div className={`aw-metric${w.buffered < 0 ? ' negative' : w.phase === 'arrived' ? '' : ' positive'}`}>
+          <span>
+            {w.phase === 'arrived'
+              ? w.buffered >= 0 ? 'Original gap margin' : 'Original shortfall'
+              : w.buffered >= 0 ? 'Remaining margin' : 'Insufficient margin'}
+          </span>
           <b className="tabular">{margin(w.buffered)}</b>
         </div>
       </div>
@@ -206,7 +264,10 @@ export function ActionWindow({ evaluation: ev, required }: { evaluation: RiskEva
           </div>
         </div>
         <div className="aw-legend" aria-hidden="true">
-          <span className="aw-legend-item"><span className="aw-swatch aw-seg-gap" />Available gap</span>
+          <span className="aw-legend-item">
+            <span className="aw-swatch aw-seg-gap" />
+            {w.phase === 'arrived' ? 'Original gap' : 'Available gap'}
+          </span>
           <span className="aw-legend-item"><span className="aw-swatch aw-seg-req" />Required transfer</span>
           <span className="aw-legend-item"><span className="aw-swatch aw-seg-buf" />Uncertainty buffer</span>
         </div>
@@ -215,7 +276,7 @@ export function ActionWindow({ evaluation: ev, required }: { evaluation: RiskEva
       <p className="aw-meta tabular">
         {w.phase === 'arrived' ? 'Observed' : 'Expected'} arrival {clock.format(w.arrival)} · Expected departure {clock.format(w.departure)} IST ·{' '}
         Until expected departure at check: <b>{duration(w.remaining)}</b> ·{' '}
-        {w.phase === 'arrived' && 'Original gap only · '}Raw margin <b>{margin(w.raw)}</b> · Buffered margin <b>{margin(w.buffered)}</b>
+        {w.phase === 'arrived' ? 'Original gap margins only · Raw ' : 'Raw margin '}<b>{margin(w.raw)}</b> · Buffered <b>{margin(w.buffered)}</b>
       </p>
     </section>
   );

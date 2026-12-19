@@ -21,6 +21,7 @@ const reasons: Record<string, string> = {
   CRITICAL_TIME_BASED_ESCALATION: 'Time is running out, even without a fresh update.',
   CRITICAL_REMINDER_SUPPRESSED_BY_ACK: 'Reminder suppressed because you tapped Got it.',
   CONFIRMED_RECOVERY_TO_SAFE: 'Fresh updates confirm recovery.',
+  CONFIRMED_IMPROVEMENT_TO_WATCH: 'Fresh updates confirm improvement to WATCH. Still tight.',
   ENTERED_UNKNOWN_HIGH_RISK_OR_NEAR_INTERCHANGE: 'Unreliable data near the transfer or after high risk.',
   UNKNOWN_NOTICE_ALREADY_SENT: 'An uncertainty notice was already generated.',
   WATCH_CONFIRMED_WITH_AT_RISK_SECOND_TICK: 'Watch confirmed. Higher risk still needs confirmation.',
@@ -41,7 +42,7 @@ export function decisions(state: Playback, frames: AssessmentFrame[]) {
       previews.set(event.at, formatTelegramAlertText({
         trainANumber: scenario.trainA.trainNumber, trainBNumber: scenario.trainB.trainNumber,
         interchangeStation: scenario.interchangeStation, requiredTransferMinutes: frame.requiredTransferMinutes,
-        evaluation: frame.fogMode, alertKind: event.kind, reminderNumber, language: 'en',
+        evaluation: frame.fogMode, alertKind: event.kind, notifyLevel: event.level, reminderNumber, language: 'en',
       }));
     },
   });
@@ -70,7 +71,8 @@ function Decision({ row }: { row: Row }) {
     </div>
     <p className="rp-decision-status">
       {row.event
-        ? 'Notify · ' + words(row.event.kind) + ' · ' + words(row.event.level)
+        ? 'Notify · ' + words(row.event.kind) + ' · ' + words(row.event.level) +
+          (row.event.kind === 'RECOVERY' && row.event.level === 'WATCH' ? ' · still tight' : '')
         : row.duplicate
           ? 'Duplicate notification blocked'
           : 'No notification'}

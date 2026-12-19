@@ -67,6 +67,35 @@ test('ACK follows the alert; higher severity and recovery survive while reminder
   assert.match(render(ack), /FOG MODE ALERT/);
 });
 
+test('WATCH-level RECOVERY in Replay preview communicates improvement without implying SAFE', () => {
+  const base = scenario('infeasible');
+  const at = (hm: string) => '2026-12-17T' + hm + ':00+05:30';
+  const observations = ['17:21', '17:21', '17:44', '17:44'].flatMap((dep, i) => {
+    const hm = '16:5' + (i + 1);
+    const pair = structuredClone(base.observations.slice(0, 2));
+    for (const train of pair) {
+      train.fetchedAt = train.sourceUpdatedAt = at(hm);
+      const call = train.calls[0]!;
+      if (call.departure) call.departure.at = at(dep);
+    }
+    return pair;
+  });
+  const watchRecovery = { ...base, observations, decisionCutoff: at('16:55') };
+  const fullState = start(watchRecovery);
+  const frameList = visibleFrames(seek(fullState, fullState.steps.length - 1), luggage);
+  const trace = decisions(seek(fullState, fullState.steps.length - 1), frameList);
+  const improvementIndex = trace.findIndex(r => r.event?.kind === 'RECOVERY' && r.event.level === 'WATCH');
+  assert.ok(improvementIndex >= 0, 'expected WATCH-level RECOVERY event');
+  const improvement = trace[improvementIndex]!;
+  assert.equal(improvement.reason, 'CONFIRMED_IMPROVEMENT_TO_WATCH');
+  assert.match(improvement.preview ?? '', /FOG MODE CONNECTION IMPROVED/);
+  assert.match(improvement.preview ?? '', /still tight/i);
+  assert.doesNotMatch(improvement.preview ?? '', /recovered to SAFE/i);
+  const html = render(seek(fullState, improvementIndex));
+  assert.match(html, /Notify · RECOVERY · WATCH · still tight/);
+  assert.match(html, /Fresh updates confirm improvement to WATCH\. Still tight\./);
+});
+
 test('rewind removes future ACKs and decisions; changing profile or scenario cannot inherit ACK', () => {
   const ack = playback(seek(full(), 6), { type: 'ack' });
   const earlier = seek(seek(ack, 11), 5);

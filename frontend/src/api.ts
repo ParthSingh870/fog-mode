@@ -41,6 +41,7 @@ export function readMode(value: string | undefined): DataLabel {
 
 const invalid = 'The journey service returned incomplete or inconsistent data. Please try again.';
 const levels = ['UNKNOWN', 'SAFE', 'WATCH', 'AT_RISK', 'CRITICAL', 'MISSED'];
+const alertKinds = ['ESCALATION', 'REMINDER', 'RECOVERY', 'UNKNOWN_NOTICE', 'MISSED_ESTIMATED', 'MISSED_CONFIRMED', 'ESTIMATED_MISSED_CLEARED'];
 const validKey = (key: unknown) => typeof key === 'string' && !!key.trim() && key.length <= 160;
 const validStatus = (value: unknown) => typeof value === 'string' && Object.hasOwn(lifecycle, value);
 
@@ -241,10 +242,12 @@ export function journeyApi(base: string, timeout = 10_000) {
           !Array.isArray(page.dashboardNotifications) ||
           page.notifications.some(n => !n || !levels.includes(n.level) || !timestamp(n.createdAt) ||
             (n.notificationKey !== undefined && !validKey(n.notificationKey)) ||
+            (n.alertKind !== undefined && !alertKinds.includes(n.alertKind)) ||
             !['DASHBOARD','TELEGRAM'].includes(n.channel) ||
             !['SENT','ACKED','CLAIMED','PENDING','FAILED','SUPPRESSED','PERMANENT_FAILED'].includes(n.status)) ||
           page.dashboardNotifications.some(n => !n || n.journeyId !== j.journeyId || n.channel !== 'DASHBOARD' ||
             !validKey(n.notificationKey) || typeof n.messageText !== 'string' ||
+            (n.alertKind !== undefined && !alertKinds.includes(n.alertKind)) ||
             /Bearer\s|\?start=|\?token=/i.test(n.messageText) ||
             !levels.includes(n.level) || !timestamp(n.availableAt)) ||
           (page.ack && (page.ack.journeyId !== j.journeyId || !levels.includes(page.ack.ackedLevel) || !timestamp(page.ack.ackedAt))) ||

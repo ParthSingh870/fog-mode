@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { evaluate } from '../../shared/engine';
 import type { RiskEvaluation } from '../../shared/types';
 import { simulatedScenarios } from '../dev/replayScenarios';
-import { ActionWindow, actionWindow } from '../src/ActionWindow';
+import { ActionWindow, actionWindow, verdictPresentation } from '../src/ActionWindow';
 import { playback, start, visibleFrames, type Playback } from '../src/replay/playback';
 import { decisions } from '../src/replay/Reliability';
 
@@ -108,4 +108,85 @@ test('rewind hides the later departure and planning time; presentation cannot af
   const original = structuredClone(decisions(lifecycle, history));
   for (const frame of history) render(frame.fogMode);
   assert.deepEqual(decisions(lifecycle, history), original);
+});
+
+function b7PostArrival(nowHm: string, arrivalHm = '17:00', departureHm = '18:00', required = 25,
+  opts: { observedB?: boolean; cancelledB?: boolean; stale?: boolean } = {}) {
+  const now = at(nowHm);
+  const updated = opts.stale ? at('17:30') : now;
+  const common = { startDate: '2026-12-17', sourceUpdatedAt: updated, fetchedAt: now,
+    label: 'SIMULATED', source: 'simulated' } as const;
+  return evaluate({ now, requiredTransferMinutes: required, interchangeStation: 'PNBE',
+    trainA: { ...common, trainNumber: '99201', calls: [{ stationCode: 'PNBE',
+      arrival: { at: at(arrivalHm), provenance: 'observed' } }] },
+    trainB: { ...common, trainNumber: '99202', calls: [{ stationCode: 'PNBE',
+      departure: { at: at(departureHm), provenance: opts.observedB ? 'observed' : 'predicted' },
+      cancelled: opts.cancelledB }] },
+  });
+}
+
+test('B7 post-arrival SAFE with 2 min remaining prioritises remaining time and neutralises original gap margin', () => {
+  const ev = b7PostArrival('17:58');
+  assert.equal(ev.level, 'SAFE');
+  assert.equal(ev.transferState, 'ARRIVED_PROGRESS_UNKNOWN');
+  assert.equal(ev.timeUntilDepartureMinutes, 2);
+  assert.equal(ev.connectionGapMinutes, 60);
+  const p = verdictPresentation(ev, 25);
+  assert.equal(p.tone, 'WATCH');
+  assert.equal(p.headline, 'Departure approaching');
+  assert.equal(p.qualifySafe, true);
+  const html = render(ev, 25);
+  assert.match(html, /Until expected departure at check/);
+  assert.match(html, /2 min/);
+  assert.match(html, /Original gap: 60 min/);
+  assert.match(html, /Refer to the remaining time above, not the original gap/);
+  assert.match(html, /Original gap margin/);
+  assert.match(html, /transfer progress is unknown/);
+  assert.match(html, /aw-legend-item[^>]*>[\s\S]*?Original gap/);
+  assert.doesNotMatch(html, /Remaining margin|Available gap|before you transfer|Use the remaining time below|aw-metric positive|latest arrival|comfortable/i);
+});
+
+test('B7 post-arrival SAFE with substantial remaining time keeps neutral tone and original-gap labels', () => {
+  const ev = b7PostArrival('17:20');
+  assert.equal(ev.level, 'SAFE');
+  assert.equal(ev.timeUntilDepartureMinutes, 40);
+  const p = verdictPresentation(ev, 25);
+  assert.equal(p.tone, 'UNKNOWN');
+  assert.equal(p.headline, 'Transfer progress unknown');
+  assert.equal(p.qualifySafe, true);
+  const html = render(ev, 25);
+  assert.match(html, /40 min/);
+  assert.match(html, /Original gap margin/);
+  assert.doesNotMatch(html, /Remaining margin|Available gap|aw-metric positive|before you transfer|comfortable/i);
+});
+
+test('B7 post-arrival elapsed, stale, cancelled, shortfall and observed departure remain unambiguous', () => {
+  const overdue = b7PostArrival('18:01');
+  assert.equal(overdue.level, 'CRITICAL');
+  assert.equal(actionWindow(overdue, 25).phase, 'elapsed');
+  assert.match(render(overdue, 25), /passed without confirmation/);
+
+  const stale = b7PostArrival('17:58', '17:00', '18:00', 25, { stale: true });
+  assert.equal(stale.stale, true);
+  assert.equal(verdictPresentation(stale, 25).tone, 'UNKNOWN');
+  assert.equal(actionWindow(stale, 25).phase, 'unknown');
+  assert.doesNotMatch(render(stale, 25), /Original gap margin|latest arrival/i);
+
+  const cancelled = b7PostArrival('17:58', '17:00', '18:00', 25, { cancelledB: true });
+  assert.equal(cancelled.level, 'UNKNOWN');
+  assert.ok(cancelled.reasons.includes('TRAIN_B_CANCELLED'));
+  assert.equal(actionWindow(cancelled, 25).phase, 'unknown');
+  assert.doesNotMatch(render(cancelled, 25), /Original gap margin|latest arrival/i);
+
+  const observedDep = b7PostArrival('18:02', '17:00', '18:00', 25, { observedB: true });
+  assert.equal(observedDep.level, 'UNKNOWN');
+  assert.equal(observedDep.transferState, 'CONNECTING_DEPARTED');
+  assert.match(render(observedDep, 25), /Boarding is unknown/);
+  assert.doesNotMatch(render(observedDep, 25), /Original gap margin|latest arrival/i);
+
+  const shortfall = b7PostArrival('17:10', '17:00', '17:20', 25);
+  assert.equal(shortfall.transferState, 'ARRIVED_PROGRESS_UNKNOWN');
+  const htmlShort = render(shortfall, 25);
+  assert.match(htmlShort, /Original shortfall/);
+  assert.match(htmlShort, /aw-metric negative/);
 });

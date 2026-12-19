@@ -10,7 +10,7 @@ import { stationName } from './journey';
 import { monitorJourney, readRecords, type Check } from './monitoring';
 import { JourneyControls } from './JourneyControls';
 import { AlternativesPanel } from './AlternativesPanel';
-import { ActionWindow, IMMEDIATE_ADVICE } from './ActionWindow';
+import { ActionWindow, verdictPresentation } from './ActionWindow';
 
 const guidance: Record<RiskLevel, string> = {
   SAFE: 'Connection looks comfortable',
@@ -72,21 +72,32 @@ export function Assessment({ journey: j, result, continuous = false, confirmed, 
   result: JourneyRiskResult;
 }) {
   const { evaluation: ev } = result;
-  const title = guidance[ev.level];
-  const { Icon } = RISK_META[ev.level];
+  const verdict = verdictPresentation(ev, j.requiredTransferMinutes);
+  const title = verdict.headline ?? guidance[ev.level];
+  const { Icon } = RISK_META[verdict.tone];
   const departed = ev.transferState === 'CONNECTING_DEPARTED';
+  const rawExplanation = result.explanation.en.replace(/^\[(LIVE|SIMULATED|RECORDED)\]\s*/, '');
+  const arrived = ev.transferState === 'ARRIVED_PROGRESS_UNKNOWN';
+  const remaining = ev.timeUntilDepartureMinutes;
+  const hasContradictoryExplanation =
+    arrived && !ev.stale && ev.level !== 'UNKNOWN' && /comfortable|\bYou have\s/i.test(rawExplanation);
+  const originalGap = ev.connectionGapMinutes ?? ev.availableMinutes;
   const explanation = departed && ev.level !== 'MISSED'
     ? 'Departure was observed. Train times alone cannot tell us whether you boarded.'
     : ev.dataLabel === 'SIMULATED' && ev.reasons.some(r => r === 'MISSING_ARRIVAL_A' || r === 'MISSING_DEPARTURE_B')
       ? continuous
         ? 'Waiting for both simulated trains. Check that the simulation worker is running.'
         : 'No complete simulation for these details. Use Reset demo in Setup to restore the example.'
-      : result.explanation.en.replace(/^\[(LIVE|SIMULATED|RECORDED)\]\s*/, '');
-  const immediateAction = ev.stale ? IMMEDIATE_ADVICE.UNKNOWN : IMMEDIATE_ADVICE[ev.level];
+      : hasContradictoryExplanation
+        ? remaining !== undefined && Number.isFinite(remaining) && remaining > 0
+          ? `${formatMinutesAndSeconds(remaining)} until expected departure. Your transfer progress is unknown.`
+          : 'Your transfer progress is unknown. Check the official station board or ask station staff.'
+        : rawExplanation;
+  const immediateAction = verdict.advice;
 
   return <>
     {/* 1. Current connection risk & 2. Recommended immediate action */}
-    <section className={'panel verdict ' + ev.level} role="status">
+    <section className={'panel verdict ' + verdict.tone} role="status">
       <div className="verdict-top">
         <div className="flex flex-wrap items-center gap-2">
           <RiskBadge level={ev.level} size="lg" />
@@ -108,7 +119,21 @@ export function Assessment({ journey: j, result, continuous = false, confirmed, 
         </h1>
       </div>
 
+      {verdict.qualifySafe && remaining !== undefined && Number.isFinite(remaining) && remaining > 0 && (
+        <p className="mt-2 mb-0 text-sm font-bold tabular">
+          {formatMinutesAndSeconds(remaining)} until expected departure.
+        </p>
+      )}
+
       <p className="verdict-explain">{explanation}</p>
+
+      {verdict.qualifySafe && (
+        <p className="mt-2 mb-0 text-sm font-semibold">
+          Evaluated risk is SAFE based on the original transfer gap
+          {originalGap !== undefined && Number.isFinite(originalGap) ? ` (${formatMinutesAndSeconds(originalGap)})` : ''}.{' '}
+          Guidance reflects unknown transfer progress and remaining departure time.
+        </p>
+      )}
 
       {ev.level === 'MISSED' && (
         <p className="mt-2 mb-0 text-sm font-semibold">
@@ -199,6 +224,9 @@ const reasons: Record<string, string> = {
   AWAITING_RECOVERY_CONFIRMATION: 'The transfer looks easier. Another fresh update is needed to confirm recovery.',
   CACHED_READ_NO_RECOVERY: 'A repeated reading cannot confirm recovery.',
   CONFIRMED_RECOVERY_TO_SAFE: 'Recovery confirmed',
+  CONFIRMED_RECOVERY_TO_SAFE_NO_PRIOR_CHANNEL_ALERT: 'Recovery confirmed. No prior alert was sent.',
+  CONFIRMED_IMPROVEMENT_TO_WATCH: 'Improved to WATCH. Transfer is still tight.',
+  CONFIRMED_IMPROVEMENT_TO_WATCH_NO_ELIGIBLE_WARNING: 'Improved to WATCH. No recovery notice needed.',
   CRITICAL_REMINDER_SUPPRESSED_BY_ACK: 'Reminder withheld after acknowledgment',
 };
 

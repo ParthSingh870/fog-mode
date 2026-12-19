@@ -117,15 +117,26 @@ export function JourneyControls({
                   ? page?.dashboardNotifications.find(d => d.notificationKey === key)
                   : undefined;
                 const canAck = !closed && !older && key && (delivered || ['SENT', 'AVAILABLE'].includes(n.status)) &&
-                  !['SAFE', 'UNKNOWN'].includes(n.level) && history?.ack?.ackedNotificationKey !== key;
+                  !['SAFE', 'UNKNOWN'].includes(n.level) && n.alertKind !== 'RECOVERY' &&
+                  history?.ack?.ackedNotificationKey !== key;
                 const ackedThis = !!key && history?.ack?.ackedNotificationKey === key;
+                const badgeSuffix =
+                  n.missedCertainty === 'ESTIMATED'
+                    ? 'Estimated'
+                    : n.missedCertainty === 'CONFIRMED'
+                      ? 'Confirmed'
+                      : n.alertKind === 'RECOVERY'
+                        ? n.level === 'WATCH'
+                          ? 'Improved · still tight'
+                          : 'Recovery'
+                        : undefined;
                 return (
                   <li key={i} className={`notif-item ${n.level}`}>
                     <div className="notif-item-head">
                       <RiskBadge
                         level={n.level}
                         size="sm"
-                        suffix={n.missedCertainty === 'ESTIMATED' ? 'Estimated' : n.missedCertainty === 'CONFIRMED' ? 'Confirmed' : undefined}
+                        suffix={badgeSuffix}
                       />
                       <span className="notif-meta tabular">
                         {time(n.createdAt)} · {n.channel === 'TELEGRAM' ? 'Telegram' : 'Dashboard'} · {n.status.replace('_', ' ')}
