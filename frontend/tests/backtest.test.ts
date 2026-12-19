@@ -114,11 +114,26 @@ test('fixed 10-minute buffer arithmetic, boundary thresholds and matched validit
   // Stale/UNKNOWN and MISSED mirror Fog Mode gates.
   assert.equal(classifyFixedBuffer10({ ...baseFrame, fogMode: { ...baseFrame.fogMode, level: 'UNKNOWN', stale: true } }), 'UNKNOWN');
   assert.equal(classifyFixedBuffer10({ ...baseFrame, fogMode: { ...baseFrame.fogMode, level: 'MISSED' } }), 'MISSED');
-  // Unconfirmed overdue departure mirrors Fog Mode CRITICAL rule.
+  // Overdue unconfirmed post-arrival departure mirrors B7.6B: UNKNOWN for SAFE/WATCH, CRITICAL if independently tight.
   assert.equal(classifyFixedBuffer10({
     ...baseFrame,
     requiredTransferMinutes: 1,
-    fogMode: { ...baseFrame.fogMode, transferState: 'ARRIVED_PROGRESS_UNKNOWN', timeUntilDepartureMinutes: -1 },
+    fogMode: {
+      ...baseFrame.fogMode,
+      transferState: 'ARRIVED_PROGRESS_UNKNOWN',
+      etdB: { ...baseFrame.fogMode.etdB!, provenance: 'predicted' },
+      timeUntilDepartureMinutes: -1,
+    },
+  }), 'UNKNOWN');
+  assert.equal(classifyFixedBuffer10({
+    ...baseFrame,
+    requiredTransferMinutes: 30,
+    fogMode: {
+      ...baseFrame.fogMode,
+      transferState: 'ARRIVED_PROGRESS_UNKNOWN',
+      etdB: { ...baseFrame.fogMode.etdB!, provenance: 'predicted' },
+      timeUntilDepartureMinutes: -1,
+    },
   }), 'CRITICAL');
 });
 

@@ -26,7 +26,7 @@ const clock = new Intl.DateTimeFormat('en-GB', {
   hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
 
-function Train({ name, number, date, point, age, event, updated, scheduled }: {
+function Train({ name, number, date, point, age, assessmentAge, event, updated, scheduled }: {
   updated?: string;
   scheduled?: string;
   name: string;
@@ -34,9 +34,14 @@ function Train({ name, number, date, point, age, event, updated, scheduled }: {
   date: string;
   point?: TimePoint;
   age?: number;
+  assessmentAge?: number;
   event: string;
 }) {
   const provenanceLabel = point ? point.provenance.charAt(0).toUpperCase() + point.provenance.slice(1) : undefined;
+  const showAssessmentAge =
+    assessmentAge !== undefined &&
+    age !== undefined &&
+    Math.abs(assessmentAge - age) >= 1 / 60;
   return (
     <div className="train-card">
       <div className="train-card-head">
@@ -58,16 +63,20 @@ function Train({ name, number, date, point, age, event, updated, scheduled }: {
       </div>
       <div className="train-meta-row tabular">
         <span>{updated ? 'Source update: ' + clock.format(Date.parse(updated)) : 'Source update: unavailable'}</span>
-        <span>Update age at check: {age === undefined ? 'unknown' : formatMinutesAndSeconds(age)}</span>
+        <span>
+          Update age at check: {age === undefined ? 'unknown' : formatMinutesAndSeconds(age)}
+          {showAssessmentAge ? ` (at assessment: ${formatMinutesAndSeconds(assessmentAge)})` : ''}
+        </span>
       </div>
     </div>
   );
 }
 
-export function Assessment({ journey: j, result, continuous = false, confirmed, backup }: {
+export function Assessment({ journey: j, result, continuous = false, confirmed, lastCheckedAt, backup }: {
   backup?: React.ReactNode;
   confirmed?: RiskLevel;
   continuous?: boolean;
+  lastCheckedAt?: string;
   journey: PublicJourneySummary;
   result: JourneyRiskResult;
 }) {
@@ -105,6 +114,9 @@ export function Assessment({ journey: j, result, continuous = false, confirmed, 
         </div>
         <span className="small tabular">
           Evaluated {clock.format(Date.parse(ev.evaluatedAt))} IST
+          {ev.projectedAt && Date.parse(ev.projectedAt) !== Date.parse(ev.evaluatedAt)
+            ? ` · Projected ${clock.format(Date.parse(ev.projectedAt))} IST`
+            : ''}
         </span>
       </div>
 
@@ -164,6 +176,11 @@ export function Assessment({ journey: j, result, continuous = false, confirmed, 
           <p className="verdict-policy-note">
             Confirmed alert policy can differ from evaluated risk while fresh updates are being verified.
           </p>
+          {lastCheckedAt && Date.parse(lastCheckedAt) !== Date.parse(ev.evaluatedAt) && (
+            <p className="verdict-policy-note tabular">
+              Last check attempt: {clock.format(Date.parse(lastCheckedAt))} IST (does not indicate newer railway evidence).
+            </p>
+          )}
         </details>
       )}
     </section>
@@ -186,6 +203,7 @@ export function Assessment({ journey: j, result, continuous = false, confirmed, 
           point={ev.etaA}
           event="Arrival"
           age={ev.ageMinutesA}
+          assessmentAge={ev.assessmentAgeMinutesA}
           updated={ev.sourceUpdatedAtA}
           scheduled={ev.scheduledArrivalA}
         />
@@ -203,6 +221,7 @@ export function Assessment({ journey: j, result, continuous = false, confirmed, 
           point={ev.etdB}
           event="Departure"
           age={ev.ageMinutesB}
+          assessmentAge={ev.assessmentAgeMinutesB}
           updated={ev.sourceUpdatedAtB}
           scheduled={ev.scheduledDepartureB}
         />
@@ -243,7 +262,11 @@ export function RiskHistory({ check, mode }: { check: Check; mode: PublicJourney
       </div>
       <p className="small mt-1 mb-0">Oldest first · An alert decision is not proof of delivery.</p>
       {check.transitionsError && <p className="error" role="alert">History unavailable. {check.transitionsError}</p>}
-      {rows?.length === 0 && <p className="mt-3 text-sm text-slate-600">Waiting for the first monitoring check.</p>}
+      {rows?.length === 0 && <p className="mt-3 text-sm text-slate-600">
+        {check.transitions?.historyHasMore
+          ? 'This history page has no entries. Additional records may be available.'
+          : 'Waiting for the first monitoring check.'}
+      </p>}
       <ol>
         {rows?.map((row, i) => (
           <li key={row.evaluatedAt + i}>
@@ -287,6 +310,7 @@ export function Monitor({ journey, api, continuous, alternatives, closed, setClo
   const [busy, setBusy] = useState(false);
   const [hidden, setHidden] = useState(() => typeof document !== 'undefined' && document.hidden);
   const newest = useRef(-Infinity);
+  const newestProjection = useRef(-Infinity);
   const last = useRef<string | undefined>(undefined);
 
   useEffect(() => {
@@ -302,12 +326,13 @@ export function Monitor({ journey, api, continuous, alternatives, closed, setClo
     if (closed || busy || (continuous && hidden)) return;
     return monitorJourney(api, journey, continuous, snapshot => {
       newest.current = snapshot.latestEvaluation ?? newest.current;
+      newestProjection.current = snapshot.latestProjection ?? newestProjection.current;
       if (snapshot.result) last.current = snapshot.result.evaluation.evaluatedAt;
       setCheck(snapshot);
       if (snapshot.terminal) {
         setClosed(snapshot.terminal);
       }
-    }, undefined, newest.current);
+    }, undefined, newest.current, newestProjection.current);
   }, [api, journey, continuous, refresh, hidden, busy, closed, setClosed]);
 
   // A stop can land between polls. Read the final records once, never restart risk polling.
@@ -405,7 +430,14 @@ export function Monitor({ journey, api, continuous, alternatives, closed, setClo
       ) : !check ? (
         <p role="status" className="panel font-semibold text-slate-700">Checking both trains…</p>
       ) : check.result && (!continuous || check.stalled === false || check.result.evaluation.level !== 'SAFE') ? (
-        <Assessment journey={journey} result={check.result} continuous={continuous} confirmed={check.confirmed} backup={backup} />
+        <Assessment
+          journey={journey}
+          result={check.result}
+          continuous={continuous}
+          confirmed={check.confirmed}
+          lastCheckedAt={check.summary?.journey.lastCheckedAt}
+          backup={backup}
+        />
       ) : (
         <div className="panel space-y-3">
           <h1>Check unavailable</h1>

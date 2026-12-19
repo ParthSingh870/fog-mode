@@ -327,3 +327,86 @@ test('WATCH-level RECOVERY is validated, displayed without implying SAFE, and no
   };
   await assert.rejects(api.history(j, signal), /incomplete or inconsistent/);
 });
+
+test('B7.6B API validates projectedAt chronology, assessmentAgeMinutes, lastCheckedAt and history pagination', async t => {
+  const transport = await handlerTransport();
+  let override: { kind: 'risk' | 'summary' | 'history'; body: unknown } | undefined;
+  t.mock.method(globalThis, 'fetch', (url: string | URL | Request, init?: RequestInit) => {
+    const p = new URL(String(url)).pathname;
+    if (override?.kind === 'risk' && p.endsWith('/risk')) return Response.json(override.body);
+    if (override?.kind === 'summary' && /\/journeys\/[^/]+$/.test(p)) return Response.json(override.body);
+    if (override?.kind === 'history' && p.endsWith('/history')) return Response.json(override.body);
+    return transport(url, init);
+  });
+  const j = await api.create(input(), signal);
+  const base = await api.risk(j, signal);
+  const later = new Date(Date.parse(base.evaluation.evaluatedAt) + 60_000).toISOString();
+  const earlier = new Date(Date.parse(base.evaluation.evaluatedAt) - 60_000).toISOString();
+
+  // Valid projection & assessment age metadata accepted.
+  override = {
+    kind: 'risk',
+    body: {
+      ...base,
+      evaluation: {
+        ...base.evaluation,
+        projectedAt: later,
+        assessmentAgeMinutesA: 0,
+        assessmentAgeMinutesB: 0,
+      },
+    },
+  };
+  assert.equal((await api.risk(j, signal)).evaluation.projectedAt, later);
+
+  // Malformed projectedAt, projectedAt < evaluatedAt, and negative assessmentAgeMinutes rejected.
+  for (const bad of [
+    { projectedAt: 'not-a-date' },
+    { projectedAt: earlier },
+    { assessmentAgeMinutesA: -1 },
+    { assessmentAgeMinutesB: -0.5 },
+  ]) {
+    override = { kind: 'risk', body: { ...base, evaluation: { ...base.evaluation, ...bad } } };
+    await assert.rejects(api.risk(j, signal), /incomplete or inconsistent/);
+  }
+
+  // Optional historyHasMore / historyNextCursor validated cleanly.
+  const baseHistory = {
+    journeyId: j.journeyId,
+    status: 'ACTIVE',
+    dataMode: 'SIMULATED',
+    history: [],
+    notifications: [],
+  };
+  override = { kind: 'history', body: { ...baseHistory, historyHasMore: true, historyNextCursor: 'cur_123' } };
+  const page = await api.transitions(j, signal);
+  assert.equal(page.historyHasMore, true);
+  assert.equal(page.historyNextCursor, 'cur_123');
+  override = { kind: 'history', body: { ...baseHistory, historyHasMore: 'yes' } };
+  await assert.rejects(api.transitions(j, signal), /incomplete or inconsistent/);
+  override = { kind: 'history', body: { ...baseHistory, historyNextCursor: '  ' } };
+  await assert.rejects(api.transitions(j, signal), /incomplete or inconsistent/);
+  // Legacy history response without pagination fields still accepted.
+  override = { kind: 'history', body: baseHistory };
+  assert.equal((await api.transitions(j, signal)).historyHasMore, undefined);
+});
+
+test('risk history distinguishes an empty page from incomplete history', () => {
+  const empty = renderToStaticMarkup(createElement(RiskHistory, {
+    check: { transitions: {
+      journeyId: 'journey', status: 'ACTIVE', dataMode: 'SIMULATED', history: [],
+      notifications: [],
+    } },
+    mode: 'SIMULATED',
+  }));
+  assert.match(empty, /Waiting for the first monitoring check/);
+
+  const incomplete = renderToStaticMarkup(createElement(RiskHistory, {
+    check: { transitions: {
+      journeyId: 'journey', status: 'ACTIVE', dataMode: 'SIMULATED', history: [],
+      historyHasMore: true, historyNextCursor: 'older', notifications: [],
+    } },
+    mode: 'SIMULATED',
+  }));
+  assert.match(incomplete, /Additional records may be available/);
+  assert.doesNotMatch(incomplete, /Waiting for the first monitoring check/);
+});

@@ -39,6 +39,14 @@ export function verdictPresentation(ev: RiskEvaluation, required?: number): Verd
         };
   }
   if (ev.level === 'UNKNOWN') {
+    if (ev.reasons.includes('DEPARTURE_DUE_UNCONFIRMED')) {
+      return {
+        tone: 'UNKNOWN',
+        headline: 'Expected departure passed · unconfirmed',
+        advice: 'Expected departure time has passed without confirmation. Check the official station board or ask station staff.',
+        qualifySafe: false,
+      };
+    }
     return { tone: 'UNKNOWN', advice: IMMEDIATE_ADVICE.UNKNOWN, qualifySafe: false };
   }
   if (ev.transferState === 'ARRIVED_PROGRESS_UNKNOWN' && ev.level === 'SAFE') {
@@ -83,7 +91,7 @@ export function actionWindow(ev: RiskEvaluation, required: number) {
     pessimisticMarginMinutes: buffered, timeUntilDepartureMinutes: remaining } = ev;
   const gap = ev.connectionGapMinutes ?? ev.availableMinutes;
   const arrived = ev.transferState === 'ARRIVED_PROGRESS_UNKNOWN';
-  const now = Date.parse(ev.evaluatedAt);
+  const now = Date.parse(ev.projectedAt ?? ev.evaluatedAt);
   if (!etaA || !etdB || (!arrived && ev.transferState !== 'BEFORE_ARRIVAL') ||
       etaA.provenance === 'scheduled' || !['derived', 'predicted'].includes(etdB.provenance) ||
       arrived !== (etaA.provenance === 'observed') ||
@@ -173,7 +181,9 @@ export function ActionWindow({ evaluation: ev, required }: { evaluation: RiskEva
             <p className="m-0">
               {w.phase === 'elapsed'
                 ? 'An estimated train time has passed without confirmation.'
-                : 'No reliable planning time is available.'}{' '}
+                : ev.reasons.includes('DEPARTURE_DUE_UNCONFIRMED')
+                  ? 'Expected departure time has passed without confirmation.'
+                  : 'No reliable planning time is available.'}{' '}
               {IMMEDIATE_ADVICE.UNKNOWN}
             </p>
             <p className="mt-1 mb-0 text-sm font-semibold">Time needed: {duration(required)}</p>

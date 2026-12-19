@@ -182,9 +182,14 @@ test('B7 post-arrival caution threshold aligns with backend 30 min window and lo
 
 test('B7 post-arrival elapsed, stale, cancelled, shortfall and observed departure remain unambiguous', () => {
   const overdue = b7PostArrival('18:01');
-  assert.equal(overdue.level, 'CRITICAL');
-  assert.equal(actionWindow(overdue, 25).phase, 'elapsed');
-  assert.match(render(overdue, 25), /passed without confirmation/);
+  assert.equal(overdue.level, 'UNKNOWN');
+  assert.ok(overdue.reasons.includes('DEPARTURE_DUE_UNCONFIRMED'));
+  assert.equal(overdue.stale, false);
+  assert.equal(verdictPresentation(overdue, 25).tone, 'UNKNOWN');
+  assert.equal(verdictPresentation(overdue, 25).headline, 'Expected departure passed · unconfirmed');
+  assert.equal(actionWindow(overdue, 25).phase, 'unknown');
+  assert.match(render(overdue, 25), /Expected departure time has passed without confirmation/);
+  assert.doesNotMatch(render(overdue, 25), /Original gap margin|latest arrival|comfortable/i);
 
   const stale = b7PostArrival('17:58', '17:00', '18:00', 25, { stale: true });
   assert.equal(stale.stale, true);
@@ -209,4 +214,25 @@ test('B7 post-arrival elapsed, stale, cancelled, shortfall and observed departur
   const htmlShort = render(shortfall, 25);
   assert.match(htmlShort, /Original shortfall/);
   assert.match(htmlShort, /aw-metric negative/);
+});
+
+test('B7.6B ActionWindow uses projectedAt clock without double-subtracting elapsed time', () => {
+  // Accepted at 17:00 (observed arrival 17:00, predicted dep 18:00, remaining 60 min).
+  // Projected at 17:58 (remaining is ALREADY computed by backend as 2 min).
+  const projected: RiskEvaluation = {
+    ...b7PostArrival('17:58', '17:00', '18:00', 25),
+    evaluatedAt: at('17:00'),
+    projectedAt: at('17:58'),
+    assessmentAgeMinutesA: 0,
+    assessmentAgeMinutesB: 0,
+    ageMinutesA: 10,
+    ageMinutesB: 10,
+    timeUntilDepartureMinutes: 2,
+  };
+  const w = actionWindow(projected, 25);
+  assert.equal(w.phase, 'arrived');
+  assert.equal(w.now, Date.parse(at('17:58')));
+  assert.equal(w.remaining, 2);
+  assert.match(render(projected, 25), /2 min/);
+  assert.doesNotMatch(render(projected, 25), /60 min<\/div>/);
 });

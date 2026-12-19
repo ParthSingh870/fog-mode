@@ -152,6 +152,32 @@ test('predicted next-day departure, destination provenance and invalidation at n
   assert.equal(superseded(r, { evaluatedAt:at('20:00') } as RiskEvaluation), false);
 });
 
+test('read-time projections invalidate obsolete alternatives without treating the projection clock as new evidence', async t => {
+  const { j, r } = await session(t);
+  const risk = {
+    evaluatedAt: r.evaluatedAt,
+    projectedAt: at('20:05'),
+    level: 'CRITICAL',
+    stale: false,
+  } as RiskEvaluation;
+  assert.equal(superseded(r, risk), false, 'projectedAt alone must not invalidate a valid result');
+  assert.equal(superseded(r, { ...risk, projectedAt: at('20:06') }), false,
+    'equivalent projections must not cause repeated invalidation');
+
+  const unknownProjection: RiskEvaluation = {
+    ...risk, level: 'UNKNOWN', reasons: ['DEPARTURE_DUE_UNCONFIRMED'],
+  };
+  assert.equal(searchEligible('ACTIVE', unknownProjection), false);
+  assert.equal(superseded(r, unknownProjection), true,
+    'an eligible ACTIVE result cannot survive a legitimate UNKNOWN projection');
+
+  const safeProjection: RiskEvaluation = { ...risk, level: 'SAFE' };
+  assert.equal(superseded(r, safeProjection), true, 'loss of ACTIVE alternatives eligibility invalidates the result');
+  assert.equal(superseded(r, unknownProjection, 'RESOLVED_MISSED_CONFIRMED'), false,
+    'the backend terminal search window remains status-eligible');
+  assert.equal(j.dataMode, 'SIMULATED');
+});
+
 test('single flight, abort even with late transport response, no automatic retry and cooldown', async t => {
   const { api,j,r,transport } = await session(t);
   let finish!: (r: Response) => void;

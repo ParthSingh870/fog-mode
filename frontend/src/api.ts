@@ -69,10 +69,13 @@ function verifyRisk(result: JourneyRiskResult, journey: PublicJourneySummary) {
       (ev.transferState !== undefined && !['BEFORE_ARRIVAL', 'ARRIVED_PROGRESS_UNKNOWN',
         'TRANSFER_CONFIRMED', 'CONNECTING_DEPARTED'].includes(ev.transferState)) ||
       (ev.ageMinutesA ?? 0) < 0 || (ev.ageMinutesB ?? 0) < 0 ||
-      [ev.sourceUpdatedAtA, ev.sourceUpdatedAtB, ev.scheduledArrivalA, ev.scheduledDepartureB]
+      (ev.assessmentAgeMinutesA ?? 0) < 0 || (ev.assessmentAgeMinutesB ?? 0) < 0 ||
+      [ev.sourceUpdatedAtA, ev.sourceUpdatedAtB, ev.scheduledArrivalA, ev.scheduledDepartureB, ev.projectedAt]
         .some(value => value !== undefined && !timestamp(value)) ||
+      (ev.projectedAt !== undefined && Date.parse(ev.projectedAt) < Date.parse(ev.evaluatedAt)) ||
       (ev.totalBufferMinutes ?? 0) < 0 ||
-      [ev.ageMinutesA, ev.ageMinutesB, ev.availableMinutes, ev.connectionGapMinutes, ev.marginMinutes, ev.timeUntilDepartureMinutes,
+      [ev.ageMinutesA, ev.ageMinutesB, ev.assessmentAgeMinutesA, ev.assessmentAgeMinutesB,
+        ev.availableMinutes, ev.connectionGapMinutes, ev.marginMinutes, ev.timeUntilDepartureMinutes,
         ev.totalBufferMinutes, ev.pessimisticMarginMinutes]
         .some(value => value !== undefined && !Number.isFinite(value))) {
     throw new ApiError(invalid);
@@ -210,6 +213,7 @@ export function journeyApi(base: string, timeout = 10_000) {
           current.interchangeStation !== j.interchangeStation || typeof current.telegramLinked !== 'boolean' ||
           current.trainANumber !== j.trainANumber || current.trainBNumber !== j.trainBNumber ||
           current.trainADate !== j.trainADate || current.trainBDate !== j.trainBDate ||
+          (current.lastCheckedAt !== undefined && !timestamp(current.lastCheckedAt)) ||
           !validStatus(current.status) || detail.lifecycle?.status !== current.status ||
           !levels.includes(detail.lifecycle.confirmedLevel) ||
           [detail.trainASummary, detail.trainBSummary].some((train, i) =>
@@ -225,6 +229,8 @@ export function journeyApi(base: string, timeout = 10_000) {
         '/journeys/' + encodeURIComponent(j.journeyId) + '/history?limit=100', signal);
       if (page?.journeyId !== j.journeyId || page.dataMode !== j.dataMode ||
           !validStatus(page.status) || !Array.isArray(page.history) ||
+          (page.historyHasMore !== undefined && typeof page.historyHasMore !== 'boolean') ||
+          (page.historyNextCursor !== undefined && (typeof page.historyNextCursor !== 'string' || !page.historyNextCursor.trim())) ||
           page.history.some(row => !row || !timestamp(row.evaluatedAt) || row.dataLabel !== j.dataMode ||
             !levels.includes(row.level) || typeof row.stale !== 'boolean' || (row.stale && row.level === 'SAFE') ||
             typeof row.decisionReason !== 'string' ||

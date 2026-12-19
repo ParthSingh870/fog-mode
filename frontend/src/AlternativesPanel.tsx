@@ -159,7 +159,7 @@ function Search({ api, journey, status, evaluation, busy }: Props) {
   }
   const unsupported = journey.dataMode === 'SIMULATED' &&
     (journey.interchangeStation !== 'PNBE' || journey.destinationStation !== 'NDLS');
-  const stale = result?.basis && (expired || superseded(result, evaluation));
+  const stale = result?.basis && (expired || superseded(result, evaluation, status));
   const done = result?.availability === 'NOT_ELIGIBLE' || result?.availability === 'NO_DESTINATION';
   return <section className="panel backup" aria-label="Alternative trains">
     <div className="backup-head">

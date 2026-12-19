@@ -27,17 +27,21 @@ export function classifyFixedBuffer10(frame: AssessmentFrame): RiskLevel {
   const { etaA, etdB, level, transferState, timeUntilDepartureMinutes } = frame.fogMode;
   if (level === 'UNKNOWN' || level === 'MISSED') return level;
   if (!etaA || !etdB) return 'UNKNOWN';
-  if (transferState === 'ARRIVED_PROGRESS_UNKNOWN' &&
-      timeUntilDepartureMinutes !== undefined && timeUntilDepartureMinutes < 0) {
-    return 'CRITICAL';
-  }
   const rawGapMinutes = (Date.parse(etdB.at) - Date.parse(etaA.at)) / 60_000;
   const bufferedMargin = rawGapMinutes - frame.requiredTransferMinutes - FIXED_BUFFER_MINUTES;
   const { safeMin, watchMin, atRiskMin } = ENGINE_CONFIG.thresholdsMinutes;
-  if (bufferedMargin >= safeMin) return 'SAFE';
-  if (bufferedMargin >= watchMin) return 'WATCH';
-  if (bufferedMargin >= atRiskMin) return 'AT_RISK';
-  return 'CRITICAL';
+  const bufferLevel: RiskLevel =
+    bufferedMargin >= safeMin ? 'SAFE'
+      : bufferedMargin >= watchMin ? 'WATCH'
+        : bufferedMargin >= atRiskMin ? 'AT_RISK'
+          : 'CRITICAL';
+  if (transferState === 'ARRIVED_PROGRESS_UNKNOWN' &&
+      timeUntilDepartureMinutes !== undefined && timeUntilDepartureMinutes < 0 &&
+      etdB.provenance !== 'observed' &&
+      (bufferLevel === 'SAFE' || bufferLevel === 'WATCH')) {
+    return 'UNKNOWN';
+  }
+  return bufferLevel;
 }
 
 function assess(frame: AssessmentFrame) {

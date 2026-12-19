@@ -4,8 +4,9 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { startDevStack } from '../../backend/dev/devStack';
-import { PROFILE_MINUTES } from '../../shared/types';
-import { journeyApi } from '../src/api';
+import { PROFILE_MINUTES, type RiskEvaluation } from '../../shared/types';
+import type { PublicJourneyDetailResult } from '../../backend/services/journeyService';
+import { journeyApi, type JourneyRiskResult } from '../src/api';
 import { continuousDemo, demo, prepare } from '../src/journey';
 import { monitorJourney, readRecords, reconcile, type Check } from '../src/monitoring';
 import { Assessment, Monitor, RiskHistory } from '../src/Monitor';
@@ -146,4 +147,161 @@ test('continuous defaults use IST; fixed and offline inputs remain separate', ()
   assert.equal(continuousDemo(new Date('2026-12-20T19:00:00Z')).trainBDate, '2026-12-21');
   assert.equal(demo.trainADate, '2026-12-17');
   assert.equal(simulatedScenarios().length, 7);
+});
+
+test('B7.6B reconcile accepts legitimate UNKNOWN projections without permanent syncing or rewriting history', async t => {
+  const { api, journey, stack } = await stackFor(t);
+  await stack.runNextTick(); // SAFE
+  const summary = await api.summary(journey, signal);
+  const risk = await api.risk(journey, signal);
+  const transitions = await api.transitions(journey, signal);
+  const acceptedAt = risk.evaluation.evaluatedAt;
+  const projectedLater = new Date(Date.parse(acceptedAt) + 16 * 60_000).toISOString();
+  const projectedOlder = new Date(Date.parse(acceptedAt) + 10 * 60_000).toISOString();
+
+  // 1. Accepted SAFE/WATCH + STALE_DATA, DEPARTURE_DUE_UNCONFIRMED, EXPIRED_PREDICTION projections align cleanly.
+  for (const [reason, stale] of [
+    ['STALE_DATA', true],
+    ['DEPARTURE_DUE_UNCONFIRMED', false],
+    ['EXPIRED_PREDICTION', false],
+  ] as const) {
+    const projectedResult = {
+      ...risk,
+      evaluation: {
+        ...risk.evaluation,
+        level: 'UNKNOWN' as const,
+        stale,
+        projectedAt: projectedLater,
+        ageMinutesA: 16,
+        ageMinutesB: 16,
+        assessmentAgeMinutesA: 0,
+        assessmentAgeMinutesB: 0,
+        reasons: [reason],
+      },
+    };
+    const reconciled = reconcile({ summary, result: projectedResult, transitions });
+    assert.equal(reconciled.syncing, false, reason);
+    assert.equal(reconciled.result, projectedResult, reason);
+    assert.equal(transitions.history.at(-1)!.level, 'SAFE', 'must not mutate accepted history');
+    // Older projection of same accepted assessment must NOT overwrite newer projection.
+    const olderProjResult = {
+      ...projectedResult,
+      evaluation: { ...projectedResult.evaluation, projectedAt: projectedOlder },
+    };
+    const staleProj = reconcile({ result: olderProjResult }, reconciled.latestEvaluation, reconciled.latestProjection);
+    assert.equal(staleProj.result, undefined, 'older projection must be rejected');
+    assert.equal(staleProj.syncing, true, 'older projection must stay syncing');
+  }
+
+  // 2. Accepted WATCH + STALE_DATA projection aligns cleanly.
+  await stack.runNextTick(); // WATCH
+  const watchSummary = await api.summary(journey, signal);
+  const watchRisk = await api.risk(journey, signal);
+  const watchTransitions = await api.transitions(journey, signal);
+  const watchProj = {
+    ...watchRisk,
+    evaluation: {
+      ...watchRisk.evaluation,
+      level: 'UNKNOWN' as const,
+      stale: true,
+      projectedAt: new Date(Date.parse(watchRisk.evaluation.evaluatedAt) + 16 * 60_000).toISOString(),
+      reasons: ['STALE_DATA' as const],
+    },
+  };
+  assert.equal(reconcile({ summary: watchSummary, result: watchProj, transitions: watchTransitions }).syncing, false);
+
+  // 3. Unrelated UNKNOWN reason must NOT bypass reconciliation.
+  const unrelatedUnknown = {
+    ...watchRisk,
+    evaluation: {
+      ...watchRisk.evaluation,
+      level: 'UNKNOWN' as const,
+      stale: false,
+      projectedAt: new Date(Date.parse(watchRisk.evaluation.evaluatedAt) + 16 * 60_000).toISOString(),
+      reasons: ['INVALID_TRANSFER_MINUTES' as const],
+    },
+  };
+  assert.equal(reconcile({ summary: watchSummary, result: unrelatedUnknown, transitions: watchTransitions }).syncing, true);
+
+  // 4. Optional history pagination metadata and evidence-age presentation preserve legacy & B7.6B fields.
+  const withEvidenceAge = renderToStaticMarkup(createElement(Assessment, {
+    journey,
+    result: {
+      ...risk,
+      evaluation: {
+        ...risk.evaluation,
+        projectedAt: projectedLater,
+        ageMinutesA: 10,
+        ageMinutesB: 10,
+        assessmentAgeMinutesA: 0,
+        assessmentAgeMinutesB: 0,
+      },
+    },
+    continuous: true,
+    confirmed: 'SAFE',
+    lastCheckedAt: projectedLater,
+  }));
+  assert.match(withEvidenceAge, /Projected /);
+  assert.match(withEvidenceAge, /Last check attempt:/);
+  assert.match(withEvidenceAge, /10 min \(at assessment: 0 min\)/);
+});
+
+test('B7.6B independent summary and risk projection clocks do not cause permanent syncing', async t => {
+  const { api, journey, stack } = await stackFor(t);
+  await stack.runNextTick();
+  const summary = await api.summary(journey, signal);
+  const risk = await api.risk(journey, signal);
+  const evaluatedAt = risk.evaluation.evaluatedAt;
+  const projection = (seconds: number) => new Date(Date.parse(evaluatedAt) + seconds * 1000).toISOString();
+  const summaryProjection = (projectedAt: string, level = summary.currentRisk.evaluation.level,
+    reasons: RiskEvaluation['reasons'] = summary.currentRisk.evaluation.reasons,
+    stale = summary.currentRisk.evaluation.stale): PublicJourneyDetailResult => ({
+      ...summary,
+      currentRisk: { ...summary.currentRisk, evaluation: { ...summary.currentRisk.evaluation, projectedAt, level, reasons, stale } },
+    });
+  const riskProjection = (projectedAt: string, level = risk.evaluation.level,
+    reasons: RiskEvaluation['reasons'] = risk.evaluation.reasons,
+    stale = risk.evaluation.stale): JourneyRiskResult => ({
+      ...risk,
+      evaluation: { ...risk.evaluation, projectedAt, level, reasons, stale },
+    });
+
+  // Summary is 2s later than /risk, but both carry identical accepted evidence and risk.
+  const first = reconcile({ summary: summaryProjection(projection(2)), result: riskProjection(projection(1)) });
+  assert.equal(first.syncing, false);
+  assert.ok(first.result);
+  assert.equal(first.latestProjection, Date.parse(projection(1)));
+
+  // Repeated polling with no new accepted evidence remains aligned as both clocks advance.
+  const repeated = reconcile({ summary: summaryProjection(projection(4)), result: riskProjection(projection(3)) },
+    first.latestEvaluation, first.latestProjection);
+  assert.equal(repeated.syncing, false);
+  assert.ok(repeated.result);
+
+  // Legitimate UNKNOWN projections also reconcile across the independent clocks.
+  const unknownReasons: RiskEvaluation['reasons'] = ['STALE_DATA'];
+  const unknownSummary = summaryProjection(projection(6), 'UNKNOWN', unknownReasons, true);
+  const unknownRisk = riskProjection(projection(5), 'UNKNOWN', unknownReasons, true);
+  const unknown = reconcile({ summary: unknownSummary, result: unknownRisk });
+  assert.equal(unknown.syncing, false);
+  assert.ok(unknown.result);
+
+  // A genuinely newer UNKNOWN accepted assessment still rejects an older positive response.
+  const newerEvaluatedAt = new Date(Date.parse(evaluatedAt) + 60_000).toISOString();
+  const newerUnknownSummary = {
+    ...unknownSummary,
+    currentRisk: { ...unknownSummary.currentRisk, evaluation: {
+      ...unknownSummary.currentRisk.evaluation, evaluatedAt: newerEvaluatedAt, projectedAt: newerEvaluatedAt,
+    } },
+  };
+  const newerUnknown = reconcile({ summary: newerUnknownSummary, result: risk });
+  assert.equal(newerUnknown.result, undefined);
+  assert.equal(newerUnknown.syncing, true);
+
+  // A delayed older /risk response is still rejected against the previous /risk projection.
+  const accepted = reconcile({ summary: summaryProjection(projection(8)), result: riskProjection(projection(7)) });
+  const delayed = reconcile({ summary: summaryProjection(projection(9)), result: riskProjection(projection(6)) },
+    accepted.latestEvaluation, accepted.latestProjection);
+  assert.equal(delayed.result, undefined);
+  assert.equal(delayed.syncing, true);
 });
