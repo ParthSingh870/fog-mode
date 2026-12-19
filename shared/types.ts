@@ -590,11 +590,17 @@ export interface BudgetRepo {
     cycleKey: string,
     limit: number,
     reserveFloor: number,
-    options?: { requireSynced?: boolean }
+    options?: {
+      requireSynced?: boolean;
+      rejectIfProofCampaignOpen?: boolean;
+      campaignKey?: string;
+    }
   ): Promise<{
     allowed: boolean;
+    reason?: string;
     state: BudgetState;
   }>;
+  isProofCampaignOpen?(campaignKey?: string): Promise<boolean>;
   syncFromProvider(params: {
     cycleKey: string;
     used: number;

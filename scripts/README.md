@@ -22,6 +22,7 @@ Implemented in `backend/services/fixtureCollector.ts` + `scripts/collect-fixture
   ```
 
 ### Failure Handling & Resume Guarantees
+- **Active B4 campaign prohibition:** Dry-run (`--confirm` omitted) remains non-mutating and permitted anytime (`0` HTTP, `0` DB/file writes). Confirmed live collection (`--confirm`) checks `PROOF_CAMPAIGN#B4` at preflight and enforces `attribute_not_exists(PK) OR #status = :closedStatus` atomically inside DynamoDB `TransactWriteCommand` during every historical budget reservation (`PROOF_CAMPAIGN_ACTIVE`), failing closed on storage errors with zero fallback to unguarded monthly budget. Any single historical reservation already committed before `proof:begin` completes is ordered before `baselineMonthlyUsed` and is not retroactively cancelled mid-HTTP, while all subsequent historical attempts are rejected.
 - **Rate limit pacing:** Enforces `>= 2200 ms` minimum spacing between upstream HTTP requests (`<= 27 req/min`, under RailRadar's `30/min` limit).
 - **Immediate stop conditions (0 auto-retries):** Aborts cleanly on HTTP `401`, `403`, `429`, `5xx`, network timeout, or `BUDGET_PROTECTED`, persisting `backend/samples/private/fixtures-manifest.json` and `backend/samples/private/fixtures-ledger.jsonl`.
 - **Safe resume & reuse:** Never overwrites existing valid `<train>_<startDate>.json` files (`0` HTTP cost on reuse). Tracks mid-pair partial state (`PARTIAL_A_ONLY`) and failed single-train keys (`failedTrainKeys`) so resumed runs fetch only missing train halves and skip previously failed/not-running runs.

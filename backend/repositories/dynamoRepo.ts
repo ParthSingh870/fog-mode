@@ -1453,6 +1453,23 @@ export class DynamoBudgetRepo implements BudgetRepo {
     return { PK: `BUDGET#${cycleKey.trim()}`, SK: 'RAILRADAR' };
   }
 
+  private campaignKeyObj(campaignKey = 'B4') {
+    const key = campaignKey.trim().toUpperCase() || 'B4';
+    return { PK: `PROOF_CAMPAIGN#${key}`, SK: 'META' };
+  }
+
+  async isProofCampaignOpen(campaignKey = 'B4'): Promise<boolean> {
+    const res = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: this.campaignKeyObj(campaignKey),
+        ConsistentRead: true,
+      })
+    );
+    if (!res.Item) return false;
+    return res.Item.status !== 'CLOSED';
+  }
+
   async get(
     cycleKey: string,
     limit = DEFAULT_BUDGET_LIMIT,
@@ -1486,12 +1503,182 @@ export class DynamoBudgetRepo implements BudgetRepo {
     });
   }
 
+  private buildTryConsumeUpdate(params: {
+    cycleKey: string;
+    activeLimit: number;
+    activeReserve: number;
+    effectiveLimit: number;
+    requireSynced: boolean;
+    nowIso: string;
+  }): {
+    TableName: string;
+    Key: Record<string, unknown>;
+    UpdateExpression: string;
+    ConditionExpression: string;
+    ExpressionAttributeNames: Record<string, string>;
+    ExpressionAttributeValues: Record<string, unknown>;
+  } {
+    if (params.requireSynced) {
+      return {
+        TableName: this.tableName,
+        Key: this.key(params.cycleKey),
+        UpdateExpression: 'SET #used = #used + :one, updatedAt = :updatedAt',
+        ConditionExpression:
+          'attribute_exists(PK) AND isSynced = :trueVal AND #reserveFloor >= :minReserve AND ((attribute_exists(effectiveLimit) AND #used < effectiveLimit) OR (attribute_not_exists(effectiveLimit) AND #used < :effectiveLimit))',
+        ExpressionAttributeNames: {
+          '#used': 'used',
+          '#reserveFloor': 'reserveFloor',
+        },
+        ExpressionAttributeValues: {
+          ':one': 1,
+          ':trueVal': true,
+          ':minReserve': DEFAULT_RESERVE_FLOOR,
+          ':effectiveLimit': params.effectiveLimit,
+          ':updatedAt': params.nowIso,
+        },
+      };
+    }
+
+    return {
+      TableName: this.tableName,
+      Key: this.key(params.cycleKey),
+      UpdateExpression:
+        'SET #used = if_not_exists(#used, :zero) + :one, #limit = if_not_exists(#limit, :limit), #reserveFloor = if_not_exists(#reserveFloor, :reserveFloor), effectiveLimit = if_not_exists(effectiveLimit, :effectiveLimit), isSynced = if_not_exists(isSynced, :falseVal), updatedAt = :updatedAt',
+      ConditionExpression:
+        '(attribute_not_exists(#used) AND :effectiveLimit > :zero) OR (attribute_exists(effectiveLimit) AND #used < effectiveLimit) OR (attribute_not_exists(effectiveLimit) AND #used < :effectiveLimit)',
+      ExpressionAttributeNames: {
+        '#used': 'used',
+        '#limit': 'limit',
+        '#reserveFloor': 'reserveFloor',
+      },
+      ExpressionAttributeValues: {
+        ':zero': 0,
+        ':one': 1,
+        ':limit': params.activeLimit,
+        ':reserveFloor': params.activeReserve,
+        ':falseVal': false,
+        ':effectiveLimit': params.effectiveLimit,
+        ':updatedAt': params.nowIso,
+      },
+    };
+  }
+
+  private async tryConsumeOutsideOpenProofCampaign(
+    cycleKey: string,
+    limit: number,
+    reserveFloor: number,
+    options: { requireSynced?: boolean; campaignKey?: string }
+  ): Promise<{ allowed: boolean; reason?: string; state: BudgetState }> {
+    const campaignKey = (options.campaignKey ?? 'B4').trim().toUpperCase() || 'B4';
+    const requireSynced = Boolean(options.requireSynced);
+    const maxConflictRetries = 8;
+
+    for (let attempt = 0; attempt <= maxConflictRetries; attempt++) {
+      const current = await this.get(cycleKey, limit, reserveFloor);
+      const activeLimit = current.isSynced ? current.limit : limit;
+      const activeReserve = current.isSynced ? current.reserveFloor : reserveFloor;
+      const effectiveLimit = Math.max(0, activeLimit - activeReserve);
+
+      if (requireSynced) {
+        if (!current.isSynced) {
+          return { allowed: false, reason: 'BUDGET_UNSYNCED', state: current };
+        }
+        if (activeReserve < DEFAULT_RESERVE_FLOOR) {
+          return { allowed: false, reason: 'BUDGET_RESERVE_VIOLATED', state: current };
+        }
+      }
+      if (effectiveLimit <= 0) {
+        return { allowed: false, reason: 'BUDGET_PROTECTED', state: current };
+      }
+
+      const updateItem = this.buildTryConsumeUpdate({
+        cycleKey,
+        activeLimit,
+        activeReserve,
+        effectiveLimit,
+        requireSynced,
+        nowIso: new Date().toISOString(),
+      });
+
+      try {
+        await this.doc.send(
+          new TransactWriteCommand({
+            TransactItems: [
+              { Update: updateItem },
+              {
+                ConditionCheck: {
+                  TableName: this.tableName,
+                  Key: this.campaignKeyObj(campaignKey),
+                  ConditionExpression: 'attribute_not_exists(PK) OR #status = :closedStatus',
+                  ExpressionAttributeNames: {
+                    '#status': 'status',
+                  },
+                  ExpressionAttributeValues: {
+                    ':closedStatus': 'CLOSED',
+                  },
+                },
+              },
+            ],
+          })
+        );
+
+        return {
+          allowed: true,
+          state: buildBudgetState({
+            cycleKey,
+            used: current.used + 1,
+            limit: activeLimit,
+            reserveFloor: activeReserve,
+            lastSyncedAt: current.lastSyncedAt,
+            isSynced: current.isSynced,
+          }),
+        };
+      } catch (err) {
+        const reasons = getTransactionCancellationReasons(err);
+        if (isTransactionConflictError(err)) {
+          if (attempt < maxConflictRetries) {
+            await new Promise((r) => setTimeout(r, 5 + Math.floor(Math.random() * 15)));
+            continue;
+          }
+          const state = await this.get(cycleKey, limit, reserveFloor);
+          return { allowed: false, reason: 'BUDGET_TX_CONTENTION', state };
+        }
+        if (reasons) {
+          const state = await this.get(cycleKey, limit, reserveFloor);
+          if (reasons[1] === 'ConditionalCheckFailed') {
+            return { allowed: false, reason: 'PROOF_CAMPAIGN_ACTIVE', state };
+          }
+          if (reasons[0] === 'ConditionalCheckFailed') {
+            return { allowed: false, reason: 'BUDGET_PROTECTED', state };
+          }
+          return { allowed: false, reason: 'BUDGET_TX_CONTENTION', state };
+        }
+        if (isConditionalFailure(err)) {
+          const state = await this.get(cycleKey, limit, reserveFloor);
+          return { allowed: false, reason: 'BUDGET_PROTECTED', state };
+        }
+        throw err;
+      }
+    }
+
+    const finalState = await this.get(cycleKey, limit, reserveFloor);
+    return { allowed: false, reason: 'BUDGET_TX_CONTENTION', state: finalState };
+  }
+
   async tryConsume(
     cycleKey: string,
     limit: number,
     reserveFloor: number,
-    options?: { requireSynced?: boolean }
-  ): Promise<{ allowed: boolean; state: BudgetState }> {
+    options?: {
+      requireSynced?: boolean;
+      rejectIfProofCampaignOpen?: boolean;
+      campaignKey?: string;
+    }
+  ): Promise<{ allowed: boolean; reason?: string; state: BudgetState }> {
+    if (options?.rejectIfProofCampaignOpen) {
+      return this.tryConsumeOutsideOpenProofCampaign(cycleKey, limit, reserveFloor, options);
+    }
+
     const current = await this.get(cycleKey, limit, reserveFloor);
     const activeLimit = current.isSynced ? current.limit : limit;
     const activeReserve = current.isSynced ? current.reserveFloor : reserveFloor;
@@ -1505,22 +1692,14 @@ export class DynamoBudgetRepo implements BudgetRepo {
       try {
         const res = await this.doc.send(
           new UpdateCommand({
-            TableName: this.tableName,
-            Key: this.key(cycleKey),
-            UpdateExpression: 'SET #used = #used + :one, updatedAt = :updatedAt',
-            ConditionExpression:
-              'attribute_exists(PK) AND isSynced = :trueVal AND #reserveFloor >= :minReserve AND ((attribute_exists(effectiveLimit) AND #used < effectiveLimit) OR (attribute_not_exists(effectiveLimit) AND #used < :effectiveLimit))',
-            ExpressionAttributeNames: {
-              '#used': 'used',
-              '#reserveFloor': 'reserveFloor',
-            },
-            ExpressionAttributeValues: {
-              ':one': 1,
-              ':trueVal': true,
-              ':minReserve': DEFAULT_RESERVE_FLOOR,
-              ':effectiveLimit': effectiveLimit,
-              ':updatedAt': new Date().toISOString(),
-            },
+            ...this.buildTryConsumeUpdate({
+              cycleKey,
+              activeLimit,
+              activeReserve,
+              effectiveLimit,
+              requireSynced: true,
+              nowIso: new Date().toISOString(),
+            }),
             ReturnValues: 'ALL_NEW',
           })
         );
@@ -1564,26 +1743,14 @@ export class DynamoBudgetRepo implements BudgetRepo {
     try {
       const res = await this.doc.send(
         new UpdateCommand({
-          TableName: this.tableName,
-          Key: this.key(cycleKey),
-          UpdateExpression:
-            'SET #used = if_not_exists(#used, :zero) + :one, #limit = if_not_exists(#limit, :limit), #reserveFloor = if_not_exists(#reserveFloor, :reserveFloor), effectiveLimit = if_not_exists(effectiveLimit, :effectiveLimit), isSynced = if_not_exists(isSynced, :falseVal), updatedAt = :updatedAt',
-          ConditionExpression:
-            '(attribute_not_exists(#used) AND :effectiveLimit > :zero) OR (attribute_exists(effectiveLimit) AND #used < effectiveLimit) OR (attribute_not_exists(effectiveLimit) AND #used < :effectiveLimit)',
-          ExpressionAttributeNames: {
-            '#used': 'used',
-            '#limit': 'limit',
-            '#reserveFloor': 'reserveFloor',
-          },
-          ExpressionAttributeValues: {
-            ':zero': 0,
-            ':one': 1,
-            ':limit': activeLimit,
-            ':reserveFloor': activeReserve,
-            ':falseVal': false,
-            ':effectiveLimit': effectiveLimit,
-            ':updatedAt': new Date().toISOString(),
-          },
+          ...this.buildTryConsumeUpdate({
+            cycleKey,
+            activeLimit,
+            activeReserve,
+            effectiveLimit,
+            requireSynced: false,
+            nowIso: new Date().toISOString(),
+          }),
           ReturnValues: 'ALL_NEW',
         })
       );
@@ -3283,7 +3450,7 @@ export class DynamoProofCampaignRepo implements ProofCampaignRepo {
                     ':catStr': params.category,
                     ':nowUtc': nowUtc,
                     ':openStatus': 'OPEN',
-                    ':runId': campaign.runId,
+                    ':runId': params.expectedRunId?.trim() || campaign.runId,
                     ':cycleKey': params.cycleKey,
                     ':maxB4Cap': B4_PROOF_MAX_CAP,
                   },

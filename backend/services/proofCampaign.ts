@@ -403,14 +403,27 @@ export class ProofRequestGuard implements BudgetRepo {
   public lastDenialReason?: string;
   public reservedCount = 0;
   private readonly campaignKey: string;
+  private readonly hasExplicitExpectedRunId: boolean;
   private latchedCampaignRunId?: string;
+  private consumeQueue: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: ProofRequestGuardOptions) {
     this.campaignKey = (options.campaignKey ?? DEFAULT_B4_CAMPAIGN_KEY).trim().toUpperCase() || 'B4';
+    const optRunId = (options.expectedRunId ?? '').trim() || undefined;
+    const envRunId = (process.env.FOGMODE_B4_PROOF_RUN_ID ?? '').trim() || undefined;
+    this.hasExplicitExpectedRunId = Boolean(optRunId);
+    const initialRunId = optRunId ?? envRunId;
+    if (initialRunId) {
+      this.latchedCampaignRunId = initialRunId;
+    }
   }
 
   get configOptions(): Readonly<ProofRequestGuardOptions> {
     return this.options;
+  }
+
+  get boundCampaignRunId(): string | undefined {
+    return this.latchedCampaignRunId;
   }
 
   get(cycleKey: string, limit?: number, reserveFloor?: number): Promise<BudgetState> {
@@ -427,16 +440,42 @@ export class ProofRequestGuard implements BudgetRepo {
     return this.options.budgetRepo.syncFromProvider(params);
   }
 
-  async tryConsume(
+  tryConsume(
     cycleKey: string,
     limit: number,
     reserveFloor: number,
-    options?: { requireSynced?: boolean }
-  ): Promise<{ allowed: boolean; state: BudgetState }> {
+    options?: {
+      requireSynced?: boolean;
+      rejectIfProofCampaignOpen?: boolean;
+      campaignKey?: string;
+    }
+  ): Promise<{ allowed: boolean; reason?: string; state: BudgetState }> {
+    // Serialize calls per guard instance so concurrent first-use checks cannot
+    // race and bind the same guard to different campaigns.
+    const run = this.consumeQueue.then(() =>
+      this.tryConsumeSerialized(cycleKey, limit, reserveFloor, options)
+    );
+    this.consumeQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  private async tryConsumeSerialized(
+    cycleKey: string,
+    limit: number,
+    reserveFloor: number,
+    options?: {
+      requireSynced?: boolean;
+      rejectIfProofCampaignOpen?: boolean;
+      campaignKey?: string;
+    }
+  ): Promise<{ allowed: boolean; reason?: string; state: BudgetState }> {
     const deny = async (
       reason: string,
       knownState?: BudgetState
-    ): Promise<{ allowed: boolean; state: BudgetState }> => {
+    ): Promise<{ allowed: boolean; reason: string; state: BudgetState }> => {
       this.lastDenialReason = reason;
       const state =
         knownState ??
@@ -445,7 +484,7 @@ export class ProofRequestGuard implements BudgetRepo {
           limit,
           Math.max(DEFAULT_RESERVE_FLOOR, reserveFloor)
         ));
-      return { allowed: false, state };
+      return { allowed: false, reason, state };
     };
 
     if (this.options.maxRequests !== undefined && this.reservedCount >= this.options.maxRequests) {
@@ -460,9 +499,18 @@ export class ProofRequestGuard implements BudgetRepo {
       return deny('LIVE_OPT_IN_DISABLED');
     }
 
+    const runtimeEnvRunId = (process.env.FOGMODE_B4_PROOF_RUN_ID ?? '').trim() || undefined;
+    if (
+      !this.hasExplicitExpectedRunId &&
+      this.latchedCampaignRunId &&
+      runtimeEnvRunId &&
+      runtimeEnvRunId !== this.latchedCampaignRunId
+    ) {
+      return deny('PROOF_CAMPAIGN_RUN_ID_MISMATCH');
+    }
+
     const campaignRepo = this.options.proofCampaignRepo;
-    const expectedRunId =
-      (this.options.expectedRunId ?? process.env.FOGMODE_B4_PROOF_RUN_ID ?? '').trim() || undefined;
+    const expectedRunId = this.latchedCampaignRunId ?? runtimeEnvRunId;
     const explicitRequired = Boolean(
       this.options.requireActiveCampaign ||
         expectedRunId ||
@@ -484,18 +532,21 @@ export class ProofRequestGuard implements BudgetRepo {
       ) {
         return deny('PROOF_CAMPAIGN_REPO_UNAVAILABLE');
       }
-      const res = await this.options.budgetRepo.tryConsume(cycleKey, limit, reserveFloor, options);
+      const res = await this.options.budgetRepo.tryConsume(cycleKey, limit, reserveFloor, {
+        ...options,
+        rejectIfProofCampaignOpen: true,
+        campaignKey: this.campaignKey,
+      });
       if (res.allowed) {
         this.reservedCount += 1;
         this.lastDenialReason = undefined;
+      } else {
+        this.lastDenialReason = res.reason ?? 'BUDGET_PROTECTED';
       }
       return res;
     }
 
     const campaign = await campaignRepo.get(this.campaignKey);
-    if (campaign?.status === 'OPEN') {
-      this.latchedCampaignRunId = this.latchedCampaignRunId ?? campaign.runId;
-    }
 
     const enforceCampaign =
       explicitRequired ||
@@ -504,10 +555,16 @@ export class ProofRequestGuard implements BudgetRepo {
       (metaResult.status === 'VALID' && metaResult.metadata.status === 'OPEN');
 
     if (!enforceCampaign) {
-      const res = await this.options.budgetRepo.tryConsume(cycleKey, limit, reserveFloor, options);
+      const res = await this.options.budgetRepo.tryConsume(cycleKey, limit, reserveFloor, {
+        ...options,
+        rejectIfProofCampaignOpen: true,
+        campaignKey: this.campaignKey,
+      });
       if (res.allowed) {
         this.reservedCount += 1;
         this.lastDenialReason = undefined;
+      } else {
+        this.lastDenialReason = res.reason ?? 'BUDGET_PROTECTED';
       }
       return res;
     }
@@ -524,8 +581,17 @@ export class ProofRequestGuard implements BudgetRepo {
       return deny('PROOF_CAMPAIGN_CLOSED');
     }
 
-    if (expectedRunId && campaign.runId !== expectedRunId) {
+    const candidateRunId = campaign.runId.trim();
+    if (!candidateRunId) {
+      return deny('PROOF_CAMPAIGN_INVALID');
+    }
+
+    if (expectedRunId && candidateRunId !== expectedRunId) {
       return deny('PROOF_CAMPAIGN_RUN_ID_MISMATCH');
+    }
+
+    if (campaign.cycleKey !== cycleKey) {
+      return deny('PROOF_CAMPAIGN_CYCLE_MISMATCH');
     }
 
     if (metaResult.status === 'INVALID') {
@@ -551,16 +617,37 @@ export class ProofRequestGuard implements BudgetRepo {
       }
     }
 
+    // Bind the authoritative transaction to either the previously bound runId or the
+    // validated candidate runId so campaign replacement mid-flight fails atomically.
+    const targetRunId = expectedRunId ?? candidateRunId;
     const nowUtc = toUtcIso((this.options.nowIso ? this.options.nowIso() : new Date().toISOString()));
     const txRes = await campaignRepo.tryConsumeWithBudget({
       campaignKey: this.campaignKey,
-      expectedRunId,
+      expectedRunId: targetRunId,
       cycleKey,
       limit,
       reserveFloor: Math.max(DEFAULT_RESERVE_FLOOR, reserveFloor),
       category: this.options.category,
       nowUtcIso: nowUtc,
     });
+
+    if (!this.latchedCampaignRunId) {
+      if (txRes.allowed) {
+        const confirmedRunId = txRes.campaign?.runId?.trim();
+        if (confirmedRunId && confirmedRunId !== targetRunId) {
+          this.latchedCampaignRunId = targetRunId;
+          return deny('PROOF_CAMPAIGN_RUN_ID_MISMATCH', txRes.budgetState);
+        }
+        this.latchedCampaignRunId = confirmedRunId || targetRunId;
+      } else if (
+        txRes.reason === 'PROOF_CAMPAIGN_RUN_ID_MISMATCH' ||
+        txRes.reason === 'PROOF_CAMPAIGN_CLOSED' ||
+        txRes.reason === 'PROOF_CAMPAIGN_CAP_REACHED' ||
+        txRes.reason === 'MONTHLY_BUDGET_EXHAUSTED'
+      ) {
+        this.latchedCampaignRunId = targetRunId;
+      }
+    }
 
     if (!txRes.allowed) {
       return deny(txRes.reason ?? 'PROOF_CAMPAIGN_DENIED', txRes.budgetState);
@@ -614,6 +701,9 @@ export async function beginProofCampaign(
 }> {
   if (!options.confirm) {
     throw new Error('Refusing proof:begin without explicit --confirm flag.');
+  }
+  if (options.runId !== undefined && !options.runId.trim()) {
+    throw new Error('Invalid explicit runId: must be a non-empty string when supplied.');
   }
   const cap = options.cap ?? B4_PROOF_MAX_CAP;
   if (!Number.isInteger(cap) || cap < 1 || cap > B4_PROOF_MAX_CAP) {
