@@ -207,6 +207,7 @@ test('B7 post-arrival SAFE with 2 min remaining avoids green SAFE verdict while 
   assert.match(html, /2 min until expected departure\./);
   assert.match(html, /Your transfer progress is unknown\. Check your platform and connecting train status now\./);
   assert.match(html, /Evaluated risk is SAFE based on the original transfer gap \(60 min\)/);
+  assert.match(html, /<details class="verdict-details"><summary>/);
   assert.match(html, /risk-badge risk-SAFE/);
   assert.match(html, /Evaluated risk: SAFE/);
   assert.match(html, /Confirmed alert level: SAFE/);

@@ -48,7 +48,24 @@ test('Setup renders structured journey legs, profile descriptions and demo actio
     'Suitcases or heavy bags',
     `${PROFILE_MINUTES.luggage} min`,
     `${PROFILE_MINUTES.senior} min`,
+    'overnight journeys',
+    'Railway station code where you change trains.',
   ]) {
     assert.ok(html.includes(expected), expected);
   }
+});
+
+test('Setup custom profile explains whole-minute transfer assumption', () => {
+  const html = renderToStaticMarkup(createElement(Setup, {
+    mode: 'SIMULATED',
+    values: { ...demo, profilePreset: 'custom', customMinutes: '30' },
+    update() {},
+    submit() {},
+    pending: false,
+    continuous: true,
+    active: false,
+    failure: '',
+  }));
+  assert.match(html, /aria-describedby="custom-minutes-help"/);
+  assert.match(html, /Whole minutes \(1–240\) you need from arrival to reaching the connecting train\./);
 });

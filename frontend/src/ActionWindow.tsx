@@ -51,7 +51,9 @@ export function verdictPresentation(ev: RiskEvaluation, required?: number): Verd
         qualifySafe: true,
       };
     }
-    if (rem !== undefined && Number.isFinite(rem) && required !== undefined && rem < required) {
+    // Align with backend explanation caution window (30 min) while also respecting longer profiles.
+    const cautionWindowMinutes = Math.max(required ?? 0, 30);
+    if (rem !== undefined && Number.isFinite(rem) && rem < cautionWindowMinutes) {
       return {
         tone: 'WATCH',
         headline: 'Departure approaching',
@@ -243,41 +245,44 @@ export function ActionWindow({ evaluation: ev, required }: { evaluation: RiskEva
         </div>
       </div>
 
-      <div className="aw-bars">
-        <div className="aw-bar-row">
-          <p>
-            <span>{w.phase === 'arrived' ? 'Original' : 'Expected'} transfer gap</span>
-            <span className="tabular">{w.gap < 0 ? 'Departure precedes arrival by ' + duration(-w.gap) : duration(w.gap)}</span>
-          </p>
-          <div className="aw-track" aria-hidden="true">
-            <span className="aw-seg-gap" style={width(w.gap)} />
+      <details className="aw-details">
+        <summary>Gap breakdown &amp; calculation details</summary>
+        <div className="aw-bars">
+          <div className="aw-bar-row">
+            <p>
+              <span>{w.phase === 'arrived' ? 'Original' : 'Expected'} transfer gap</span>
+              <span className="tabular">{w.gap < 0 ? 'Departure precedes arrival by ' + duration(-w.gap) : duration(w.gap)}</span>
+            </p>
+            <div className="aw-track" aria-hidden="true">
+              <span className="aw-seg-gap" style={width(w.gap)} />
+            </div>
+          </div>
+          <div className="aw-bar-row">
+            <p>
+              <span>Transfer {duration(required)} + uncertainty buffer {duration(w.buffer)}</span>
+              <span className="tabular">{duration(total)} needed</span>
+            </p>
+            <div className="aw-track" aria-hidden="true">
+              <span className="aw-seg-req" style={width(required)} />
+              <span className="aw-seg-buf" style={width(w.buffer)} />
+            </div>
+          </div>
+          <div className="aw-legend" aria-hidden="true">
+            <span className="aw-legend-item">
+              <span className="aw-swatch aw-seg-gap" />
+              {w.phase === 'arrived' ? 'Original gap' : 'Available gap'}
+            </span>
+            <span className="aw-legend-item"><span className="aw-swatch aw-seg-req" />Required transfer</span>
+            <span className="aw-legend-item"><span className="aw-swatch aw-seg-buf" />Uncertainty buffer</span>
           </div>
         </div>
-        <div className="aw-bar-row">
-          <p>
-            <span>Transfer {duration(required)} + uncertainty buffer {duration(w.buffer)}</span>
-            <span className="tabular">{duration(total)} needed</span>
-          </p>
-          <div className="aw-track" aria-hidden="true">
-            <span className="aw-seg-req" style={width(required)} />
-            <span className="aw-seg-buf" style={width(w.buffer)} />
-          </div>
-        </div>
-        <div className="aw-legend" aria-hidden="true">
-          <span className="aw-legend-item">
-            <span className="aw-swatch aw-seg-gap" />
-            {w.phase === 'arrived' ? 'Original gap' : 'Available gap'}
-          </span>
-          <span className="aw-legend-item"><span className="aw-swatch aw-seg-req" />Required transfer</span>
-          <span className="aw-legend-item"><span className="aw-swatch aw-seg-buf" />Uncertainty buffer</span>
-        </div>
-      </div>
 
-      <p className="aw-meta tabular">
-        {w.phase === 'arrived' ? 'Observed' : 'Expected'} arrival {clock.format(w.arrival)} · Expected departure {clock.format(w.departure)} IST ·{' '}
-        Until expected departure at check: <b>{duration(w.remaining)}</b> ·{' '}
-        {w.phase === 'arrived' ? 'Original gap margins only · Raw ' : 'Raw margin '}<b>{margin(w.raw)}</b> · Buffered <b>{margin(w.buffered)}</b>
-      </p>
+        <p className="aw-meta tabular">
+          {w.phase === 'arrived' ? 'Observed' : 'Expected'} arrival {clock.format(w.arrival)} · Expected departure {clock.format(w.departure)} IST ·{' '}
+          Until expected departure at check: <b>{duration(w.remaining)}</b> ·{' '}
+          {w.phase === 'arrived' ? 'Original gap margins only · Raw ' : 'Raw margin '}<b>{margin(w.raw)}</b> · Buffered <b>{margin(w.buffered)}</b>
+        </p>
+      </details>
     </section>
   );
 }

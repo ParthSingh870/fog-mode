@@ -156,15 +156,15 @@ export function Assessment({ journey: j, result, continuous = false, confirmed, 
       </div>
 
       {continuous && (
-        <div className="verdict-policy">
-          <span>
+        <details className="verdict-details">
+          <summary>
             Evaluated risk: {ev.level.replace('_', ' ')} ·{' '}
             <strong>Confirmed alert level: {confirmed?.replace('_', ' ') ?? 'Unavailable for this check'}</strong>
-          </span>
-          <span className="verdict-policy-note">
+          </summary>
+          <p className="verdict-policy-note">
             Confirmed alert policy can differ from evaluated risk while fresh updates are being verified.
-          </span>
-        </div>
+          </p>
+        </details>
       )}
     </section>
 

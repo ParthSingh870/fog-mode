@@ -66,7 +66,17 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
           autoCapitalize={station ? 'characters' : 'off'}
           onChange={e => change(name, station ? e.target.value.toUpperCase() : e.target.value)}
           aria-invalid={!!errors[name]}
-          aria-describedby={errors[name] ? name + '-error' : name === 'destinationStation' ? 'destination-help' : undefined}
+          aria-describedby={
+            errors[name]
+              ? name + '-error'
+              : name === 'destinationStation'
+                ? 'destination-help'
+                : name === 'interchangeStation'
+                  ? 'interchange-help'
+                  : name === 'customMinutes'
+                    ? 'custom-minutes-help'
+                    : undefined
+          }
           className={station ? 'uppercase tabular' : 'tabular'}
         />
       </div>
@@ -136,6 +146,7 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
           <div className="route-step via">
             <span className="step-tag">2 · Interchange station</span>
             {field('interchangeStation', 'Station code', 'e.g. PNBE')}
+            <p className="intro" id="interchange-help">Railway station code where you change trains.</p>
           </div>
 
           <div className="route-step">
@@ -157,7 +168,7 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
 
         <p className="note">
           <Info size={16} aria-hidden />
-          <span>Enter the date each train starts from its origin station, not necessarily the interchange date.</span>
+          <span>Enter the date each train starts from its origin station. For overnight journeys, this may be the day before you change trains.</span>
         </p>
       </section>
 
@@ -166,7 +177,7 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
           <Footprints size={20} aria-hidden />
           <h2 id="transfer">Transfer profile</h2>
         </div>
-        <p className="intro">Choose how much station time you need between platforms so alerts reflect your pace.</p>
+        <p className="intro">Choose how much station time you need from arrival to reaching the connecting train, including luggage, stairs or lifts.</p>
 
         <fieldset disabled={pending} className="profile-grid">
           <legend className="sr-only">Passenger transfer profile</legend>
@@ -198,6 +209,7 @@ export function Setup({ mode, values, update, submit, pending, failure, continuo
         {values.profilePreset === 'custom' && (
           <div className="mt-4">
             {field('customMinutes', 'Custom transfer time (minutes)', '1–240')}
+            <p className="intro" id="custom-minutes-help">Whole minutes (1–240) you need from arrival to reaching the connecting train.</p>
           </div>
         )}
 

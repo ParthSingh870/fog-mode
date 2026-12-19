@@ -18,13 +18,14 @@ function render(state: Playback, passenger = luggage) {
   }));
 }
 
-test('initial screen selects the connecting train, with seven scenarios and no spoilers', () => {
+test('initial screen selects Featured Patna, with seven scenarios, core message and no spoilers', () => {
   const html = renderToStaticMarkup(createElement(Replay, { scenarios }));
-  assert.match(html, /value="recovery" selected/);
+  assert.match(html, /value="patna" selected/);
   for (const s of scenarios) assert.ok(html.includes('value="' + s.id + '"'));
+  assert.match(html, /Same trains\. Different passengers\. Different connection decisions\./);
   assert.match(html, /SIMULATED/);
-  assert.match(html, /16:30/);
-  assert.doesNotMatch(html, /18:20|17:12|16:40|CRITICAL/);
+  assert.match(html, /08:50/);
+  assert.doesNotMatch(html, /10:06|09:33|CRITICAL|Retrospective outcome/);
 });
 
 test('pause, restart and switch stop playback; late advances are ignored', () => {

@@ -160,6 +160,26 @@ test('B7 post-arrival SAFE with substantial remaining time keeps neutral tone an
   assert.doesNotMatch(html, /Remaining margin|Available gap|aw-metric positive|before you transfer|comfortable/i);
 });
 
+test('B7 post-arrival caution threshold aligns with backend 30 min window and longer profiles', () => {
+  // 28 min remaining with 25 min required matches backend remMins < 30 caution window.
+  const ev28 = b7PostArrival('17:32', '17:00', '18:00', 25);
+  assert.equal(ev28.level, 'SAFE');
+  assert.equal(ev28.timeUntilDepartureMinutes, 28);
+  assert.equal(verdictPresentation(ev28, 25).tone, 'WATCH');
+  assert.equal(verdictPresentation(ev28, 25).headline, 'Departure approaching');
+
+  // 40 min remaining with 45 min required (extra mobility) on a SAFE original gap (80 min) also triggers caution.
+  const evLong = b7PostArrival('17:40', '17:00', '18:20', 45);
+  assert.equal(evLong.level, 'SAFE');
+  assert.equal(evLong.timeUntilDepartureMinutes, 40);
+  assert.equal(verdictPresentation(evLong, 45).tone, 'WATCH');
+  assert.equal(verdictPresentation(evLong, 45).headline, 'Departure approaching');
+
+  // Expandable details preserve calculation breakdown accessibly.
+  const html = render(ev28, 25);
+  assert.match(html, /<details class="aw-details"><summary>Gap breakdown &amp; calculation details<\/summary>/);
+});
+
 test('B7 post-arrival elapsed, stale, cancelled, shortfall and observed departure remain unambiguous', () => {
   const overdue = b7PostArrival('18:01');
   assert.equal(overdue.level, 'CRITICAL');
