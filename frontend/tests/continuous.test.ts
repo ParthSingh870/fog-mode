@@ -4,7 +4,11 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { startDevStack } from '../../backend/dev/devStack';
+import { createInMemoryRepos } from '../../backend/repositories/inMemoryRepo';
+import { getJourneyHistory, getJourneyRisk, getJourneySummary, createJourney } from '../../backend/services/journeyService';
 import { PROFILE_MINUTES, type RiskEvaluation } from '../../shared/types';
+import type { TrainSnapshot } from '../../shared/types';
+import { evaluate } from '../../shared/engine/evaluate';
 import type { PublicJourneyDetailResult } from '../../backend/services/journeyService';
 import { journeyApi, type JourneyRiskResult } from '../src/api';
 import { continuousDemo, demo, prepare } from '../src/journey';
@@ -612,6 +616,20 @@ test('M18H.2 table-driven exceptional projections and invalid assessments', asyn
   const malformedHistory = makeHistory({ ...confirmedUnknown, level: 'MISSED', stale: false,
     missedCertainty: undefined });
   const validUnknown = makeUnknown('STALE_DATA', true);
+  const confirmedMissed = {
+    ...risk.evaluation,
+    level: 'MISSED' as const,
+    stale: false,
+    missedCertainty: 'CONFIRMED' as const,
+    transferState: 'CONNECTING_DEPARTED' as const,
+    reasons: ['MISSED_CONFIRMED' as const],
+    projectedAt: at(2),
+  };
+  const estimatedMissed = {
+    ...confirmedMissed,
+    missedCertainty: 'ESTIMATED' as const,
+    reasons: ['MISSED_ESTIMATED' as const],
+  };
   const invalidCases: Array<{ name: string; check: () => ReturnType<typeof reconcile> }> = [
     {
       name: 'UNKNOWN cannot override MISSED_CONFIRMED',
@@ -667,6 +685,27 @@ test('M18H.2 table-driven exceptional projections and invalid assessments', asyn
         missedCertainty: 'ESTIMATED', transferState: 'CONNECTING_DEPARTED', reasons: ['MISSED_ESTIMATED'], }),
     },
     {
+      name: 'MISSED_CONFIRMED projection disagrees with MISSED_ESTIMATED history',
+      check: () => makeCheck(confirmedMissed, { ...confirmedMissed, projectedAt: at(1) },
+        makeHistory(estimatedMissed)),
+    },
+    {
+      name: 'MISSED_ESTIMATED projection disagrees with MISSED_CONFIRMED history',
+      check: () => makeCheck(estimatedMissed, { ...estimatedMissed, projectedAt: at(1) },
+        makeHistory(confirmedMissed)),
+    },
+    {
+      name: 'non-UNKNOWN history disagreement without projection clock',
+      check: () => makeCheck(
+        { ...risk.evaluation, level: 'SAFE', stale: false, projectedAt: undefined,
+          reasons: ['SAFE_MARGIN' as const] },
+        { ...risk.evaluation, level: 'SAFE', stale: false, projectedAt: at(1),
+          reasons: ['SAFE_MARGIN' as const] },
+        makeHistory({ ...risk.evaluation, level: 'CRITICAL', reasons: ['CRITICAL_MARGIN_NEGATIVE'],
+          stale: false }),
+      ),
+    },
+    {
       name: 'incompatible UNKNOWN endpoint assessments',
       check: () => makeCheck({ ...validUnknown, reasons: ['TRAIN_A_CANCELLED'] },
         { ...validUnknown, reasons: ['TRAIN_B_CANCELLED'], projectedAt: at(1) }, makeHistory(validUnknown)),
@@ -677,4 +716,379 @@ test('M18H.2 table-driven exceptional projections and invalid assessments', asyn
     assert.equal(reconciled.result, undefined, item.name);
     assert.equal(reconciled.syncing, true, item.name);
   }
+});
+
+test('B9-01 actual journey service projections reconcile without rewriting accepted history', async () => {
+  const repos = createInMemoryRepos();
+  const t0 = '2026-12-20T10:00:00+05:30';
+  const addMinutes = (iso: string, minutes: number) =>
+    new Date(Date.parse(iso) + minutes * 60_000).toISOString();
+  const observations: Array<Record<string, unknown>> = [];
+
+  const makeSnapshot = (trainNumber: string, date: string, call: TrainSnapshot['calls'][number]): TrainSnapshot => ({
+    trainNumber,
+    startDate: date,
+    calls: [call],
+    sourceUpdatedAt: t0,
+    fetchedAt: t0,
+    label: 'LIVE',
+    source: 'railradar',
+  });
+
+  for (const [gap, acceptedLevel, projectedLevel] of [
+    [33, 'CRITICAL', 'AT_RISK'],
+    [43, 'AT_RISK', 'WATCH'],
+    [63, 'WATCH', 'SAFE'],
+  ] as const) {
+    const etaA = addMinutes(t0, 41);
+    const departureB = addMinutes(etaA, gap);
+    const trainA = makeSnapshot('993' + gap, '2026-12-20', {
+      stationCode: 'PNBE',
+      scheduledArrival: etaA,
+      arrival: { at: etaA, provenance: 'predicted' },
+    });
+    const trainB = makeSnapshot('994' + gap, '2026-12-20', {
+      stationCode: 'PNBE',
+      scheduledDeparture: departureB,
+      departure: { at: departureB, provenance: 'predicted' },
+    });
+    const nowEpoch = Math.floor(Date.parse(t0) / 1000);
+    await repos.snapshots.put(trainA, nowEpoch + 7200, nowEpoch);
+    await repos.snapshots.put(trainB, nowEpoch + 7200, nowEpoch);
+    const created = await createJourney({
+      trainANumber: trainA.trainNumber,
+      trainADate: trainA.startDate,
+      trainBNumber: trainB.trainNumber,
+      trainBDate: trainB.startDate,
+      interchangeStation: 'PNBE',
+      profilePreset: 'luggage',
+      dataMode: 'LIVE',
+    }, repos, { nowIso: t0 });
+    const accepted = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: t0,
+      mode: 'live',
+    });
+    assert.equal(accepted.level, acceptedLevel, `accepted level for gap ${gap}`);
+    const journey = (await repos.journeys.getById(created.journeyId))!;
+    const leaseUntil = addMinutes(t0, 1);
+    const lease = await repos.journeys.claimLease(created.journeyId, `b9-${gap}`, t0, leaseUntil);
+    assert.ok(lease);
+    const committed = await repos.journeys.commitTickEvaluation({
+      journeyId: created.journeyId,
+      leaseToken: lease!,
+      commitNowIso: t0,
+      updates: {
+        alertState: journey.alertState,
+        lastRisk: accepted,
+        lastCheckedAt: t0,
+        lastProcessedTickId: `b9-${gap}`,
+        lastTickScheduledAt: t0,
+        nextCheckAt: addMinutes(t0, 15),
+        updatedAt: t0,
+      },
+      riskEntry: {
+        journeyId: created.journeyId,
+        evaluatedAt: accepted.evaluatedAt,
+        tickId: `b9-${gap}`,
+        tickScheduledAt: t0,
+        evaluation: accepted,
+        decisionReason: 'B9-01_ACCEPTED',
+        assessmentDisposition: 'ACCEPTED',
+        notified: false,
+      },
+      riskTtlEpochSeconds: nowEpoch + 7200,
+      tickId: `b9-${gap}`,
+      tickScheduledAtIso: t0,
+      tickTtlEpochSeconds: nowEpoch + 7200,
+    });
+    assert.equal(committed.committed, true);
+    const baselineSummary = await getJourneySummary(created.journeyId, repos, { nowIso: t0 });
+    const baselineConfirmedLevel = baselineSummary.lifecycle.confirmedLevel;
+
+    for (const offset of [1, 5, 15]) {
+      // Independent endpoint clocks are intentional: summary is read first,
+      // then /risk one minute later, with the same accepted evidence.
+      const summary = await getJourneySummary(created.journeyId, repos, { nowIso: addMinutes(t0, offset) });
+      const risk = await getJourneyRisk(created.journeyId, repos, { nowIso: addMinutes(t0, offset + 1) });
+      const history = await getJourneyHistory(created.journeyId, repos, { nowIso: addMinutes(t0, offset + 1) });
+      const reconciled = reconcile({
+        summary,
+        result: risk,
+        transitions: history,
+      });
+      observations.push({
+        gap,
+        offset,
+        acceptedLevel: accepted.level,
+        projectedSummaryLevel: summary.currentRisk.evaluation.level,
+        projectedRiskLevel: risk.evaluation.level,
+        evaluatedAt: risk.evaluation.evaluatedAt,
+        summaryProjectedAt: summary.currentRisk.evaluation.projectedAt,
+        riskProjectedAt: risk.evaluation.projectedAt,
+        sourceUpdatedAtA: risk.evaluation.sourceUpdatedAtA,
+        sourceUpdatedAtB: risk.evaluation.sourceUpdatedAtB,
+        historyLevel: history.history.at(-1)?.level,
+        confirmedLevel: summary.lifecycle.confirmedLevel,
+        syncing: reconciled.syncing,
+      });
+      assert.equal(summary.currentRisk.evaluation.level, projectedLevel, `summary gap ${gap} +${offset}`);
+      if (risk.evaluation.level === 'UNKNOWN') {
+        assert.ok(risk.evaluation.reasons.includes('STALE_DATA'), `stale risk gap ${gap} +${offset}`);
+      } else {
+        assert.equal(risk.evaluation.level, projectedLevel, `risk gap ${gap} +${offset}`);
+      }
+      assert.equal(risk.evaluation.evaluatedAt, accepted.evaluatedAt);
+      assert.notEqual(summary.currentRisk.evaluation.projectedAt, risk.evaluation.projectedAt);
+      assert.equal(history.history.at(-1)?.level, acceptedLevel);
+      assert.equal(reconciled.result?.evaluation.level, risk.evaluation.level);
+      assert.equal(reconciled.syncing, false);
+      assert.equal(summary.lifecycle.confirmedLevel, baselineConfirmedLevel);
+    }
+  }
+  assert.equal(observations.length, 9);
+});
+
+test('M18H.3 exact projection and MISSED certainty acceptance matrix', async () => {
+  const t0 = '2026-12-19T11:17:00+05:30';
+  const addMinutes = (iso: string, minutes: number) =>
+    new Date(Date.parse(iso) + minutes * 60_000).toISOString();
+  const projectionCases = [
+    { gap: 33, accepted: 'CRITICAL', levels: ['CRITICAL', 'AT_RISK', 'AT_RISK', 'AT_RISK', 'UNKNOWN'] },
+    { gap: 43, accepted: 'AT_RISK', levels: ['AT_RISK', 'WATCH', 'WATCH', 'WATCH', 'UNKNOWN'] },
+    { gap: 63, accepted: 'WATCH', levels: ['WATCH', 'SAFE', 'SAFE', 'SAFE', 'UNKNOWN'] },
+  ] as const;
+  const offsets = [0, 1, 5, 15, 16] as const;
+  const caseResults: string[] = [];
+
+  const makeSnapshot = (trainNumber: string, call: TrainSnapshot['calls'][number]): TrainSnapshot => ({
+    trainNumber,
+    startDate: '2026-12-19',
+    calls: [call],
+    sourceUpdatedAt: t0,
+    fetchedAt: t0,
+    label: 'LIVE',
+    source: 'railradar',
+  });
+
+  for (const item of projectionCases) {
+    const repos = createInMemoryRepos();
+    const etaA = addMinutes(t0, 41);
+    const departureB = addMinutes(etaA, item.gap);
+    const trainA = makeSnapshot(`1833${item.gap}`, {
+      stationCode: 'PNBE',
+      scheduledArrival: etaA,
+      arrival: { at: etaA, provenance: 'predicted' },
+    });
+    const trainB = makeSnapshot(`1834${item.gap}`, {
+      stationCode: 'PNBE',
+      scheduledDeparture: departureB,
+      departure: { at: departureB, provenance: 'predicted' },
+    });
+    const nowEpoch = Math.floor(Date.parse(t0) / 1000);
+    await repos.snapshots.put(trainA, nowEpoch + 7200, nowEpoch);
+    await repos.snapshots.put(trainB, nowEpoch + 7200, nowEpoch);
+    const created = await createJourney({
+      trainANumber: trainA.trainNumber,
+      trainADate: trainA.startDate,
+      trainBNumber: trainB.trainNumber,
+      trainBDate: trainB.startDate,
+      interchangeStation: 'PNBE',
+      profilePreset: 'luggage',
+      dataMode: 'LIVE',
+    }, repos, { nowIso: t0 });
+    const acceptedJourneyId = created.journeyId;
+    const accepted = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: t0,
+      mode: 'live',
+    });
+    assert.equal(accepted.level, item.accepted);
+    const journey = (await repos.journeys.getById(acceptedJourneyId))!;
+    const lease = await repos.journeys.claimLease(acceptedJourneyId, `m183-${item.gap}`, t0, addMinutes(t0, 1));
+    assert.ok(lease);
+    const committed = await repos.journeys.commitTickEvaluation({
+      journeyId: acceptedJourneyId,
+      leaseToken: lease!,
+      commitNowIso: t0,
+      updates: {
+        alertState: journey.alertState,
+        lastRisk: accepted,
+        lastCheckedAt: t0,
+        lastProcessedTickId: `m183-${item.gap}`,
+        lastTickScheduledAt: t0,
+        nextCheckAt: addMinutes(t0, 15),
+        updatedAt: t0,
+      },
+      riskEntry: {
+        journeyId: acceptedJourneyId,
+        evaluatedAt: accepted.evaluatedAt,
+        tickId: `m183-${item.gap}`,
+        tickScheduledAt: t0,
+        evaluation: accepted,
+        decisionReason: 'M18H.3_ACCEPTED',
+        assessmentDisposition: 'ACCEPTED',
+        notified: false,
+      },
+      riskTtlEpochSeconds: nowEpoch + 7200,
+      tickId: `m183-${item.gap}`,
+      tickScheduledAtIso: t0,
+      tickTtlEpochSeconds: nowEpoch + 7200,
+    });
+    assert.equal(committed.committed, true);
+    const baseline = (await repos.journeys.getById(acceptedJourneyId))!;
+    const baselineAlertState = JSON.stringify(baseline.alertState);
+    const baselineSummary = await getJourneySummary(acceptedJourneyId, repos, { nowIso: t0 });
+    const baselineHistory = await getJourneyHistory(acceptedJourneyId, repos, { nowIso: t0 });
+    const baselineNotifications = (await repos.notifications.listByJourney(acceptedJourneyId)).length;
+
+    for (const [index, offset] of offsets.entries()) {
+      const nowIso = addMinutes(t0, offset);
+      const summary = await getJourneySummary(acceptedJourneyId, repos, { nowIso });
+      const risk = await getJourneyRisk(acceptedJourneyId, repos, { nowIso });
+      const history = await getJourneyHistory(acceptedJourneyId, repos, { nowIso });
+      const reconciled = reconcile({ summary, result: risk, transitions: history });
+      const caseName = `projection gap ${item.gap} T+${offset}`;
+      assert.equal(summary.currentRisk.evaluation.level, item.levels[index], caseName);
+      assert.equal(risk.evaluation.level, item.levels[index], caseName);
+      assert.ok(reconciled.result, caseName);
+      assert.equal(reconciled.result?.evaluation.level, item.levels[index], caseName);
+      assert.equal(reconciled.syncing, false, caseName);
+      assert.equal(summary.currentRisk.evaluation.evaluatedAt, accepted.evaluatedAt, caseName);
+      assert.equal(risk.evaluation.evaluatedAt, accepted.evaluatedAt, caseName);
+      assert.equal(summary.currentRisk.evaluation.sourceUpdatedAtA, t0, caseName);
+      assert.equal(summary.currentRisk.evaluation.sourceUpdatedAtB, t0, caseName);
+      assert.equal(risk.evaluation.sourceUpdatedAtA, t0, caseName);
+      assert.equal(risk.evaluation.sourceUpdatedAtB, t0, caseName);
+      assert.deepEqual(history.history, baselineHistory.history, caseName);
+      assert.equal(summary.lifecycle.confirmedLevel, baselineSummary.lifecycle.confirmedLevel, caseName);
+      assert.equal((await repos.notifications.listByJourney(acceptedJourneyId)).length, baselineNotifications, caseName);
+      assert.equal(JSON.stringify((await repos.journeys.getById(acceptedJourneyId))!.alertState), baselineAlertState, caseName);
+      if (offset === 16) {
+        assert.equal(risk.evaluation.level, 'UNKNOWN', caseName);
+        assert.equal(risk.evaluation.stale, true, caseName);
+        assert.ok(risk.evaluation.reasons.includes('STALE_DATA'), caseName);
+      }
+      caseResults.push(`PASS ${caseName}`);
+    }
+  }
+
+  const missedCases = [
+    { name: 'consistent MISSED_CONFIRMED', certainty: 'CONFIRMED' as const },
+    { name: 'consistent MISSED_ESTIMATED', certainty: 'ESTIMATED' as const },
+  ];
+  const missedChecks: Array<{
+    name: string;
+    endpoints: 'CONFIRMED' | 'ESTIMATED';
+    history: 'CONFIRMED' | 'ESTIMATED';
+    expected: boolean;
+  }> = [
+    ...missedCases.map(item => ({ name: item.name, endpoints: item.certainty, history: item.certainty, expected: true })),
+    { name: 'CONFIRMED endpoints versus ESTIMATED history', endpoints: 'CONFIRMED', history: 'ESTIMATED', expected: false },
+    { name: 'ESTIMATED endpoints versus CONFIRMED history', endpoints: 'ESTIMATED', history: 'CONFIRMED', expected: false },
+  ];
+
+  for (const [index, item] of missedChecks.entries()) {
+    const repos = createInMemoryRepos();
+    const etaA = addMinutes(t0, -5);
+    const departureB = addMinutes(t0, -10);
+    const trainA = makeSnapshot(`1835${index}`, {
+      stationCode: 'PNBE',
+      scheduledArrival: etaA,
+      arrival: { at: etaA, provenance: item.endpoints === 'CONFIRMED' ? 'observed' : 'predicted' },
+    });
+    const trainB = makeSnapshot(`1836${index}`, {
+      stationCode: 'PNBE',
+      scheduledDeparture: departureB,
+      departure: { at: departureB, provenance: 'observed' },
+    });
+    const nowEpoch = Math.floor(Date.parse(t0) / 1000);
+    await repos.snapshots.put(trainA, nowEpoch + 7200, nowEpoch);
+    await repos.snapshots.put(trainB, nowEpoch + 7200, nowEpoch);
+    const created = await createJourney({
+      trainANumber: trainA.trainNumber,
+      trainADate: trainA.startDate,
+      trainBNumber: trainB.trainNumber,
+      trainBDate: trainB.startDate,
+      interchangeStation: 'PNBE',
+      profilePreset: 'luggage',
+      dataMode: 'LIVE',
+    }, repos, { nowIso: t0 });
+    const accepted = evaluate({
+      trainA,
+      trainB,
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 25,
+      now: t0,
+      mode: 'live',
+    });
+    assert.equal(accepted.level, 'MISSED', item.name);
+    assert.equal(accepted.missedCertainty, item.endpoints, item.name);
+    const journey = (await repos.journeys.getById(created.journeyId))!;
+    const lease = await repos.journeys.claimLease(created.journeyId, `m183-missed-${index}`, t0, addMinutes(t0, 1));
+    assert.ok(lease);
+    const committed = await repos.journeys.commitTickEvaluation({
+      journeyId: created.journeyId,
+      leaseToken: lease!,
+      commitNowIso: t0,
+      updates: {
+        alertState: journey.alertState,
+        lastRisk: accepted,
+        lastCheckedAt: t0,
+        lastProcessedTickId: `m183-missed-${index}`,
+        lastTickScheduledAt: t0,
+        nextCheckAt: addMinutes(t0, 15),
+        updatedAt: t0,
+      },
+      riskEntry: {
+        journeyId: created.journeyId,
+        evaluatedAt: accepted.evaluatedAt,
+        tickId: `m183-missed-${index}`,
+        tickScheduledAt: t0,
+        evaluation: accepted,
+        decisionReason: 'M18H.3_MISSED',
+        assessmentDisposition: 'ACCEPTED',
+        notified: false,
+      },
+      riskTtlEpochSeconds: nowEpoch + 7200,
+      tickId: `m183-missed-${index}`,
+      tickScheduledAtIso: t0,
+      tickTtlEpochSeconds: nowEpoch + 7200,
+    });
+    assert.equal(committed.committed, true);
+    const summary = await getJourneySummary(created.journeyId, repos, { nowIso: t0 });
+    const risk = await getJourneyRisk(created.journeyId, repos, { nowIso: t0 });
+    const history = await getJourneyHistory(created.journeyId, repos, { nowIso: t0 });
+    assert.equal(summary.currentRisk.evaluation.missedCertainty, item.endpoints, item.name);
+    assert.equal(risk.evaluation.missedCertainty, item.endpoints, item.name);
+    const alteredHistory = {
+      ...history,
+      history: history.history.map((row, rowIndex) => rowIndex === history.history.length - 1
+        ? { ...row, missedCertainty: item.history }
+        : row),
+    };
+    const checkSummary = item.expected
+      ? summary
+      : { ...summary, lifecycle: { ...summary.lifecycle, status: 'STOPPED' as const } };
+    const reconciled = reconcile({ summary: checkSummary, result: risk, transitions: alteredHistory });
+    if (item.expected) {
+      assert.ok(reconciled.result, item.name);
+      assert.equal(reconciled.result?.evaluation.missedCertainty, item.endpoints, item.name);
+      assert.equal(reconciled.syncing, false, item.name);
+    } else {
+      assert.equal(reconciled.result, undefined, item.name);
+      assert.equal(reconciled.syncing, true, item.name);
+      assert.equal(reconciled.terminal, 'STOPPED', item.name);
+    }
+    caseResults.push(`PASS ${item.name}`);
+  }
+
+  assert.equal(caseResults.length, 19);
+  assert.ok(caseResults.every(value => value.startsWith('PASS ')));
 });

@@ -65,6 +65,34 @@ function sameAssessment(a: RiskEvaluation, b: RiskEvaluation): boolean {
     sameEvidenceIdentity(a, b) && sameReasons(a, b);
 }
 
+function missedHistoryCompatible(last: PublicRiskHistoryItem, evaluation: RiskEvaluation): boolean {
+  if (last.level !== 'MISSED' && evaluation.level !== 'MISSED') return true;
+  if (last.level !== 'MISSED' || evaluation.level !== 'MISSED') return false;
+  return (last.missedCertainty === 'ESTIMATED' || last.missedCertainty === 'CONFIRMED') &&
+    evaluation.missedCertainty === last.missedCertainty;
+}
+
+function validNonUnknownProjection(
+  read: RiskEvaluation,
+  worker: RiskEvaluation,
+  last: PublicRiskHistoryItem | undefined,
+  lastEval: number,
+): boolean {
+  // The service preserves the accepted evaluatedAt and source evidence while
+  // recomputing a read-time non-UNKNOWN level. A changed history level is only
+  // safe on that contract when both endpoint responses prove they are later
+  // projections of the same assessment; it is not a general history override.
+  if (!last || read.level === 'UNKNOWN' || worker.level === 'UNKNOWN' || last.level === 'MISSED') return false;
+  const evalMs = Date.parse(read.evaluatedAt);
+  const readProjection = Date.parse(read.projectedAt ?? '');
+  const workerProjection = Date.parse(worker.projectedAt ?? '');
+  return lastEval === evalMs &&
+    Date.parse(worker.evaluatedAt) === evalMs &&
+    readProjection > evalMs && workerProjection > evalMs &&
+    sameAssessment(read, worker) &&
+    missedHistoryCompatible(last, read);
+}
+
 function unknownHistoryCompatible(last: PublicRiskHistoryItem | undefined,
   lastEval: number, readEval: number): boolean {
   if (!last || lastEval !== readEval || last.level !== 'MISSED') return true;
@@ -117,7 +145,9 @@ export function reconcile(
   // UNKNOWN cancellation/departure outcomes and confirmed MISSED. The special
   // UNKNOWN reason allowlist is deliberately not part of this path.
   const exactMatch = read && worker && sameAssessment(read, worker) &&
-    (!last || lastEval !== readEval || last.level === read.level);
+    (!last || lastEval !== readEval ||
+      (last.level === read.level && missedHistoryCompatible(last, read)) ||
+      validNonUnknownProjection(read, worker, last, lastEval));
 
   // A read-time UNKNOWN may override a disagreeing earlier positive assessment
   // only when it carries the backend's explicit projection reason and its
