@@ -35,6 +35,7 @@ import {
   type ProofRequestCategory,
   type RiskEvaluation,
   type RiskHistoryEntry,
+  type RiskHistoryPage,
   type RiskLevel,
   type RiskRepo,
   type SnapshotRepo,
@@ -50,6 +51,7 @@ import {
 } from '../../shared/types';
 import type { RepoBundle } from './inMemoryRepo';
 import { PollerLeaseLostError, toUtcIso } from './timeUtils';
+import { decodeRiskCursor, encodeRiskCursor, isRejectedHistoryEntry } from './riskHistoryFilter';
 import {
   resolveCampaignReopenCounters,
   validatePersistedCampaignRecord,
@@ -1036,6 +1038,92 @@ export class DynamoRiskRepo implements RiskRepo {
       .map((item) => item.entry as RiskHistoryEntry);
 
     return valid.reverse();
+  }
+
+  async listAcceptedByJourneyPage(
+    journeyId: string,
+    options: {
+      limit: number;
+      nowEpochSeconds?: number;
+      cursor?: string;
+      maxRawPages?: number;
+      pageSize?: number;
+    }
+  ): Promise<RiskHistoryPage> {
+    const limit = Math.max(1, options.limit);
+    const nowEpochSeconds = options.nowEpochSeconds ?? Math.floor(Date.now() / 1000);
+    const maxRawPages = Math.max(1, options.maxRawPages ?? 10);
+    const pageSize = Math.max(1, options.pageSize ?? 100);
+    const cursorSk = decodeRiskCursor(options.cursor);
+
+    const pk = journeyPk(journeyId);
+    let exclusiveStartKey: Record<string, unknown> | undefined = cursorSk
+      ? { PK: pk, SK: cursorSk }
+      : undefined;
+
+    const collected: RiskHistoryEntry[] = [];
+    let pagesScanned = 0;
+    let scannedCount = 0;
+    let hasMore = false;
+    let nextCursor: string | undefined;
+
+    while (pagesScanned < maxRawPages && collected.length < limit) {
+      const res = await this.doc.send(
+        new QueryCommand({
+          TableName: this.tableName,
+          KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+          ExpressionAttributeValues: {
+            ':pk': pk,
+            ':prefix': 'RISK#',
+          },
+          ScanIndexForward: false,
+          Limit: pageSize,
+          ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
+        })
+      );
+
+      pagesScanned += 1;
+      const items = res.Items ?? [];
+
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i]!;
+        scannedCount += 1;
+        const entry = item.entry as RiskHistoryEntry;
+        const validTtl = typeof item.ttl !== 'number' || item.ttl > nowEpochSeconds;
+        if (validTtl && !isRejectedHistoryEntry(entry)) {
+          collected.push(entry);
+          if (collected.length >= limit) {
+            hasMore = i < items.length - 1 || Boolean(res.LastEvaluatedKey);
+            if (hasMore && typeof item.SK === 'string') {
+              nextCursor = encodeRiskCursor(item.SK);
+            }
+            break;
+          }
+        }
+      }
+
+      if (collected.length >= limit || !res.LastEvaluatedKey) {
+        exclusiveStartKey = undefined;
+        break;
+      }
+
+      exclusiveStartKey = res.LastEvaluatedKey as Record<string, unknown>;
+    }
+
+    if (collected.length < limit && exclusiveStartKey) {
+      hasMore = true;
+      if (typeof exclusiveStartKey.SK === 'string') {
+        nextCursor = encodeRiskCursor(exclusiveStartKey.SK);
+      }
+    }
+
+    collected.reverse();
+    return {
+      items: collected,
+      ...(nextCursor ? { nextCursor } : {}),
+      scannedCount,
+      truncated: hasMore,
+    };
   }
 }
 

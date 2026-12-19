@@ -135,7 +135,7 @@ curl -s http://127.0.0.1:3001/journeys/jrn_abc123def456/alternatives ^
 Always render the data label and freshness on every Monitor and Replay card:
 - **Labels:** `LIVE` (real RailRadar), `RECORDED` (archived real run / replay), `SIMULATED` (synthetic demo or `dev:stack`). Never combine or mislabel them.
 - **Provenance:** `observed` (actual), `predicted` (expected), `derived` (estimated during replay), `scheduled` (no live tracking — never returns `SAFE`).
-- **Freshness:** `sourceUpdatedAt` and `ageMinutes` in `trainASummary` / `trainBSummary` / `evaluation`. When `evaluation.stale === true` or `level === 'UNKNOWN'`, display an explicit uncertainty banner and never render it as safe.
+- **Freshness:** `sourceUpdatedAt` and `ageMinutes` in `trainASummary` / `trainBSummary` / `evaluation` reflect read-time evidence age against the current clock (`null` when missing/invalid, failing closed to `UNKNOWN` beyond `15` minutes on non-`RECORDED` modes). `journey.lastCheckedAt` tracks the latest check attempt separately from accepted `evaluation.evaluatedAt`, and `/history` excludes internally rejected checks so `reconcile()` never locks on rejected timestamps. When `evaluation.stale === true` or `level === 'UNKNOWN'`, display an explicit uncertainty banner and never render it as safe.
 
 ---
 

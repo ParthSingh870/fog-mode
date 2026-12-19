@@ -1012,8 +1012,13 @@ export async function runAwsProof(
           detail: 'Local SQS poller consumed Scheduler message and invoked Lambda-compatible monitorTickHandler',
         });
 
+        const verifyEpoch = Math.floor(nowFn().getTime() / 1000);
         const persistedJourney = await repos.journeys.getById(createdJourney.journeyId);
-        const riskHistory = await repos.risks.listByJourney(createdJourney.journeyId);
+        const riskHistory = await repos.risks.listByJourney(
+          createdJourney.journeyId,
+          50,
+          verifyEpoch
+        );
         const outboxItems = await repos.notifications.listByJourney(createdJourney.journeyId);
 
         if (!persistedJourney || !persistedJourney.lastRisk) {
@@ -1207,8 +1212,13 @@ export async function runAwsProof(
       const origHasProcessedTick = repos.ticks.hasProcessedTick.bind(repos.ticks);
 
       try {
+        const dupCheckEpoch = Math.floor(nowFn().getTime() / 1000);
         const journeyBeforeDup = await repos.journeys.getById(createdJourney.journeyId);
-        const historyBefore = await repos.risks.listByJourney(createdJourney.journeyId);
+        const historyBefore = await repos.risks.listByJourney(
+          createdJourney.journeyId,
+          50,
+          dupCheckEpoch
+        );
         const notifsBefore = await repos.notifications.listByJourney(createdJourney.journeyId);
         const dashBefore = (await repos.notifications.listDashboardNotifications(createdJourney.journeyId))
           .items;
@@ -1334,7 +1344,11 @@ export async function runAwsProof(
         });
 
         const journeyAfterDup = await repos.journeys.getById(createdJourney.journeyId);
-        const historyAfter = await repos.risks.listByJourney(createdJourney.journeyId);
+        const historyAfter = await repos.risks.listByJourney(
+          createdJourney.journeyId,
+          50,
+          Math.floor(nowFn().getTime() / 1000)
+        );
         const notifsAfter = await repos.notifications.listByJourney(createdJourney.journeyId);
         const dashAfter = (await repos.notifications.listDashboardNotifications(createdJourney.journeyId))
           .items;

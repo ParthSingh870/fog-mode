@@ -173,6 +173,7 @@ export type ReasonCode =
   | 'TRAIN_A_EARLY'
   | 'B_DEPARTED_OUTCOME_UNKNOWN'
   | 'EXPIRED_PREDICTION'
+  | 'DEPARTURE_DUE_UNCONFIRMED'
   | 'TRANSFER_PROGRESS_UNKNOWN'
   | 'API_BUDGET_PROTECTED'
   | 'MISSING_SOURCE_FRESHNESS'
@@ -214,8 +215,13 @@ export interface RiskEvaluation {
   reasons: ReasonCode[];
   dataLabel: DataLabel;
   evaluatedAt: string;
+  /** Read-time clock (ISO-8601) when projected from a stored accepted assessment, distinct from accepted `evaluatedAt`. */
+  projectedAt?: string;
   ageMinutesA?: number;
   ageMinutesB?: number;
+  /** Original evidence age (minutes) at accepted `evaluatedAt`, preserved when read-time `ageMinutesA/B` advances. */
+  assessmentAgeMinutesA?: number;
+  assessmentAgeMinutesB?: number;
   stale: boolean;
 }
 
@@ -256,6 +262,8 @@ export type NotificationIntentStatus =
   | 'ALREADY_EXISTS'
   | 'FAILED';
 
+export type AssessmentDisposition = 'ACCEPTED' | 'REJECTED';
+
 export interface RiskHistoryEntry {
   journeyId: string;
   evaluatedAt: string;
@@ -263,6 +271,8 @@ export interface RiskHistoryEntry {
   tickScheduledAt?: string;
   evaluation: RiskEvaluation;
   decisionReason: string;
+  /** Distinguishes authoritative accepted assessments from rejected/preserved-baseline checks. */
+  assessmentDisposition?: AssessmentDisposition;
   alertDecision?: 'NONE' | 'INTENT_TRIGGERED';
   notificationIntentRequested?: boolean;
   notificationIntentStatus?: NotificationIntentStatus;
@@ -530,6 +540,13 @@ export interface SnapshotRepo {
   ): Promise<boolean>;
 }
 
+export interface RiskHistoryPage {
+  items: RiskHistoryEntry[];
+  nextCursor?: string;
+  scannedCount: number;
+  truncated: boolean;
+}
+
 export interface RiskRepo {
   append(entry: RiskHistoryEntry, ttlEpochSeconds: number): Promise<void>;
   listByJourney(
@@ -537,6 +554,16 @@ export interface RiskRepo {
     limit?: number,
     nowEpochSeconds?: number
   ): Promise<RiskHistoryEntry[]>;
+  listAcceptedByJourneyPage?(
+    journeyId: string,
+    options: {
+      limit: number;
+      nowEpochSeconds?: number;
+      cursor?: string;
+      maxRawPages?: number;
+      pageSize?: number;
+    }
+  ): Promise<RiskHistoryPage>;
 }
 
 export interface AckRepo {

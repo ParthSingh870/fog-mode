@@ -60,9 +60,9 @@ Monitoring only incoming Train A breaks in both directions:
 | **`SAFE`** | `>= 30` | Keep checking for updates before transfer (after A arrives, explanations focus on remaining departure time rather than safety reassurance). |
 | **`WATCH`** | `10 <= margin < 30` | Check departure updates and confirm your platform. |
 | **`AT_RISK`** | `0 <= margin < 10` | Check platform now and ask station staff about backup options. |
-| **`CRITICAL`** | `< 0` (or unconfirmed predicted/derived departure already passed) | Confirm departure with station staff immediately and check alternative trains. |
+| **`CRITICAL`** | `< 0` (or an overdue departure estimate before arrival) | Confirm departure with station staff immediately and check alternative trains. |
 | **`MISSED`** | Observed B departure `<` A arrival | **Estimated:** *"Connection may have been missed"* (remains `ACTIVE`). **Confirmed:** both `observed` -> closes `RESOLVED_MISSED_CONFIRMED`. |
-| **`UNKNOWN`** | Stale (`> 15m`), missing, scheduled-only, cancelled, or `B_DEPARTED_OUTCOME_UNKNOWN` | Confirm both trains on the official station board or with station staff. Never classified as `SAFE`. |
+| **`UNKNOWN`** | Stale (`> 15m`), missing, scheduled-only, cancelled, or `B_DEPARTED_OUTCOME_UNKNOWN`. After arrival, an overdue unconfirmed departure with a SAFE or WATCH gap also gives UNKNOWN | Confirm both trains on the official station board or with station staff. Never classified as `SAFE`. |
 
 ---
 

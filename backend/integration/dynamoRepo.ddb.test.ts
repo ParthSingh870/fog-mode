@@ -14,6 +14,8 @@ import { ensureFogModeTable } from '../repositories/bootstrap';
 import { createDynamoClients } from '../repositories/dynamoClient';
 import { createDynamoRepos } from '../repositories/dynamoRepo';
 import { monitorTickHandler, resetDefaultMonitorTickDepsForTests } from '../handlers/monitorTick';
+import { getJourneyHistory, getJourneyRisk, getJourneySummary } from '../services/journeyService';
+import { runMonitorTick } from '../services/monitorService';
 import { BudgetProtectedError, SimulatedProvider, SnapshotCoordinator } from '../services/snapshotProviders';
 
 const endpoint = process.env.DYNAMODB_ENDPOINT ?? 'http://127.0.0.1:8000';
@@ -1497,5 +1499,220 @@ describe(`DynamoRepo integration (isolated table ${tempTableName})`, () => {
     expect(httpCalls).toBe(1);
     expect((await reposB.budget.get(cycleKey, 500, 150)).used).toBe(27);
     expect((await reposB.proofCampaign!.get('B4'))?.usedAttempts).toBe(2);
+  });
+
+  it('B7.6 DynamoDB parity: filters REJECTED evaluations from paginated history, keeps internal RISK# audit, and keeps summary + /risk aligned across TTL expiry and 16m staleness', async () => {
+    const repos = createDynamoRepos(docClient, tempTableName);
+    const jId = `j_b76_ddb_${randomUUID().slice(0, 6)}`;
+    const t0 = '2026-12-17T12:00:00+05:30';
+    await repos.journeys.create({
+      ...makeJourney(jId, t0),
+      dataMode: 'LIVE',
+      createdAt: t0,
+      updatedAt: t0,
+    });
+
+    let tickClock = t0;
+    let snaps: Record<string, TrainSnapshot> = {
+      '12367': {
+        trainNumber: '12367',
+        startDate: '2026-12-10',
+        label: 'LIVE',
+        source: 'railradar',
+        sourceUpdatedAt: t0,
+        fetchedAt: t0,
+        calls: [
+          {
+            stationCode: 'PNBE',
+            scheduledArrival: '2026-12-10T12:20:00+05:30',
+            arrival: { at: '2026-12-10T12:20:00+05:30', provenance: 'predicted' },
+          },
+        ],
+      },
+      '20801': {
+        trainNumber: '20801',
+        startDate: '2026-12-10',
+        label: 'LIVE',
+        source: 'railradar',
+        sourceUpdatedAt: t0,
+        fetchedAt: t0,
+        calls: [
+          {
+            stationCode: 'PNBE',
+            scheduledDeparture: '2026-12-10T13:50:00+05:30',
+            departure: { at: '2026-12-10T13:50:00+05:30', provenance: 'predicted' },
+          },
+        ],
+      },
+    };
+    const coord = {
+      providerLabel: 'LIVE' as const,
+      async getOrFetch(opts: { trainNumber: string }) {
+        const s = snaps[opts.trainNumber]!;
+        await repos.snapshots.put(s, Math.floor(Date.parse(tickClock) / 1000) + 300);
+        return { snapshot: s, origin: 'live' as const };
+      },
+    } as unknown as SnapshotCoordinator;
+
+    // Note: train dates are 2026-12-10 while clock is 2026-12-17 -> use consistent 2026-12-17 train timings
+    snaps['12367']!.calls[0]!.scheduledArrival = '2026-12-17T12:20:00+05:30';
+    snaps['12367']!.calls[0]!.arrival = { at: '2026-12-17T12:20:00+05:30', provenance: 'predicted' };
+    snaps['20801']!.calls[0]!.scheduledDeparture = '2026-12-17T13:50:00+05:30';
+    snaps['20801']!.calls[0]!.departure = { at: '2026-12-17T13:50:00+05:30', provenance: 'predicted' };
+
+    // 1. Tick 0 (T0): SAFE accepted
+    await runMonitorTick({ scheduledAt: t0 }, { repos, coordinator: coord, nowIso: () => t0 });
+
+    // 2. Tick 1 (T0+10m): cached/observed departed triggers CACHED_READ_NO_ESTIMATED_MISS -> REJECTED
+    const t1 = '2026-12-17T12:10:00+05:30';
+    tickClock = t1;
+    snaps = {
+      '12367': snaps['12367']!,
+      '20801': {
+        ...snaps['20801']!,
+        sourceUpdatedAt: t0,
+        fetchedAt: t1,
+        calls: [
+          {
+            stationCode: 'PNBE',
+            scheduledDeparture: '2026-12-17T13:50:00+05:30',
+            departure: { at: '2026-12-17T12:04:00+05:30', provenance: 'observed' },
+          },
+        ],
+      },
+    };
+    await runMonitorTick({ scheduledAt: t1 }, { repos, coordinator: coord, nowIso: () => t1 });
+
+    // Append legacy row (undefined disposition) and 3 extra REJECTED rows to verify DDB filtered pagination
+    const histTtl = Math.floor(Date.parse(t1) / 1000) + 7 * 24 * 3600;
+    for (let i = 0; i < 3; i++) {
+      await repos.risks.append(
+        {
+          journeyId: jId,
+          evaluatedAt: `2026-12-17T12:11:0${i}+05:30`,
+          evaluation: {
+            level: 'CRITICAL',
+            reasons: ['CRITICAL_MARGIN_NEGATIVE'],
+            dataLabel: 'LIVE',
+            evaluatedAt: `2026-12-17T12:11:0${i}+05:30`,
+            sourceUpdatedAtA: t0,
+            sourceUpdatedAtB: t0,
+            stale: false,
+          },
+          decisionReason: 'CACHED_READ_NO_ESTIMATED_MISS',
+          assessmentDisposition: 'REJECTED',
+          notified: false,
+        },
+        histTtl
+      );
+    }
+    await repos.risks.append(
+      {
+        journeyId: jId,
+        evaluatedAt: '2026-12-17T12:12:00+05:30',
+        evaluation: {
+          level: 'WATCH',
+          reasons: ['WATCH_BUFFER_TIGHT'],
+          dataLabel: 'LIVE',
+          evaluatedAt: '2026-12-17T12:12:00+05:30',
+          sourceUpdatedAtA: t0,
+          sourceUpdatedAtB: t0,
+          stale: false,
+        },
+        decisionReason: 'LEGACY_PRE_B76',
+        notified: false,
+      },
+      histTtl
+    );
+
+    const rawAudit = await repos.risks.listByJourney(jId, 50, Math.floor(Date.parse(t1) / 1000));
+    expect(rawAudit).toHaveLength(6);
+    expect(rawAudit.filter((r) => r.assessmentDisposition === 'REJECTED')).toHaveLength(4);
+
+    const histPaged = await getJourneyHistory(jId, repos, { nowIso: t1, limit: 2 });
+    expect(histPaged.history.map((h) => h.decisionReason)).toEqual([
+      'INITIAL_BASELINE_SAFE',
+      'LEGACY_PRE_B76',
+    ]);
+
+    // 3. Summary & /risk parity at T0+15m (still SAFE, even after 300s snapshot TTL expiry) & T0+16m (UNKNOWN STALE_DATA)
+    const t15 = '2026-12-17T12:15:00+05:30';
+    const sum15 = await getJourneySummary(jId, repos, { nowIso: t15 });
+    const risk15 = await getJourneyRisk(jId, repos, { nowIso: t15 });
+    expect(sum15.currentRisk.evaluation.level).toBe('SAFE');
+    expect(sum15.trainASummary.ageMinutes).toBe(15);
+    expect(sum15.trainBSummary.interchangeCall?.departure?.at).toBe('2026-12-17T13:50:00+05:30');
+    expect(risk15.evaluation.level).toBe('SAFE');
+    expect(risk15.evaluation.ageMinutesB).toBe(15);
+
+    const t16 = '2026-12-17T12:16:00+05:30';
+    const sum16 = await getJourneySummary(jId, repos, { nowIso: t16 });
+    const risk16 = await getJourneyRisk(jId, repos, { nowIso: t16 });
+    expect(sum16.currentRisk.evaluation.level).toBe('UNKNOWN');
+    expect(sum16.currentRisk.evaluation.stale).toBe(true);
+    expect(sum16.currentRisk.evaluation.reasons).toContain('STALE_DATA');
+    expect(risk16.evaluation.level).toBe('UNKNOWN');
+    expect(risk16.evaluation.evaluatedAt).toBe(sum16.currentRisk.evaluation.evaluatedAt);
+    expect(risk16.evaluation.evaluatedAt).toBe(t0);
+    expect(risk16.evaluation.projectedAt).toBe(t16);
+  });
+
+  it('B7.6A DynamoDB parity: cursor pagination across bounded pages and legacy rejected history filtering', async () => {
+    const repos = createDynamoRepos(docClient, tempTableName);
+    const jId = `j_b76a_ddb_${randomUUID().slice(0, 6)}`;
+    const baseMs = Date.parse('2026-12-17T10:00:00+05:30');
+    const ttl = Math.floor(baseMs / 1000) + 7 * 86400;
+    await repos.journeys.create({
+      ...makeJourney(jId, '2026-12-17T10:00:00+05:30'),
+      dataMode: 'LIVE',
+      createdAt: '2026-12-17T10:00:00+05:30',
+      updatedAt: '2026-12-17T10:00:00+05:30',
+    });
+
+    const add = (offsetSec: number, decisionReason: string, disp?: 'ACCEPTED' | 'REJECTED') => {
+      const iso = new Date(baseMs + offsetSec * 1000).toISOString();
+      return repos.risks.append(
+        {
+          journeyId: jId,
+          evaluatedAt: iso,
+          evaluation: { level: 'SAFE', reasons: [], dataLabel: 'LIVE', evaluatedAt: iso, stale: false },
+          decisionReason,
+          ...(disp ? { assessmentDisposition: disp } : {}),
+          notified: false,
+        },
+        ttl
+      );
+    };
+
+    await add(0, 'INITIAL_BASELINE_SAFE', 'ACCEPTED');
+    await add(1, 'STEADY_SAFE'); // legitimate legacy silent
+    await add(2, 'CACHED_READ_NO_CLEARANCE'); // legacy rejected without disposition
+    for (let i = 3; i <= 8; i++) {
+      await add(i, 'CACHED_READ_NO_CLEARANCE', 'REJECTED');
+    }
+
+    // Bounded scan (maxRawPages=1, pageSize=5) returns truncated + nextCursor, then continuation returns accepted + legacy silent
+    const p1 = await getJourneyHistory(jId, repos, {
+      nowIso: '2026-12-17T11:00:00+05:30',
+      limit: 10,
+      maxRawPages: 1,
+      pageSize: 5,
+    });
+    expect(p1.history).toEqual([]);
+    expect(p1.historyHasMore).toBe(true);
+    expect(p1.historyNextCursor).toBeTruthy();
+
+    const p2 = await getJourneyHistory(jId, repos, {
+      nowIso: '2026-12-17T11:00:00+05:30',
+      limit: 10,
+      cursor: p1.historyNextCursor,
+      maxRawPages: 2,
+      pageSize: 5,
+    });
+    expect(p2.history.map((h) => h.decisionReason)).toEqual([
+      'INITIAL_BASELINE_SAFE',
+      'STEADY_SAFE',
+    ]);
+    expect(p2.historyHasMore).toBe(false);
   });
 });

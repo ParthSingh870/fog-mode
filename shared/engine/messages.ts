@@ -159,6 +159,13 @@ export function buildExplanation(ctx: ExplanationContext): TemplatedExplanation 
       return formatDepartureOutcomeText(ctx);
     }
 
+    if (ev.reasons.includes('DEPARTURE_DUE_UNCONFIRMED')) {
+      return {
+        en: `[${ev.dataLabel}] The expected departure time for ${trainBNumber} at ${interchangeStation} has passed. Departure is unconfirmed. Check the station board or ask station staff for the latest update.`,
+        hinglish: `[${ev.dataLabel}] ${interchangeStation} par ${trainBNumber} ka expected departure time beet gaya hai. Departure abhi confirm nahi hua hai. Station board dekhein ya station staff se poochhein.`,
+      };
+    }
+
     const reasonHintEn = ev.reasons.includes('STALE_DATA')
       ? 'Railway feed is stale.'
       : ev.reasons.includes('MISSING_SOURCE_FRESHNESS')
@@ -440,8 +447,9 @@ export function buildPolicyNotificationText(
   }
 
   if (alertKind === 'UNKNOWN_NOTICE') {
-    if (ev.reasons.includes('B_DEPARTED_OUTCOME_UNKNOWN')) {
-      return formatDepartureOutcomeText(ctx);
+    if (ev.reasons.includes('B_DEPARTED_OUTCOME_UNKNOWN') ||
+        ev.reasons.includes('DEPARTURE_DUE_UNCONFIRMED')) {
+      return buildExplanation(ctx);
     }
 
     return {
