@@ -18,6 +18,9 @@ export const POLICY_CONFIG = {
   /** Interchange horizon (minutes) below which an UNKNOWN notice may still be emitted once. */
   unknownNoticeInterchangeWindowMinutes: 90,
 
+  /** Dedicated cooldown (minutes) before emitting another UNKNOWN_NOTICE after a prior outage notice. */
+  unknownCooldownMinutes: 30,
+
   /** Monitoring window extension after latest trustworthy connecting departure (minutes). */
   maxMonitoringWindowAfterDepartureMinutes: 180,
   /** Maximum amount by which an unconfirmed prediction may extend scheduled departure (minutes). */
@@ -35,6 +38,7 @@ export type PolicyConfig = {
   secondCriticalReminderMinutes: number;
   maxCriticalRemindersPerEpisode: number;
   unknownNoticeInterchangeWindowMinutes: number;
+  unknownCooldownMinutes: number;
   maxMonitoringWindowAfterDepartureMinutes: number;
   maxPredictionExtensionMinutes: number;
   absoluteFallbackMonitoringHours: number;
