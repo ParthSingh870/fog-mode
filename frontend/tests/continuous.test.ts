@@ -305,3 +305,138 @@ test('B7.6B independent summary and risk projection clocks do not cause permanen
   assert.equal(delayed.result, undefined);
   assert.equal(delayed.syncing, true);
 });
+
+test('B7.6C newer UNKNOWN summary replaces obsolete SAFE reassurance and rejects mismatches', async t => {
+  const { api, journey, stack } = await stackFor(t);
+  await stack.runNextTick();
+  const summary = await api.summary(journey, signal);
+  const risk = await api.risk(journey, signal);
+  const transitions = await api.transitions(journey, signal);
+  const evaluatedAt = risk.evaluation.evaluatedAt;
+  const projection = (seconds: number) => new Date(Date.parse(evaluatedAt) + seconds * 1000).toISOString();
+  const safeRisk = {
+    ...risk,
+    evaluation: { ...risk.evaluation, level: 'SAFE' as const, stale: false, projectedAt: projection(0) },
+  };
+  const unknownEvaluation = {
+    ...safeRisk.evaluation,
+    level: 'UNKNOWN' as const,
+    stale: false,
+    projectedAt: projection(1),
+    reasons: ['DEPARTURE_DUE_UNCONFIRMED' as const],
+  };
+  const unknownSummary = {
+    ...summary,
+    currentRisk: {
+      ...summary.currentRisk,
+      evaluation: unknownEvaluation,
+      explanation: { ...summary.currentRisk.explanation, en: 'Expected departure time has passed without confirmation.' },
+    },
+  };
+
+  const replaced = reconcile({ summary: unknownSummary, result: safeRisk, transitions });
+  assert.equal(replaced.syncing, false);
+  assert.equal(replaced.result?.evaluation.level, 'UNKNOWN');
+  const rendered = renderToStaticMarkup(createElement(Assessment, {
+    journey, result: replaced.result!, continuous: true,
+  }));
+  assert.match(rendered, /risk-badge risk-UNKNOWN/);
+  assert.doesNotMatch(rendered, /risk-badge risk-SAFE|Connection looks comfortable/);
+
+  // A delayed positive response cannot restore the obsolete SAFE assessment.
+  const delayed = reconcile({ summary: unknownSummary, result: safeRisk, transitions },
+    replaced.latestEvaluation, replaced.latestProjection);
+  assert.equal(delayed.result, undefined);
+  assert.equal(delayed.syncing, true);
+
+  // Assessment and evidence identity mismatches fail closed rather than displaying SAFE.
+  const mismatchedEvidence = {
+    ...safeRisk,
+    evaluation: { ...safeRisk.evaluation, sourceUpdatedAtA: projection(-30) },
+  };
+  const mismatched = reconcile({ summary: unknownSummary, result: mismatchedEvidence, transitions });
+  assert.equal(mismatched.result, undefined);
+  assert.equal(mismatched.syncing, true);
+
+  const newerEvaluatedAt = new Date(Date.parse(evaluatedAt) + 60_000).toISOString();
+  const freshEvaluation = {
+    ...safeRisk.evaluation,
+    evaluatedAt: newerEvaluatedAt,
+    projectedAt: newerEvaluatedAt,
+    sourceUpdatedAtA: newerEvaluatedAt,
+    sourceUpdatedAtB: newerEvaluatedAt,
+  };
+  const freshRisk = { ...risk, evaluation: freshEvaluation };
+  const freshSummary = {
+    ...summary,
+    currentRisk: { ...summary.currentRisk, evaluation: freshEvaluation },
+  };
+  const fresh = reconcile({ summary: freshSummary, result: freshRisk, transitions });
+  assert.equal(fresh.syncing, false);
+  assert.equal(fresh.result, freshRisk);
+});
+
+test('B7.6C stale UNKNOWN reconciles estimated MISSED but not confirmed or malformed MISSED history', async t => {
+  const { api, journey, stack } = await stackFor(t);
+  await stack.runNextTick();
+  const summary = await api.summary(journey, signal);
+  const risk = await api.risk(journey, signal);
+  const transitions = await api.transitions(journey, signal);
+  const acceptedAt = risk.evaluation.evaluatedAt;
+  const projectedAt = new Date(Date.parse(acceptedAt) + 16 * 60_000).toISOString();
+
+  const staleMissedEvaluation = {
+    ...risk.evaluation,
+    level: 'UNKNOWN' as const,
+    missedCertainty: 'ESTIMATED' as const,
+    stale: true,
+    projectedAt,
+    reasons: ['STALE_DATA' as const],
+  };
+  const staleRisk = { ...risk, evaluation: staleMissedEvaluation };
+  const staleSummary = {
+    ...summary,
+    currentRisk: { ...summary.currentRisk, evaluation: staleMissedEvaluation },
+  };
+  const estimatedHistory = {
+    ...transitions,
+    history: transitions.history.map((row, i) => i === transitions.history.length - 1
+      ? { ...row, level: 'MISSED' as const, missedCertainty: 'ESTIMATED' as const }
+      : row),
+  };
+  const acceptedHistory = estimatedHistory.history.at(-1)!;
+  const estimated = reconcile({ summary: staleSummary, result: staleRisk, transitions: estimatedHistory });
+  assert.equal(estimated.syncing, false);
+  assert.equal(estimated.result?.evaluation.level, 'UNKNOWN');
+  assert.equal(estimatedHistory.history.at(-1), acceptedHistory);
+  assert.equal(acceptedHistory.level, 'MISSED');
+  assert.equal(acceptedHistory.missedCertainty, 'ESTIMATED');
+
+  const confirmedHistory = {
+    ...estimatedHistory,
+    history: estimatedHistory.history.map((row, i) => i === estimatedHistory.history.length - 1
+      ? { ...row, missedCertainty: 'CONFIRMED' as const }
+      : row),
+  };
+  const confirmed = reconcile({ summary: staleSummary, result: staleRisk, transitions: confirmedHistory });
+  assert.equal(confirmed.result, undefined);
+  assert.equal(confirmed.syncing, true);
+
+  const malformedHistory = {
+    ...estimatedHistory,
+    history: estimatedHistory.history.map((row, i) => i === estimatedHistory.history.length - 1
+      ? { ...row, missedCertainty: null }
+      : row),
+  };
+  const malformed = reconcile({ summary: staleSummary, result: staleRisk, transitions: malformedHistory });
+  assert.equal(malformed.result, undefined);
+  assert.equal(malformed.syncing, true);
+
+  const unrelated = {
+    ...staleRisk,
+    evaluation: { ...staleMissedEvaluation, reasons: ['INVALID_TRANSFER_MINUTES' as const] },
+  };
+  const unrelatedResult = reconcile({ summary: staleSummary, result: unrelated, transitions: estimatedHistory });
+  assert.equal(unrelatedResult.result, undefined);
+  assert.equal(unrelatedResult.syncing, true);
+});

@@ -1,6 +1,6 @@
 import type { RiskEvaluation } from '../../shared/types';
 import { describeError, type HistoryPage, type journeyApi, type JourneyRiskResult, type PublicJourneySummary } from './api';
-import type { PublicJourneyDetailResult, PublicJourneyHistoryResult } from '../../backend/services/journeyService';
+import type { PublicJourneyDetailResult, PublicJourneyHistoryResult, PublicRiskHistoryItem } from '../../backend/services/journeyService';
 
 export interface Check {
   latestEvaluation?: number;
@@ -29,24 +29,50 @@ function projectionTime(ev: RiskEvaluation): number {
   return Date.parse(ev.projectedAt ?? ev.evaluatedAt);
 }
 
+function sameEvidenceIdentity(a: RiskEvaluation, b: RiskEvaluation): boolean {
+  return a.dataLabel === b.dataLabel &&
+    a.sourceUpdatedAtA === b.sourceUpdatedAtA &&
+    a.sourceUpdatedAtB === b.sourceUpdatedAtB &&
+    a.etaA?.at === b.etaA?.at &&
+    a.etdB?.at === b.etdB?.at;
+}
+
 function isLegitimateUnknownProjection(
-  read: RiskEvaluation,
-  worker?: RiskEvaluation,
+  candidate: RiskEvaluation,
+  counterpart?: RiskEvaluation,
 ): boolean {
-  if (read.level !== 'UNKNOWN' || !read.projectedAt) return false;
-  const evalMs = Date.parse(read.evaluatedAt);
-  const projMs = Date.parse(read.projectedAt);
+  if (candidate.level !== 'UNKNOWN' || !candidate.projectedAt) return false;
+  const evalMs = Date.parse(candidate.evaluatedAt);
+  const projMs = Date.parse(candidate.projectedAt);
   if (!Number.isFinite(evalMs) || !Number.isFinite(projMs) || projMs < evalMs) return false;
-  if (!read.reasons.some(r => LEGITIMATE_UNKNOWN_PROJECTION_REASONS.has(r))) return false;
-  if (worker) {
-    if (Date.parse(worker.evaluatedAt) !== evalMs) return false;
-    if (read.sourceUpdatedAtA !== worker.sourceUpdatedAtA || read.sourceUpdatedAtB !== worker.sourceUpdatedAtB) {
+  if (!candidate.reasons.some(r => LEGITIMATE_UNKNOWN_PROJECTION_REASONS.has(r))) return false;
+  if (counterpart) {
+    if (Date.parse(counterpart.evaluatedAt) !== evalMs || !sameEvidenceIdentity(candidate, counterpart)) {
       return false;
     }
-    if (read.etaA && worker.etaA && read.etaA.at !== worker.etaA.at) return false;
-    if (read.etdB && worker.etdB && read.etdB.at !== worker.etdB.at) return false;
   }
   return true;
+}
+
+function sameReasons(a: RiskEvaluation, b: RiskEvaluation): boolean {
+  return a.reasons.length === b.reasons.length && a.reasons.every((reason, i) => reason === b.reasons[i]);
+}
+
+function unknownPairCompatible(a: RiskEvaluation, b: RiskEvaluation): boolean {
+  if (a.level !== 'UNKNOWN' || b.level !== 'UNKNOWN') return true;
+  if (Date.parse(a.evaluatedAt) !== Date.parse(b.evaluatedAt) || !sameEvidenceIdentity(a, b) ||
+      !sameReasons(a, b) || a.stale !== b.stale ||
+      a.missedCertainty !== b.missedCertainty || a.transferState !== b.transferState) return false;
+  // Legacy responses may omit projectedAt. They remain compatible when their
+  // accepted assessment and UNKNOWN payload are otherwise identical.
+  if (!a.projectedAt && !b.projectedAt) return true;
+  return isLegitimateUnknownProjection(a, b) && isLegitimateUnknownProjection(b, a);
+}
+
+function unknownHistoryCompatible(last: PublicRiskHistoryItem | undefined,
+  lastEval: number, readEval: number): boolean {
+  if (!last || lastEval !== readEval || last.level !== 'MISSED') return true;
+  return last.missedCertainty === 'ESTIMATED';
 }
 
 // The summary contains the worker's assessment; /risk can be a newer cache read or read-time projection.
@@ -68,10 +94,19 @@ export function reconcile(
   const newest = Math.max(previousTime, readEval, workerEval, lastEval);
   const priorProj = newest > previousTime ? -Infinity : previousProjection;
   const readProj = read && readEval === newest ? projectionTime(read) : -Infinity;
+  const workerProj = worker && workerEval === newest ? projectionTime(worker) : -Infinity;
+  const summaryResult = summary && typeof summary.journey.journeyId === 'string' &&
+    typeof summary.currentRisk.explanation.en === 'string' && summary.currentRisk.explanation.en.trim()
+    ? { journeyId: summary.journey.journeyId, ...summary.currentRisk }
+    : undefined;
+  const validSummaryUnknown = !!read && !!worker && !!summaryResult && check.result?.journeyId === summary.journey.journeyId &&
+    read.level !== 'UNKNOWN' && workerEval === newest && readEval === newest &&
+    isLegitimateUnknownProjection(worker, read) && unknownHistoryCompatible(last, lastEval, readEval);
   // Summary and /risk are independent read-time projections of the same accepted
   // assessment. Their projectedAt values may differ slightly; only the /risk
-  // stream needs monotonic protection because it supplies the passenger-facing result.
-  const newestProjection = Math.max(priorProj, readProj);
+  // stream normally advances the projection clock. A validated UNKNOWN summary
+  // also advances it when it replaces an obsolete positive /risk result.
+  const newestProjection = Math.max(priorProj, readProj, validSummaryUnknown ? workerProj : -Infinity);
 
   if (read && readEval < newest) {
     return { ...check, latestEvaluation: newest, latestProjection: newestProjection, terminal, result: undefined, syncing: true,
@@ -86,23 +121,27 @@ export function reconcile(
     read.level === worker.level && read.stale === worker.stale &&
     read.etaA?.at === worker.etaA?.at && read.etdB?.at === worker.etdB?.at &&
     read.sourceUpdatedAtA === worker.sourceUpdatedAtA && read.sourceUpdatedAtB === worker.sourceUpdatedAtB &&
+    unknownPairCompatible(read, worker) &&
+    unknownHistoryCompatible(last, lastEval, readEval) &&
     (!last || lastEval !== readEval || last.level === read.level);
 
   const validProjectedUnknown = !!read &&
     isLegitimateUnknownProjection(read, worker) &&
-    (!last || lastEval !== readEval || last.level === 'UNKNOWN' ||
-      (last.level !== 'MISSED' && readEval === lastEval));
+    (!worker || worker.level !== 'UNKNOWN' || unknownPairCompatible(read, worker)) &&
+    unknownHistoryCompatible(last, lastEval, readEval);
 
-  const aligned = Boolean(exactMatch || (worker && validProjectedUnknown));
+  const aligned = Boolean(exactMatch || (worker && validProjectedUnknown) || validSummaryUnknown);
   const standaloneProjectedUnknown = !worker && validProjectedUnknown;
+  const syncing = !!(worker && read && !aligned) ||
+    (!worker && !!read && !!last && lastEval === readEval && last.level !== read.level && !standaloneProjectedUnknown);
   return {
     ...check,
+    result: validSummaryUnknown ? summaryResult : syncing ? undefined : check.result,
     latestEvaluation: newest,
     latestProjection: newestProjection,
     terminal,
     confirmed: aligned ? summary?.lifecycle.confirmedLevel : undefined,
-    syncing: !!(worker && read && !aligned) ||
-      (!worker && !!read && !!last && lastEval === readEval && last.level !== read.level && !standaloneProjectedUnknown),
+    syncing,
   };
 }
 
