@@ -770,4 +770,189 @@ describe('monitorService, budget sync, watchdog & partial batch isolation', () =
     expect(dupTick.skippedDuplicateOrStaleCount).toBe(1);
     expect((await repos.notifications.listDashboardNotifications('j_imp_e2e')).items).toHaveLength(2);
   });
+
+  it('B7.5: preserves persisted lastRisk and pending MISSED_ESTIMATED outbox delivery across out-of-order regression, cached ticks, and genuine fresh clearance', async () => {
+    const repos = createInMemoryRepos();
+    await repos.journeys.create({
+      ...makeJourney('j_b75_e2e', '2026-12-17T16:00:00+05:30'),
+      dataMode: 'SIMULATED',
+    });
+
+    const dynamicProvider = new SimulatedProvider();
+    const coord1 = new SnapshotCoordinator(repos.snapshots, dynamicProvider, 300);
+
+    // Tick 1 (16:05): Fresh MISSED_ESTIMATED (A predicted 16:20 -> nextCheckAt +5m = 16:10, B observed 16:00); defer outbox flush
+    dynamicProvider.register('12367', '2026-12-17', {
+      trainNumber: '12367',
+      startDate: '2026-12-17',
+      calls: [{ stationCode: 'PNBE', arrival: { at: '2026-12-17T16:20:00+05:30', provenance: 'predicted' } }],
+      sourceUpdatedAt: '2026-12-17T16:05:00+05:30',
+      fetchedAt: '2026-12-17T16:05:00+05:30',
+      label: 'SIMULATED',
+      source: 'simulated',
+    });
+    dynamicProvider.register('20801', '2026-12-17', {
+      trainNumber: '20801',
+      startDate: '2026-12-17',
+      calls: [{ stationCode: 'PNBE', departure: { at: '2026-12-17T16:00:00+05:30', provenance: 'observed' } }],
+      sourceUpdatedAt: '2026-12-17T16:05:00+05:30',
+      fetchedAt: '2026-12-17T16:05:00+05:30',
+      label: 'SIMULATED',
+      source: 'simulated',
+    });
+
+    const t1 = await runMonitorTick(
+      { scheduledAt: '2026-12-17T16:05:00+05:30' },
+      { repos, coordinator: coord1, nowIso: () => '2026-12-17T16:05:00+05:30', bypassSnapshotCache: true, flushOutboxAfterCommit: false }
+    );
+    expect(t1.intentsClaimedCount).toBe(1);
+    const j1 = (await repos.journeys.getById('j_b75_e2e'))!;
+    expect(j1.lastRisk?.level).toBe('MISSED');
+    expect(j1.alertState.missedEstimatedNotifiedInEpisode).toBe(true);
+
+    // Tick 2 (due at nextCheckAt): Out-of-order regression from a secondary/uncached worker snapshot store
+    // (Leg A advances 16:09, Leg B regresses 16:01 predicting 17:30 -> evaluate returns SAFE, isFreshUpdate=false)
+    dynamicProvider.register('12367', '2026-12-17', {
+      trainNumber: '12367',
+      startDate: '2026-12-17',
+      calls: [{ stationCode: 'PNBE', arrival: { at: '2026-12-17T16:20:00+05:30', provenance: 'predicted' } }],
+      sourceUpdatedAt: '2026-12-17T16:09:00+05:30',
+      fetchedAt: '2026-12-17T16:10:00+05:30',
+      label: 'SIMULATED',
+      source: 'simulated',
+    });
+    dynamicProvider.register('20801', '2026-12-17', {
+      trainNumber: '20801',
+      startDate: '2026-12-17',
+      calls: [{ stationCode: 'PNBE', departure: { at: '2026-12-17T17:30:00+05:30', provenance: 'predicted' } }],
+      sourceUpdatedAt: '2026-12-17T16:01:00+05:30',
+      fetchedAt: '2026-12-17T16:10:00+05:30',
+      label: 'SIMULATED',
+      source: 'simulated',
+    });
+    const coord2 = new SnapshotCoordinator(createInMemoryRepos().snapshots, dynamicProvider, 300);
+
+    const t2 = await runMonitorTick(
+      { scheduledAt: j1.nextCheckAt },
+      { repos, coordinator: coord2, nowIso: () => j1.nextCheckAt, bypassSnapshotCache: true, flushOutboxAfterCommit: false }
+    );
+    expect(t2.intentsClaimedCount).toBe(0);
+    const j2 = (await repos.journeys.getById('j_b75_e2e'))!;
+    expect(j2.lastRisk?.level).toBe('MISSED'); // Rejected regressed SAFE evaluation must NOT overwrite lastRisk
+    expect(j2.alertState.confirmedLevel).toBe('MISSED');
+    expect(j2.alertState.missedEstimatedNotifiedInEpisode).toBe(true);
+
+    // Outbox flushes after Tick 2: pending MISSED_ESTIMATED must still deliver SENT (not suppressed by stale SAFE!)
+    const { runOutboxOnce } = await import('./outboxService');
+    const out = await runOutboxOnce({ repos, nowIso: () => '2026-12-17T16:11:00+05:30' });
+    expect(out.sentCount).toBe(1);
+    expect(out.suppressedCount).toBe(0);
+    expect((await repos.notifications.listDashboardNotifications('j_b75_e2e')).items.map((n) => n.notificationKey)).toEqual([
+      'MISSED_ESTIMATED:ep_1:MISSED',
+    ]);
+
+    // Tick 3 (at nextCheckAt): Genuine fresh non-missed SAFE disproves estimated miss cleanly
+    dynamicProvider.register('12367', '2026-12-17', {
+      trainNumber: '12367',
+      startDate: '2026-12-17',
+      calls: [{ stationCode: 'PNBE', arrival: { at: '2026-12-17T16:20:00+05:30', provenance: 'predicted' } }],
+      sourceUpdatedAt: '2026-12-17T16:15:00+05:30',
+      fetchedAt: '2026-12-17T16:15:00+05:30',
+      label: 'SIMULATED',
+      source: 'simulated',
+    });
+    dynamicProvider.register('20801', '2026-12-17', {
+      trainNumber: '20801',
+      startDate: '2026-12-17',
+      calls: [{ stationCode: 'PNBE', departure: { at: '2026-12-17T17:30:00+05:30', provenance: 'predicted' } }],
+      sourceUpdatedAt: '2026-12-17T16:15:00+05:30',
+      fetchedAt: '2026-12-17T16:15:00+05:30',
+      label: 'SIMULATED',
+      source: 'simulated',
+    });
+
+    const t3 = await runMonitorTick(
+      { scheduledAt: j2.nextCheckAt },
+      { repos, coordinator: coord2, nowIso: () => '2026-12-17T16:15:00+05:30', bypassSnapshotCache: true }
+    );
+    expect(t3.intentsClaimedCount).toBe(1);
+    expect(t3.outboxSummary?.sentCount).toBe(1);
+    const j3 = (await repos.journeys.getById('j_b75_e2e'))!;
+    expect(j3.lastRisk?.level).toBe('SAFE');
+    expect(j3.alertState.missedEstimatedNotifiedInEpisode).toBe(false);
+    expect(j3.alertState.episodeActive).toBe(false);
+    const allDash = (await repos.notifications.listDashboardNotifications('j_b75_e2e')).items;
+    expect(allDash.map((d) => d.alertKind)).toEqual(['MISSED_ESTIMATED', 'ESTIMATED_MISSED_CLEARED']);
+  });
+
+  it('B7.5: blocks cached MISSED_ESTIMATED in monitorService and preserves lastRisk, episode state, and restart duplicate protection', async () => {
+    const repos = createInMemoryRepos();
+    await repos.journeys.create({
+      ...makeJourney('j_b75_est_cached', '2026-12-17T16:00:00+05:30'),
+      dataMode: 'SIMULATED',
+    });
+
+    const dynamicProvider = new SimulatedProvider();
+    const coord1 = new SnapshotCoordinator(repos.snapshots, dynamicProvider, 300);
+
+    // Tick 1 (16:05): Fresh CRITICAL (both predicted)
+    dynamicProvider.register('12367', '2026-12-17', {
+      trainNumber: '12367',
+      startDate: '2026-12-17',
+      calls: [{ stationCode: 'PNBE', arrival: { at: '2026-12-17T16:40:00+05:30', provenance: 'predicted' } }],
+      sourceUpdatedAt: '2026-12-17T16:05:00+05:30',
+      fetchedAt: '2026-12-17T16:05:00+05:30',
+      label: 'SIMULATED',
+      source: 'simulated',
+    });
+    dynamicProvider.register('20801', '2026-12-17', {
+      trainNumber: '20801',
+      startDate: '2026-12-17',
+      calls: [{ stationCode: 'PNBE', departure: { at: '2026-12-17T16:45:00+05:30', provenance: 'predicted' } }],
+      sourceUpdatedAt: '2026-12-17T16:05:00+05:30',
+      fetchedAt: '2026-12-17T16:05:00+05:30',
+      label: 'SIMULATED',
+      source: 'simulated',
+    });
+
+    await runMonitorTick(
+      { scheduledAt: '2026-12-17T16:05:00+05:30' },
+      { repos, coordinator: coord1, nowIso: () => '2026-12-17T16:05:00+05:30', bypassSnapshotCache: true }
+    );
+    const j1 = (await repos.journeys.getById('j_b75_est_cached'))!;
+    expect(j1.lastRisk?.level).toBe('CRITICAL');
+    expect(j1.alertState.confirmedLevel).toBe('CRITICAL');
+
+    // Tick 2 (due at nextCheckAt): Uncached/secondary snapshot store serves B observed departure with UNCHANGED sourceUpdatedAt (16:05 -> isFreshUpdate=false)
+    dynamicProvider.register('20801', '2026-12-17', {
+      trainNumber: '20801',
+      startDate: '2026-12-17',
+      calls: [{ stationCode: 'PNBE', departure: { at: '2026-12-17T16:08:00+05:30', provenance: 'observed' } }],
+      sourceUpdatedAt: '2026-12-17T16:05:00+05:30',
+      fetchedAt: '2026-12-17T16:10:00+05:30',
+      label: 'SIMULATED',
+      source: 'simulated',
+    });
+    const coord2 = new SnapshotCoordinator(createInMemoryRepos().snapshots, dynamicProvider, 300);
+
+    const t2 = await runMonitorTick(
+      { scheduledAt: j1.nextCheckAt },
+      { repos, coordinator: coord2, nowIso: () => '2026-12-17T16:10:00+05:30', bypassSnapshotCache: true }
+    );
+    expect(t2.intentsClaimedCount).toBe(0);
+    const j2 = (await repos.journeys.getById('j_b75_est_cached'))!;
+    expect(j2.lastRisk?.level).toBe('CRITICAL'); // Rejected cached MISSED_ESTIMATED does NOT overwrite CRITICAL lastRisk
+    expect(j2.alertState.confirmedLevel).toBe('CRITICAL');
+    expect(j2.alertState.missedEstimatedNotifiedInEpisode).toBe(false);
+    expect((await repos.notifications.listDashboardNotifications('j_b75_est_cached')).items).toHaveLength(1);
+
+    // Duplicate logical tick replay on fresh coordinator simulates restart
+    const restartCoord = new SnapshotCoordinator(repos.snapshots, dynamicProvider, 300);
+    const dup = await runMonitorTick(
+      { scheduledAt: j1.nextCheckAt },
+      { repos, coordinator: restartCoord, nowIso: () => j2.nextCheckAt }
+    );
+    expect(dup.skippedDuplicateOrStaleCount).toBe(1);
+    expect((await repos.notifications.listDashboardNotifications('j_b75_est_cached')).items).toHaveLength(1);
+  });
 });

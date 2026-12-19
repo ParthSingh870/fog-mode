@@ -2361,4 +2361,217 @@ describe('shared/engine decide() (Phase 4A pure alert policy)', () => {
     expect(missedAfterImp.shouldNotify).toBe(true);
     expect(missedAfterImp.alertKind).toBe('MISSED_CONFIRMED');
   });
+
+  it('B7.5: requires fresh non-stale updates to emit MISSED_ESTIMATED and blocks cached, out-of-order, clock-only, and stale reads', () => {
+    const baseState: AlertState = {
+      confirmedLevel: 'CRITICAL',
+      pendingCount: 0,
+      lastFreshKey: '2026-12-17T16:05:00+05:30|2026-12-17T16:05:00+05:30',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      escalationSeq: 1,
+      reminders: 1,
+      lastSourceUpdatedAtA: '2026-12-17T10:35:00.000Z', // 16:05 IST
+      lastSourceUpdatedAtB: '2026-12-17T10:35:00.000Z',
+    };
+
+    // 1. Cached / identical source timestamps
+    const cachedEst = stepPolicy({
+      state: baseState,
+      level: 'MISSED',
+      missedCertainty: 'ESTIMATED',
+      now: '2026-12-17T16:07:00+05:30',
+      src: '2026-12-17T16:05:00+05:30',
+    });
+    expect(cachedEst.shouldNotify).toBe(false);
+    expect(cachedEst.isFreshUpdate).toBe(false);
+    expect(cachedEst.reason).toBe('CACHED_READ_NO_ESTIMATED_MISS');
+    expect(cachedEst.nextState.confirmedLevel).toBe('CRITICAL');
+    expect(cachedEst.nextState.reminders).toBe(1);
+    expect(cachedEst.nextState.escalationSeq).toBe(1);
+    expect(cachedEst.nextState.missedEstimatedNotifiedInEpisode).toBeUndefined();
+
+    // 2. Out-of-order (one leg advances, other regresses)
+    const mixedRegression = decide({
+      previousState: baseState,
+      evaluation: makeEval({
+        level: 'MISSED',
+        missedCertainty: 'ESTIMATED',
+        now: '2026-12-17T16:08:00+05:30',
+        srcA: '2026-12-17T16:06:00+05:30',
+        srcB: '2026-12-17T16:03:00+05:30',
+      }),
+      now: '2026-12-17T16:08:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: CREATED_AT,
+    });
+    expect(mixedRegression.shouldNotify).toBe(false);
+    expect(mixedRegression.isFreshUpdate).toBe(false);
+    expect(mixedRegression.reason).toBe('CACHED_READ_NO_ESTIMATED_MISS');
+    expect(mixedRegression.nextState.confirmedLevel).toBe('CRITICAL');
+
+    // 3. Clock-only (no sourceUpdatedAt) & stale=true
+    const clockOnly = decide({
+      previousState: baseState,
+      evaluation: {
+        level: 'MISSED',
+        missedCertainty: 'ESTIMATED',
+        reasons: [],
+        dataLabel: 'SIMULATED',
+        evaluatedAt: '2026-12-17T16:09:00+05:30',
+        stale: false,
+      },
+      now: '2026-12-17T16:09:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: CREATED_AT,
+    });
+    expect(clockOnly.shouldNotify).toBe(false);
+    expect(clockOnly.reason).toBe('CACHED_READ_NO_ESTIMATED_MISS');
+
+    const staleEst = stepPolicy({
+      state: baseState,
+      level: 'MISSED',
+      missedCertainty: 'ESTIMATED',
+      stale: true,
+      now: '2026-12-17T16:10:00+05:30',
+      src: '2026-12-17T16:10:00+05:30',
+    });
+    expect(staleEst.shouldNotify).toBe(false);
+    expect(staleEst.reason).toBe('CACHED_READ_NO_ESTIMATED_MISS');
+
+    // 4. Genuine fresh observation triggers MISSED_ESTIMATED immediately
+    const freshEst = stepPolicy({
+      state: baseState,
+      level: 'MISSED',
+      missedCertainty: 'ESTIMATED',
+      now: '2026-12-17T16:11:00+05:30',
+      src: '2026-12-17T16:11:00+05:30',
+    });
+    expect(freshEst.shouldNotify).toBe(true);
+    expect(freshEst.isFreshUpdate).toBe(true);
+    expect(freshEst.alertKind).toBe('MISSED_ESTIMATED');
+    expect(freshEst.notificationKey).toBe('MISSED_ESTIMATED:ep_1:MISSED');
+  });
+
+  it('B7.5: blocks cached/out-of-order ESTIMATED_MISSED_CLEARED and preserves episode, reminders, escalationSeq, UNKNOWN gate, ACK, and MISSED_CONFIRMED', () => {
+    const estState: AlertState = {
+      confirmedLevel: 'MISSED',
+      pendingCount: 0,
+      lastFreshKey: '2026-12-17T16:11:00+05:30|2026-12-17T16:11:00+05:30',
+      episodeId: 'ep_1',
+      episodeSeq: 1,
+      episodeActive: true,
+      escalationSeq: 2,
+      missedEstimatedNotifiedInEpisode: true,
+      reminders: 1,
+      lastReminderAt: '2026-12-17T16:10:00+05:30',
+      lastSourceUpdatedAtA: '2026-12-17T10:41:00.000Z', // 16:11 IST
+      lastSourceUpdatedAtB: '2026-12-17T10:41:00.000Z',
+    };
+
+    // 1. Cached SAFE read must NOT clear estimated miss or close episode or reset reminders
+    const cachedClear = stepPolicy({
+      state: estState,
+      level: 'SAFE',
+      now: '2026-12-17T16:13:00+05:30',
+      src: '2026-12-17T16:11:00+05:30',
+    });
+    expect(cachedClear.shouldNotify).toBe(false);
+    expect(cachedClear.isFreshUpdate).toBe(false);
+    expect(cachedClear.reason).toBe('CACHED_READ_NO_CLEARANCE');
+    expect(cachedClear.nextState.confirmedLevel).toBe('MISSED');
+    expect(cachedClear.nextState.missedEstimatedNotifiedInEpisode).toBe(true);
+    expect(cachedClear.nextState.episodeActive).toBe(true);
+    expect(cachedClear.nextState.reminders).toBe(1);
+    expect(cachedClear.nextState.escalationSeq).toBe(2);
+
+    // 2. Out-of-order leg B regression must NOT clear estimated miss
+    const oooClear = decide({
+      previousState: estState,
+      evaluation: makeEval({
+        level: 'AT_RISK',
+        now: '2026-12-17T16:14:00+05:30',
+        srcA: '2026-12-17T16:12:00+05:30',
+        srcB: '2026-12-17T16:08:00+05:30',
+      }),
+      now: '2026-12-17T16:14:00+05:30',
+      journeyStatus: 'ACTIVE',
+      journeyCreatedAt: CREATED_AT,
+    });
+    expect(oooClear.shouldNotify).toBe(false);
+    expect(oooClear.reason).toBe('CACHED_READ_NO_CLEARANCE');
+    expect(oooClear.nextState.confirmedLevel).toBe('MISSED');
+    expect(oooClear.nextState.missedEstimatedNotifiedInEpisode).toBe(true);
+
+    // 3. UNKNOWN outage between estimated miss and recovery preserves unknownNoticeActive on subsequent stale/cached clear attempt
+    const unk = stepPolicy({
+      state: estState,
+      level: 'UNKNOWN',
+      stale: true,
+      now: '2026-12-17T16:16:00+05:30',
+      src: '2026-12-17T16:11:00+05:30',
+    });
+    expect(unk.alertKind).toBe('UNKNOWN_NOTICE');
+    expect(unk.nextState.unknownNoticeActive).toBe(true);
+    expect(unk.nextState.missedEstimatedNotifiedInEpisode).toBe(true);
+
+    const cachedAfterUnk = stepPolicy({
+      state: unk.nextState,
+      level: 'SAFE',
+      now: '2026-12-17T16:18:00+05:30',
+      src: '2026-12-17T16:11:00+05:30',
+    });
+    expect(cachedAfterUnk.shouldNotify).toBe(false);
+    expect(cachedAfterUnk.reason).toBe('CACHED_READ_NO_CLEARANCE');
+    expect(cachedAfterUnk.nextState.unknownNoticeActive).toBe(true);
+    expect(cachedAfterUnk.nextState.missedEstimatedNotifiedInEpisode).toBe(true);
+    expect(cachedAfterUnk.nextState.episodeActive).toBe(true);
+
+    // 4. Genuine fresh AT_RISK clearance preserves active episode & reminder counter
+    const freshPartialClear = stepPolicy({
+      state: cachedAfterUnk.nextState,
+      level: 'AT_RISK',
+      now: '2026-12-17T16:20:00+05:30',
+      src: '2026-12-17T16:20:00+05:30',
+    });
+    expect(freshPartialClear.shouldNotify).toBe(true);
+    expect(freshPartialClear.alertKind).toBe('ESTIMATED_MISSED_CLEARED');
+    expect(freshPartialClear.notifyLevel).toBe('AT_RISK');
+    expect(freshPartialClear.nextState.episodeActive).toBe(true);
+    expect(freshPartialClear.nextState.reminders).toBe(1);
+    expect(freshPartialClear.nextState.missedEstimatedNotifiedInEpisode).toBe(false);
+
+    // 5. ACK on CRITICAL suppresses fresh MISSED_ESTIMATED, whereas MISSED_CONFIRMED still overrides ACK
+    const critAck: AckRecord = {
+      journeyId: 'j1',
+      ackedLevel: 'MISSED',
+      ackedEpisodeId: 'ep_1',
+      ackedAt: '2026-12-17T16:10:00+05:30',
+      ackVersion: 1,
+      updatedAt: '2026-12-17T16:10:00+05:30',
+    };
+    const ackedEst = stepPolicy({
+      state: { ...estState, missedEstimatedNotifiedInEpisode: false, confirmedLevel: 'CRITICAL' },
+      level: 'MISSED',
+      missedCertainty: 'ESTIMATED',
+      now: '2026-12-17T16:22:00+05:30',
+      src: '2026-12-17T16:22:00+05:30',
+      ack: critAck,
+    });
+    expect(ackedEst.shouldNotify).toBe(false);
+    expect(ackedEst.reason).toBe('ESTIMATED_MISSED_SUPPRESSED_BY_ACK');
+
+    const confirmedPriority = stepPolicy({
+      state: ackedEst.nextState,
+      level: 'MISSED',
+      missedCertainty: 'CONFIRMED',
+      now: '2026-12-17T16:22:00+05:30',
+      src: '2026-12-17T16:22:00+05:30',
+      ack: critAck,
+    });
+    expect(confirmedPriority.shouldNotify).toBe(true);
+    expect(confirmedPriority.alertKind).toBe('MISSED_CONFIRMED');
+    expect(confirmedPriority.closeStatus).toBe('RESOLVED_MISSED_CONFIRMED');
+  });
 });

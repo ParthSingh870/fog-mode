@@ -540,6 +540,28 @@ export async function runMonitorTick(
           }
         }
 
+        const prevSrcAMs = journey.alertState.lastSourceUpdatedAtA
+          ? Date.parse(journey.alertState.lastSourceUpdatedAtA)
+          : Number.NaN;
+        const prevSrcBMs = journey.alertState.lastSourceUpdatedAtB
+          ? Date.parse(journey.alertState.lastSourceUpdatedAtB)
+          : Number.NaN;
+        const evalSrcAMs = evaluation.sourceUpdatedAtA
+          ? Date.parse(evaluation.sourceUpdatedAtA)
+          : Number.NaN;
+        const evalSrcBMs = evaluation.sourceUpdatedAtB
+          ? Date.parse(evaluation.sourceUpdatedAtB)
+          : Number.NaN;
+        const sourceRegressed =
+          (!Number.isNaN(prevSrcAMs) && !Number.isNaN(evalSrcAMs) && evalSrcAMs < prevSrcAMs) ||
+          (!Number.isNaN(prevSrcBMs) && !Number.isNaN(evalSrcBMs) && evalSrcBMs < prevSrcBMs);
+        const preserveLastRisk =
+          evaluation.level !== 'UNKNOWN' &&
+          Boolean(journey.lastRisk) &&
+          (decision.reason === 'CACHED_READ_NO_CLEARANCE' ||
+            decision.reason === 'CACHED_READ_NO_ESTIMATED_MISS' ||
+            (sourceRegressed && !decision.shouldNotify));
+
         const attemptEpochSeconds = Math.floor(Date.parse(attemptIso) / 1000);
         commitRes = await deps.repos.journeys.commitTickEvaluation({
           journeyId: journey.journeyId,
@@ -550,10 +572,12 @@ export async function runMonitorTick(
           updates: {
             alertState: {
               ...decision.nextState,
-              lastFreshKey: freshKey,
+              lastFreshKey: decision.isFreshUpdate
+                ? (decision.nextState.lastFreshKey ?? freshKey)
+                : journey.alertState.lastFreshKey,
             },
-            previousRisk: journey.lastRisk,
-            lastRisk: evaluation,
+            previousRisk: preserveLastRisk ? journey.previousRisk : journey.lastRisk,
+            lastRisk: preserveLastRisk && journey.lastRisk ? journey.lastRisk : evaluation,
             lastCheckedAt: attemptIso,
             lastProcessedTickId: tick.tickId,
             lastTickScheduledAt: tick.scheduledAt,
