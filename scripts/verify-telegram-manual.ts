@@ -5,6 +5,10 @@ import { ensureFogModeTable } from '../backend/repositories/bootstrap';
 import { createDynamoClients } from '../backend/repositories/dynamoClient';
 import { createDynamoRepos } from '../backend/repositories/dynamoRepo';
 import type { RepoBundle } from '../backend/repositories/inMemoryRepo';
+import {
+  SimulatedAlternativesProvider,
+} from '../backend/services/alternativesProviders';
+import { getJourneyAlternatives } from '../backend/services/alternativesService';
 import { hashJourneyToken } from '../backend/services/authService';
 import { createJourney } from '../backend/services/journeyService';
 import { runMonitorTick } from '../backend/services/monitorService';
@@ -23,6 +27,7 @@ export const MANUAL_STAGES = [
   'wait-bind',
   'send-critical',
   'verify-ack',
+  'verify-alternatives',
   'send-missed',
   'cleanup',
 ] as const;
@@ -36,6 +41,7 @@ export interface ManualVerifyState {
   anchorRealIso: string;
   trainADate: string;
   trainBDate: string;
+  destinationStation?: string;
   activeBindingCodeHash?: string;
   scenarioMode?: ManualScenarioMode;
   scenarioCritMs?: number;
@@ -44,6 +50,7 @@ export interface ManualVerifyState {
 export interface ParsedManualCliArgs {
   stage: ManualStage;
   scenario: ManualScenarioMode;
+  destinationStation: string;
   dryRun: boolean;
   tableName: string;
 }
@@ -135,6 +142,7 @@ export function buildRelativeRailwayPair(params: {
 export function parseManualVerifyArgs(argv: string[]): ParsedManualCliArgs {
   let stage: ManualStage | undefined;
   let scenario: ManualScenarioMode = 'escalate';
+  let destinationStation = 'NDLS';
   let dryRun = false;
   let tableName = DEFAULT_MANUAL_TABLE;
 
@@ -151,6 +159,14 @@ export function parseManualVerifyArgs(argv: string[]): ParsedManualCliArgs {
         throw new Error('--scenario must be "escalate" or "post-arrival".');
       }
       scenario = next;
+      continue;
+    }
+    if (token === '--destination') {
+      const next = (argv[++i] ?? '').trim().toUpperCase();
+      if (!/^[A-Z0-9]{2,10}$/.test(next) || next === 'PNBE') {
+        throw new Error('--destination must be a valid station code differing from PNBE.');
+      }
+      destinationStation = next;
       continue;
     }
     if (token === '--table') {
@@ -178,7 +194,7 @@ export function parseManualVerifyArgs(argv: string[]): ParsedManualCliArgs {
     );
   }
 
-  return { stage, scenario, dryRun, tableName };
+  return { stage, scenario, destinationStation, dryRun, tableName };
 }
 
 export interface ManualVerifyDeps {
@@ -298,6 +314,7 @@ export async function runManualVerifyCommand(
         trainBNumber,
         trainBDate,
         interchangeStation: 'PNBE',
+        destinationStation: args.destinationStation,
         profilePreset: 'luggage',
         language: 'en',
         dataMode: 'SIMULATED',
@@ -317,6 +334,7 @@ export async function runManualVerifyCommand(
       anchorRealIso: realNowIso,
       trainADate,
       trainBDate,
+      destinationStation: args.destinationStation,
       activeBindingCodeHash,
       scenarioMode: args.scenario,
     });
@@ -328,6 +346,7 @@ export async function runManualVerifyCommand(
       journeyId: created.journeyId,
       trainADate,
       trainBDate,
+      destinationStation: args.destinationStation,
       realCreatedAt: realNowIso,
       expiresAt: created.telegramLinkExpiresAt,
       invalidatedPreviousCode,
@@ -470,6 +489,15 @@ export async function runManualVerifyCommand(
         telegram: deps.telegram,
         nowIso: realNowIsoFn,
         timeoutSeconds: args.dryRun ? 0 : 5,
+        alternativesDeps: {
+          profile: 'demo',
+          allowLocalRecordedFallback: false,
+          alternativesProviders: {
+            SIMULATED: new SimulatedAlternativesProvider({
+              anchorBaseIso: state.anchorRealIso,
+            }),
+          },
+        },
       });
       acked = await deps.repos.ack.get(journeyId);
       if (acked?.ackedLevel === 'CRITICAL') break;
@@ -616,8 +644,162 @@ export async function runManualVerifyCommand(
       higherSeverityMissedEligible: missedDecision.shouldNotify,
       higherSeverityMissedAlertKind: missedDecision.alertKind,
       additionalRealTelegramMessagesSent: 0,
+      optionalAlternativesCommand:
+        'Tap "View Alternatives" in Telegram, then run: node --env-file-if-exists=.env --import tsx scripts/verify-telegram-manual.ts verify-alternatives',
       optionalLiveEscalationCommand:
         activeScenario === 'escalate'
+          ? 'node --env-file-if-exists=.env --import tsx scripts/verify-telegram-manual.ts send-missed'
+          : undefined,
+      nextCommand:
+        'node --env-file-if-exists=.env --import tsx scripts/verify-telegram-manual.ts verify-alternatives',
+    };
+  }
+
+  if (args.stage === 'verify-alternatives') {
+    if (!journey.destinationStation) {
+      throw new Error(
+        `Journey ${journeyId} is missing destinationStation; re-run "prepare" before verify-alternatives.`
+      );
+    }
+
+    const realMs = deps.realNowMs();
+    const realNowIso = toIstIsoFromMs(realMs);
+    const activePair = trainPairForScenario(activeScenario);
+    const simAltProvider = new SimulatedAlternativesProvider({
+      anchorBaseIso: state.anchorRealIso,
+    });
+    const simulatedAltDeps = {
+      profile: 'demo',
+      allowLocalRecordedFallback: false,
+      useCache: false,
+      alternativesProviders: {
+        SIMULATED: simAltProvider,
+      },
+    };
+
+    // Refresh SIMULATED snapshot TTL if expired while staying strictly faithful to the active scenario.
+    if (journey.status === 'ACTIVE') {
+      const snapNowEpoch = Math.floor(realMs / 1000);
+      const [existingA, existingB] = await Promise.all([
+        deps.repos.snapshots.get(activePair.trainANumber, trainADate, 'SIMULATED', snapNowEpoch),
+        deps.repos.snapshots.get(activePair.trainBNumber, trainBDate, 'SIMULATED', snapNowEpoch),
+      ]);
+      if (!existingA || !existingB) {
+        const refreshedPair =
+          activeScenario === 'post-arrival'
+            ? buildRelativeRailwayPair({
+                anchorMs: critAnchorMs,
+                sourceUpdatedMs: realMs - 5_000,
+                fetchedMs: realMs,
+                ...activePair,
+                trainADate,
+                trainBDate,
+                scheduledArrivalOffsetMinutes: -15,
+                scheduledDepartureOffsetMinutes: 27,
+                arrivalOffsetMinutes: -13,
+                arrivalProvenance: 'observed',
+                departureOffsetMinutes: 9,
+                departureProvenance: 'predicted',
+              })
+            : buildRelativeRailwayPair({
+                anchorMs: critAnchorMs,
+                sourceUpdatedMs: realMs - 5_000,
+                fetchedMs: realMs,
+                ...activePair,
+                trainADate,
+                trainBDate,
+                scheduledArrivalOffsetMinutes: 1,
+                scheduledDepartureOffsetMinutes: 20,
+                arrivalOffsetMinutes: 7,
+                arrivalProvenance: 'predicted',
+                departureOffsetMinutes: 20,
+                departureProvenance: 'predicted',
+              });
+        const ttlEpoch = snapNowEpoch + 600;
+        for (const snap of Object.values(refreshedPair)) {
+          await deps.repos.snapshots.put(snap, ttlEpoch, snapNowEpoch);
+        }
+      }
+    }
+
+    if (args.dryRun) {
+      const preview = await getJourneyAlternatives(journey, deps.repos, {
+        nowIso: realNowIso,
+        profile: 'demo',
+        allowLocalRecordedFallback: false,
+        useCache: false,
+        alternativesProviders: { SIMULATED: simAltProvider },
+      });
+      return {
+        status: 'DRY_RUN_ALTERNATIVES',
+        scenarioMode: activeScenario,
+        journeyId,
+        destinationStation: journey.destinationStation,
+        dataLabel: preview.dataLabel,
+        availability: preview.availability,
+        alternativesReturned: preview.alternatives.length,
+        telegramTopCount: Math.min(3, preview.alternatives.length),
+        expectedRealTelegramMessagesSent: 0,
+        upstreamRequests: 0,
+        nextCommand:
+          'node --env-file-if-exists=.env --import tsx scripts/verify-telegram-manual.ts cleanup',
+      };
+    }
+
+    const ackBefore = await deps.repos.ack.get(journeyId);
+    const statusBefore = journey.status;
+    const maxIters = deps.waitPollIterations ?? 12;
+    let handledAlternatives = 0;
+
+    for (let i = 0; i < maxIters && handledAlternatives === 0; i++) {
+      const pollRes = await pollTelegramOnce({
+        repos: deps.repos,
+        telegram: deps.telegram,
+        nowIso: realNowIsoFn,
+        timeoutSeconds: 5,
+        alternativesDeps: simulatedAltDeps,
+      });
+      handledAlternatives += pollRes.alternativesCount ?? 0;
+      if (handledAlternatives > 0) break;
+      if (i + 1 < maxIters) {
+        await sleep(250);
+      }
+    }
+
+    if (handledAlternatives === 0) {
+      throw new Error('Timed out waiting for Telegram "View Alternatives" callback.');
+    }
+
+    const [journeyAfter, ackAfter] = await Promise.all([
+      deps.repos.journeys.getById(journeyId),
+      deps.repos.ack.get(journeyId),
+    ]);
+    if (!journeyAfter || journeyAfter.status !== statusBefore) {
+      throw new Error(
+        `Alternatives callback unexpectedly changed journey status from ${statusBefore} to ${journeyAfter?.status}.`
+      );
+    }
+    if (
+      (ackBefore?.ackedLevel ?? null) !== (ackAfter?.ackedLevel ?? null) ||
+      (ackBefore?.ackedAt ?? null) !== (ackAfter?.ackedAt ?? null)
+    ) {
+      throw new Error('Alternatives callback unexpectedly altered ACK state.');
+    }
+
+    return {
+      status: 'ALTERNATIVES_VERIFIED',
+      scenarioMode: activeScenario,
+      journeyId,
+      destinationStation: journeyAfter.destinationStation,
+      dataLabel: 'SIMULATED',
+      journeyStatusAfter: journeyAfter.status,
+      ackedLevelPreserved: ackAfter?.ackedLevel ?? null,
+      ackedAtPreserved: ackAfter?.ackedAt ?? null,
+      alternativesCallbacksHandled: handledAlternatives,
+      expectedRealTelegramMessagesSent: handledAlternatives,
+      upstreamRequests: 0,
+      optionalLiveEscalationCommand:
+        journeyAfter.status === 'ACTIVE' && activeScenario === 'escalate'
           ? 'node --env-file-if-exists=.env --import tsx scripts/verify-telegram-manual.ts send-missed'
           : undefined,
       nextCommand:
@@ -722,6 +904,10 @@ function makeDynamoManualDeps(
         scenarioMode:
           res.Item.scenarioMode === 'post-arrival' || res.Item.scenarioMode === 'escalate'
             ? res.Item.scenarioMode
+            : undefined,
+        destinationStation:
+          typeof res.Item.destinationStation === 'string'
+            ? res.Item.destinationStation
             : undefined,
         scenarioCritMs:
           typeof res.Item.scenarioCritMs === 'number' ? res.Item.scenarioCritMs : undefined,

@@ -35,7 +35,11 @@ class MockTelegramClient implements ITelegramClient {
     message_id: number;
   }> = [];
   public readonly callbackAnswers: Array<{ callbackQueryId: string; text?: string; showAlert?: boolean }> = [];
-  public readonly markupEdits: Array<{ chatId: string; messageId: number }> = [];
+  public readonly markupEdits: Array<{
+    chatId: string;
+    messageId: number;
+    replyMarkup?: TelegramReplyMarkup;
+  }> = [];
   public queuedUpdates: TelegramUpdate[] = [];
   public nextError: TelegramApiError | null = null;
   private nextMessageId = 100;
@@ -78,8 +82,16 @@ class MockTelegramClient implements ITelegramClient {
     return true;
   }
 
-  async editMessageReplyMarkup(params: { chatId: string; messageId: number }): Promise<boolean> {
-    this.markupEdits.push({ chatId: params.chatId, messageId: params.messageId });
+  async editMessageReplyMarkup(params: {
+    chatId: string;
+    messageId: number;
+    replyMarkup?: TelegramReplyMarkup;
+  }): Promise<boolean> {
+    this.markupEdits.push({
+      chatId: params.chatId,
+      messageId: params.messageId,
+      replyMarkup: params.replyMarkup,
+    });
     return true;
   }
 }
@@ -505,13 +517,22 @@ describe('Phase 4B Telegram Integration (mocked & offline-safe)', () => {
     expect(parseManualVerifyArgs(['prepare'])).toEqual({
       stage: 'prepare',
       scenario: 'escalate',
+      destinationStation: 'NDLS',
       dryRun: false,
       tableName: 'FogMode_tg_manual',
     });
     expect(parseManualVerifyArgs(['--verify-ack', '--dry-run', '--scenario', 'post-arrival'])).toEqual({
       stage: 'verify-ack',
       scenario: 'post-arrival',
+      destinationStation: 'NDLS',
       dryRun: true,
+      tableName: 'FogMode_tg_manual',
+    });
+    expect(parseManualVerifyArgs(['verify-alternatives', '--destination', 'BSB'])).toEqual({
+      stage: 'verify-alternatives',
+      scenario: 'escalate',
+      destinationStation: 'BSB',
+      dryRun: false,
       tableName: 'FogMode_tg_manual',
     });
     expect(() => parseManualVerifyArgs(['prepare', '--table', 'FogMode'])).toThrow(/FogMode_tg_manual/);
@@ -588,6 +609,8 @@ describe('Phase 4B Telegram Integration (mocked & offline-safe)', () => {
     expect(critMsg.text).toContain('(predicted)');
     expect(critMsg.text).toContain('Expected Departure (99702)');
     expect(critMsg.text).not.toContain('Actual Arrival');
+    expect(critMsg.replyMarkup?.inline_keyboard).toHaveLength(2);
+    expect(critMsg.replyMarkup?.inline_keyboard[1]?.[0]?.text).toBe('View Alternatives');
     const cbData = critMsg.replyMarkup?.inline_keyboard[0]?.[0]?.callback_data!;
 
     // User taps Got it 15s later -> verify-ack verifies duplicate tick + repeat ACK suppression + MISSED_CONFIRMED eligibility with ZERO extra alerts!
@@ -611,11 +634,50 @@ describe('Phase 4B Telegram Integration (mocked & offline-safe)', () => {
     expect(verifyRes.additionalRealTelegramMessagesSent).toBe(0);
     expect(tg.sent.length).toBe(sentBeforeVerifyAck); // Zero surprise messages!
 
+    // After Got it ACK, markup edit MUST keep View Alternatives button in row 2
+    const postAckKeyboard = tg.markupEdits.at(-1)?.replyMarkup?.inline_keyboard;
+    expect(postAckKeyboard?.[0]?.[0]?.text).toBe('Acknowledged ✓');
+    expect(postAckKeyboard?.[1]?.[0]?.text).toBe('View Alternatives');
+    const altCbData = postAckKeyboard?.[1]?.[0]?.callback_data!;
+
+    // Dry-run verify-alternatives sends 0 Telegram messages and 0 upstream requests
+    const altDry = await runManualVerifyCommand(
+      parseManualVerifyArgs(['verify-alternatives', '--dry-run']),
+      deps
+    );
+    expect(altDry.status).toBe('DRY_RUN_ALTERNATIVES');
+    expect(altDry.dataLabel).toBe('SIMULATED');
+    expect(altDry.expectedRealTelegramMessagesSent).toBe(0);
+    expect(altDry.upstreamRequests).toBe(0);
+
+    // Clicking View Alternatives in Telegram returns up to 3 SIMULATED alternatives and preserves ACK & ACTIVE lifecycle!
+    clockMs += 10_000;
+    tg.queuedUpdates.push({
+      update_id: 204,
+      callback_query: {
+        id: 'cb-manual-alt',
+        from: { id: 44401 },
+        message: { message_id: critMsg.message_id, chat: { id: 44401, type: 'private' } },
+        data: altCbData,
+      },
+    });
+    const altRes = await runManualVerifyCommand(parseManualVerifyArgs(['verify-alternatives']), deps);
+    expect(altRes.status).toBe('ALTERNATIVES_VERIFIED');
+    expect(altRes.dataLabel).toBe('SIMULATED');
+    expect(altRes.journeyStatusAfter).toBe('ACTIVE');
+    expect(altRes.ackedLevelPreserved).toBe('CRITICAL');
+    expect(altRes.upstreamRequests).toBe(0);
+    expect(tg.sent.length).toBe(sentBeforeVerifyAck + 1);
+    const altMsgText = tg.sent[tg.sent.length - 1]!.text;
+    expect(altMsgText).toContain('Alternatives [SIMULATED]');
+    expect(altMsgText).toContain('99301');
+    expect((altMsgText.match(/1\)|2\)|3\)/g) ?? []).length).toBeLessThanOrEqual(3);
+
     // Explicit send-missed delivers coherent MISSED_CONFIRMED (observed B 4m BEFORE observed A, positive missed-by)
     clockMs += 20_000;
     const missedRes = await runManualVerifyCommand(parseManualVerifyArgs(['send-missed']), deps);
     expect(missedRes.status).toBe('MISSED_CONFIRMED_SENT');
-    expect(tg.sent.length).toBe(sentBeforeVerifyAck + 1);
+    expect(tg.sent.length).toBe(sentBeforeVerifyAck + 2);
     const missedText = tg.sent[tg.sent.length - 1]!.text;
     expect(missedText).toContain('MISSED (CONFIRMED)');
     expect(missedText).toContain('Actual Arrival (99701)');

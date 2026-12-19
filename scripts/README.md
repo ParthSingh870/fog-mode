@@ -22,6 +22,7 @@ Implemented in `backend/services/fixtureCollector.ts` + `scripts/collect-fixture
   ```
 
 ### Failure Handling & Resume Guarantees
+- **Active B4 campaign prohibition:** Dry-run (`--confirm` omitted) remains non-mutating and permitted anytime (`0` HTTP, `0` DB/file writes). Confirmed live collection (`--confirm`) checks `PROOF_CAMPAIGN#B4` at preflight and enforces `attribute_not_exists(PK) OR #status = :closedStatus` atomically inside DynamoDB `TransactWriteCommand` during every historical budget reservation (`PROOF_CAMPAIGN_ACTIVE`), failing closed on storage errors with zero fallback to unguarded monthly budget. Any single historical reservation already committed before `proof:begin` completes is ordered before `baselineMonthlyUsed` and is not retroactively cancelled mid-HTTP, while all subsequent historical attempts are rejected.
 - **Rate limit pacing:** Enforces `>= 2200 ms` minimum spacing between upstream HTTP requests (`<= 27 req/min`, under RailRadar's `30/min` limit).
 - **Immediate stop conditions (0 auto-retries):** Aborts cleanly on HTTP `401`, `403`, `429`, `5xx`, network timeout, or `BUDGET_PROTECTED`, persisting `backend/samples/private/fixtures-manifest.json` and `backend/samples/private/fixtures-ledger.jsonl`.
 - **Safe resume & reuse:** Never overwrites existing valid `<train>_<startDate>.json` files (`0` HTTP cost on reuse). Tracks mid-pair partial state (`PARTIAL_A_ONLY`) and failed single-train keys (`failedTrainKeys`) so resumed runs fetch only missing train halves and skip previously failed/not-running runs.
@@ -41,4 +42,37 @@ npm run alternatives:smoke -- --from PNBE --to NDLS --max-requests 2
 
 :: Controlled LIVE check (requires FOGMODE_ENABLE_LIVE_RAILRADAR=true)
 npm run alternatives:smoke -- --from PNBE --to NDLS --max-requests 2 --confirm
+```
+
+## 4. B4 Proof Campaign Control, Live Smoke & Read-Only Status (`npm run proof:*`, `live:smoke`)
+Implemented in `backend/services/proofCampaign.ts`, `backend/services/proofStatus.ts`, `backend/services/liveSmoke.ts`, `scripts/proof-control.ts`, `scripts/proof-status.ts`, and `scripts/live-smoke.ts`. See [`docs/live-proof-runbook.md`](../docs/live-proof-runbook.md) for the complete Windows CMD operating procedure.
+
+```cmd
+:: Read-only readiness & safety check (0 HTTP calls, 0 DB mutations, exit 0/1/2)
+:: Distinguishes inferred env flags vs probed infra & requires WATCHDOG#MONITOR worker activity for MONITORING_ACTIVE
+npm run proof:status
+
+:: Open atomic B4 campaign lock (hard cap <= 40 shared across preflight, monitoring & alternatives;
+:: same monthly cycleKey reopens carry forward cumulative usedAttempts without reset)
+npm run proof:begin -- --cap 40 --confirm
+
+:: Controlled B4 preflight live check (strictly requires FOGMODE_ENABLE_LIVE_RAILRADAR=true)
+npm run live:smoke -- --max-requests 2 --transfer 45
+
+:: Close B4 campaign lock cleanly after POST /journeys/:id/stop (never substitute queue:purge)
+npm run proof:end -- --confirm
+```
+
+- **Important operational limits:** `LiveRailRadarProvider` and `LiveAlternativesProvider` serialize `2200 ms` request spacing per provider instance/process before quota reservation (`abort` cancels consume `0` slots), which does not synchronize across separate worker processes; run one LIVE journey at a time during B4 proof. `worker:telegram` creates one `LiveAlternativesProvider` at startup (`maxOperationRequests = 2` uncached upstream calls per worker lifetime).
+
+## 5. Manual SIMULATED Telegram E2E Verification (`npm run telegram:verify`)
+Targets only the isolated `FogMode_tg_manual` DynamoDB Local table in strict `SIMULATED` mode with `destinationStation: NDLS`:
+
+```cmd
+node --env-file-if-exists=.env --import tsx scripts/verify-telegram-manual.ts prepare
+node --env-file-if-exists=.env --import tsx scripts/verify-telegram-manual.ts wait-bind
+node --env-file-if-exists=.env --import tsx scripts/verify-telegram-manual.ts send-critical
+node --env-file-if-exists=.env --import tsx scripts/verify-telegram-manual.ts verify-ack
+node --env-file-if-exists=.env --import tsx scripts/verify-telegram-manual.ts verify-alternatives
+node --env-file-if-exists=.env --import tsx scripts/verify-telegram-manual.ts cleanup
 ```

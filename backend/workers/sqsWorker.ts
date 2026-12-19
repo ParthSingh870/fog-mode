@@ -4,6 +4,10 @@ import { createDynamoClients } from '../repositories/dynamoClient';
 import { createDynamoRepos } from '../repositories/dynamoRepo';
 import type { MonitorTickDeps } from '../services/monitorService';
 import { ClaimedIntentSink } from '../services/notificationSink';
+import {
+  isProofModeExplicitlyRequested,
+  resolveDefaultProofMetadataPath,
+} from '../services/proofCampaign';
 import { resolveSnapshotProvider } from '../services/providerFactory';
 import { SnapshotCoordinator } from '../services/snapshotProviders';
 import { HttpTelegramClient } from '../services/telegramClient';
@@ -26,6 +30,9 @@ async function main(): Promise<void> {
   const profile = (process.env.FOGMODE_PROFILE ?? 'aws-local').trim().toLowerCase();
   const provider = await resolveSnapshotProvider({
     budgetRepo: repos.budget,
+    proofCampaignRepo: repos.proofCampaign,
+    proofMetadataPath: resolveDefaultProofMetadataPath(),
+    requireProofMetadataFile: isProofModeExplicitlyRequested(),
     profile,
     defaultMode: profile === 'aws-local' ? 'recorded' : 'simulated',
   });

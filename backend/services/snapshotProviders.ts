@@ -6,12 +6,15 @@ import {
   DEFAULT_RESERVE_FLOOR,
   type BudgetRepo,
   type DataLabel,
+  type ProofCampaignRepo,
+  type ProofRequestCategory,
   type SnapshotRepo,
   type TrainSnapshot,
 } from '../../shared/types';
 import { resolveBudgetCycleKey } from '../repositories/timeUtils';
 import { normaliseRailRadarResponse, toIstIso } from './normaliser';
 import { resolveContainedPrivateSamplePath } from './privateSamplePath';
+import { InstanceRequestPacer, ProofRequestGuard } from './proofCampaign';
 
 export interface SnapshotProvider {
   readonly label: DataLabel;
@@ -171,7 +174,14 @@ export class ScenarioProvider implements SnapshotProvider {
 export interface LiveRailRadarProviderOptions {
   baseUrl?: string;
   apiKey?: string;
+  enableLiveRailRadar?: boolean;
   budgetRepo: BudgetRepo;
+  proofCampaignRepo?: ProofCampaignRepo;
+  proofRunId?: string;
+  requireProofCampaign?: boolean;
+  proofMetadataPath?: string | null;
+  requireProofMetadataFile?: boolean;
+  requestCategory?: ProofRequestCategory;
   budgetLimit?: number;
   reserveFloor?: number;
   resetDayOfMonth?: number;
@@ -179,8 +189,10 @@ export interface LiveRailRadarProviderOptions {
   maxRetries?: number;
   retryOn429?: boolean;
   retryBackoffMs?: number;
+  minRequestIntervalMs?: number;
   fetchImpl?: typeof fetch;
   sleepImpl?: (ms: number) => Promise<void>;
+  nowMs?: () => number;
 }
 
 /**
@@ -194,7 +206,8 @@ export class LiveRailRadarProvider implements SnapshotProvider {
 
   private readonly baseUrl: string;
   private readonly apiKey: string;
-  private readonly budgetRepo: BudgetRepo;
+  private readonly liveEnabled: boolean;
+  private readonly budgetRepo: ProofRequestGuard;
   private readonly budgetLimit: number;
   private readonly reserveFloor: number;
   private readonly resetDayOfMonth: number;
@@ -202,15 +215,53 @@ export class LiveRailRadarProvider implements SnapshotProvider {
   private readonly maxRetries: number;
   private readonly retryOn429: boolean;
   private readonly retryBackoffMs: number;
+  private readonly minRequestIntervalMs: number;
   private readonly fetchImpl: typeof fetch;
   private readonly sleepImpl: (ms: number) => Promise<void>;
+  private readonly nowMs: () => number;
+  private readonly pacer: InstanceRequestPacer;
 
   constructor(options: LiveRailRadarProviderOptions) {
     this.baseUrl = (options.baseUrl ?? process.env.RAILRADAR_BASE_URL ?? 'https://api.railradar.in/v1')
       .trim()
       .replace(/\/$/, '');
     this.apiKey = (options.apiKey ?? process.env.RAILRADAR_API_KEY ?? '').trim();
-    this.budgetRepo = options.budgetRepo;
+    this.liveEnabled =
+      options.enableLiveRailRadar ??
+      (process.env.FOGMODE_ENABLE_LIVE_RAILRADAR ?? '').trim().toLowerCase() === 'true';
+
+    if (options.budgetRepo instanceof ProofRequestGuard) {
+      if (
+        options.proofCampaignRepo &&
+        options.budgetRepo.configOptions.proofCampaignRepo !== options.proofCampaignRepo
+      ) {
+        throw new Error(
+          'Conflicting ProofRequestGuard and proofCampaignRepo supplied to LiveRailRadarProvider.'
+        );
+      }
+      if (
+        options.proofRunId?.trim() &&
+        options.budgetRepo.boundCampaignRunId &&
+        options.proofRunId.trim() !== options.budgetRepo.boundCampaignRunId
+      ) {
+        throw new Error(
+          'Conflicting ProofRequestGuard and proofRunId supplied to LiveRailRadarProvider.'
+        );
+      }
+      this.budgetRepo = options.budgetRepo;
+    } else {
+      this.budgetRepo = new ProofRequestGuard({
+        budgetRepo: options.budgetRepo,
+        proofCampaignRepo: options.proofCampaignRepo,
+        expectedRunId: options.proofRunId,
+        requireActiveCampaign: options.requireProofCampaign,
+        metadataPath: options.proofMetadataPath ?? null,
+        requireMetadataFile: options.requireProofMetadataFile,
+        enableLiveRailRadar: this.liveEnabled,
+        category: options.requestCategory ?? 'monitoring',
+      });
+    }
+
     this.budgetLimit = options.budgetLimit ?? DEFAULT_BUDGET_LIMIT;
     this.reserveFloor = Math.max(
       DEFAULT_RESERVE_FLOOR,
@@ -221,14 +272,18 @@ export class LiveRailRadarProvider implements SnapshotProvider {
     this.maxRetries = options.maxRetries ?? 2;
     this.retryOn429 = options.retryOn429 ?? true;
     this.retryBackoffMs = options.retryBackoffMs ?? 250;
+    this.minRequestIntervalMs = Math.max(0, options.minRequestIntervalMs ?? 0);
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.sleepImpl = options.sleepImpl ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.pacer = new InstanceRequestPacer(this.minRequestIntervalMs, this.nowMs, this.sleepImpl);
   }
 
   async getSnapshot(
     trainNumber: string,
     startDate: string,
-    nowIso: string
+    nowIso: string,
+    requestOptions?: { signal?: AbortSignal }
   ): Promise<TrainSnapshot | null> {
     const cleanTrain = trainNumber.trim();
     const cleanDate = startDate.trim();
@@ -237,6 +292,11 @@ export class LiveRailRadarProvider implements SnapshotProvider {
     }
     if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
       throw new Error(`Invalid startDate: "${cleanDate}"`);
+    }
+    if (!this.liveEnabled) {
+      throw new BudgetProtectedError(
+        'Live RailRadar opt-in is disabled (FOGMODE_ENABLE_LIVE_RAILRADAR=true required).'
+      );
     }
     if (!this.apiKey) {
       throw new UpstreamAuthError(401);
@@ -247,30 +307,64 @@ export class LiveRailRadarProvider implements SnapshotProvider {
 
     let lastErr: unknown;
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
-      // Reserve budget atomically BEFORE every HTTP attempt (including retries).
-      // Enforces synced dashboard state and minimum protected reserve floor of 150 requests.
-      const budget = await this.budgetRepo.tryConsume(
-        cycleKey,
-        this.budgetLimit,
-        this.reserveFloor,
-        { requireSynced: true }
-      );
-      if (!budget.allowed) {
-        throw new BudgetProtectedError();
-      }
-
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      let controller: AbortController | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onOuterAbort: (() => void) | undefined;
 
       try {
-        const response = await this.fetchImpl(url, {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${this.apiKey}`,
-            Accept: 'application/json',
+        // Wait for per-instance serialized pacing BEFORE reserving budget/campaign quota
+        // so parallel Promise.all calls cannot burst and cancelled waits consume zero attempts.
+        const responsePromise = await this.pacer.runPacedAttempt(
+          async () => {
+            // Reserve budget atomically BEFORE every HTTP attempt (including retries).
+            // Enforces synced dashboard state and minimum protected reserve floor of 150 requests.
+            const budget = await this.budgetRepo.tryConsume(
+              cycleKey,
+              this.budgetLimit,
+              this.reserveFloor,
+              { requireSynced: true }
+            );
+            if (!budget.allowed) {
+              throw new BudgetProtectedError(
+                this.budgetRepo.lastDenialReason
+                  ? `API budget or campaign guard blocked request (${this.budgetRepo.lastDenialReason})`
+                  : undefined
+              );
+            }
           },
-          signal: controller.signal,
-        });
+          () => {
+            controller = new AbortController();
+            onOuterAbort = () => controller?.abort();
+            if (requestOptions?.signal) {
+              if (requestOptions.signal.aborted) {
+                controller.abort();
+              } else {
+                requestOptions.signal.addEventListener('abort', onOuterAbort, { once: true });
+              }
+            }
+            timer = setTimeout(() => controller?.abort(), this.timeoutMs);
+            return this.fetchImpl(url, {
+              method: 'GET',
+              redirect: 'manual',
+              headers: {
+                Authorization: `Bearer ${this.apiKey}`,
+                Accept: 'application/json',
+              },
+              signal: controller.signal,
+            });
+          },
+          requestOptions?.signal
+        );
+
+        const response = await responsePromise;
+
+        if (response.status >= 300 && response.status < 400) {
+          throw new UpstreamRequestError(
+            'RailRadar returned an unexpected redirect',
+            response.status,
+            false
+          );
+        }
 
         if (response.status === 401 || response.status === 403) {
           throw new UpstreamAuthError(response.status);
@@ -339,7 +433,10 @@ export class LiveRailRadarProvider implements SnapshotProvider {
 
         return normalised;
       } catch (err) {
-        clearTimeout(timer);
+        if (timer !== undefined) clearTimeout(timer);
+        if (requestOptions?.signal?.aborted) {
+          throw err;
+        }
         if (err instanceof BudgetProtectedError || err instanceof UpstreamAuthError) {
           throw err;
         }
@@ -365,7 +462,10 @@ export class LiveRailRadarProvider implements SnapshotProvider {
         }
         throw wrapped;
       } finally {
-        clearTimeout(timer);
+        if (timer !== undefined) clearTimeout(timer);
+        if (requestOptions?.signal && onOuterAbort) {
+          requestOptions.signal.removeEventListener('abort', onOuterAbort);
+        }
       }
     }
 

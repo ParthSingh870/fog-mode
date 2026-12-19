@@ -478,4 +478,84 @@ describe('LiveAlternativesProvider & alternativesSmoke hardening', () => {
     expect(legacyCached.timingUnavailableCount).toBeNull();
     expect(legacyCached.cachedCandidateCount).toBe(1);
   });
+
+  it('Fix F: serializes concurrent Promise.all requests before reservation and consumes 0 slots when wait is aborted', async () => {
+    const budgetRepo = await createSyncedBudget(18, 500, 150);
+    let fakeClock = 9_000_000;
+    const callTimes: number[] = [];
+    const slept: number[] = [];
+
+    const provider = new LiveAlternativesProvider({
+      apiKey: 'fake_live_key_for_test_only',
+      enableLiveRailRadar: true,
+      budgetRepo,
+      maxOperationRequests: 10,
+      minRequestIntervalMs: 2200,
+      nowMs: () => fakeClock,
+      sleepImpl: async (ms) => {
+        slept.push(ms);
+        fakeClock += ms;
+      },
+      fetchImpl: async () => {
+        callTimes.push(fakeClock);
+        return new Response(JSON.stringify(makeOkBetweenResponse()), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+
+    const [r1, r2] = await Promise.all([
+      provider.fetchCandidates({
+        fromStation: 'PNBE',
+        toStation: 'NDLS',
+        boardingDate: '2026-12-18',
+        nowIso: NOW_ISO,
+      }),
+      provider.fetchCandidates({
+        fromStation: 'PNBE',
+        toStation: 'NDLS',
+        boardingDate: '2026-12-19',
+        nowIso: NOW_ISO,
+      }),
+    ]);
+
+    expect(r1.upstreamRequests).toBe(1);
+    expect(r2.upstreamRequests).toBe(1);
+    expect(callTimes).toHaveLength(2);
+    expect(callTimes[1]! - callTimes[0]!).toBeGreaterThanOrEqual(2200);
+    expect(slept).toEqual([2200]);
+    expect((await budgetRepo.get(CYCLE_KEY)).used).toBe(20);
+
+    // Abort queued second request during pacing wait BEFORE tryConsume -> 0 reservations consumed
+    provider.resetOperationAttempts();
+    const controller = new AbortController();
+    const p1 = provider.fetchCandidates({
+      fromStation: 'PNBE',
+      toStation: 'NDLS',
+      boardingDate: '2026-12-20',
+      nowIso: NOW_ISO,
+    });
+    const p2 = provider.fetchCandidates(
+      {
+        fromStation: 'PNBE',
+        toStation: 'NDLS',
+        boardingDate: '2026-12-21',
+        nowIso: NOW_ISO,
+      },
+      { signal: controller.signal }
+    );
+    controller.abort();
+
+    const [s1, s2] = await Promise.allSettled([p1, p2]);
+    expect(s1.status).toBe('fulfilled');
+    if (s1.status === 'fulfilled') {
+      expect(s1.value.upstreamRequests).toBe(1);
+    }
+    expect(s2.status).toBe('rejected');
+    if (s2.status === 'rejected') {
+      expect(String(s2.reason)).toMatch(/aborted/i);
+    }
+    expect((await budgetRepo.get(CYCLE_KEY)).used).toBe(21);
+  });
 });

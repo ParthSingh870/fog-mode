@@ -9,6 +9,7 @@ import {
   type AlternativesCounts,
   type BudgetRepo,
   type BudgetState,
+  type ProofCampaignRepo,
   type RankedAlternative,
 } from '../../shared/types';
 import { resolveBudgetCycleKey } from '../repositories/timeUtils';
@@ -19,6 +20,11 @@ import {
 import { LiveAlternativesProvider } from './liveAlternativesProvider';
 import { resolveIstDate } from './liveSmoke';
 import { toIstIso } from './normaliser';
+import {
+  DEFAULT_B4_MIN_REQUEST_INTERVAL_MS,
+  isProofModeExplicitlyRequested,
+  ProofRequestGuard,
+} from './proofCampaign';
 
 export const ABSOLUTE_MAX_ALTERNATIVES_SMOKE_REQUESTS = 2;
 const DEFAULT_ALTERNATIVES_CACHE_TTL_SECONDS = 600;
@@ -109,48 +115,13 @@ export function parseAlternativesSmokeArgs(argv: string[]): AlternativesSmokeOpt
   return AlternativesSmokeOptionsSchema.parse(raw);
 }
 
-class CappedAlternativesBudgetRepo implements BudgetRepo {
-  public attemptsReserved = 0;
-
-  constructor(
-    private readonly inner: BudgetRepo,
-    private readonly maxAttempts: number
-  ) {}
-
-  get(cycleKey: string, limit?: number, reserveFloor?: number): Promise<BudgetState> {
-    return this.inner.get(cycleKey, limit, reserveFloor);
-  }
-
-  async tryConsume(
-    cycleKey: string,
-    limit: number,
-    reserveFloor: number,
-    options?: { requireSynced?: boolean }
-  ): Promise<{ allowed: boolean; state: BudgetState }> {
-    if (this.attemptsReserved >= this.maxAttempts) {
-      const state = await this.inner.get(cycleKey, limit, reserveFloor);
-      return { allowed: false, state };
-    }
-    const res = await this.inner.tryConsume(cycleKey, limit, reserveFloor, options);
-    if (res.allowed) {
-      this.attemptsReserved += 1;
-    }
-    return res;
-  }
-
-  syncFromProvider(params: {
-    cycleKey: string;
-    used: number;
-    limit: number;
-    reserveFloor?: number;
-    syncedAtIso: string;
-  }) {
-    return this.inner.syncFromProvider(params);
-  }
-}
-
 export interface AlternativesSmokeDeps {
   budgetRepo: BudgetRepo;
+  proofCampaignRepo?: ProofCampaignRepo;
+  proofRunId?: string;
+  requireProofCampaign?: boolean;
+  proofMetadataPath?: string | null;
+  requireProofMetadataFile?: boolean;
   alternativesCacheRepo: AlternativesCacheRepo;
   apiKey?: string;
   baseUrl?: string;
@@ -159,6 +130,7 @@ export interface AlternativesSmokeDeps {
   cacheTtlSeconds?: number;
   now?: () => Date;
   fetchImpl?: typeof fetch;
+  sleepImpl?: (ms: number) => Promise<void>;
 }
 
 export interface AlternativesSmokeSummary {
@@ -308,17 +280,33 @@ export async function runAlternativesSmoke(
     );
   }
 
-  const cappedBudget = new CappedAlternativesBudgetRepo(deps.budgetRepo, options.maxRequests);
+  const inProofMode = Boolean(
+    deps.requireProofCampaign || deps.proofRunId || isProofModeExplicitlyRequested()
+  );
+  const authoritativeGuard = new ProofRequestGuard({
+    budgetRepo: deps.budgetRepo,
+    proofCampaignRepo: deps.proofCampaignRepo,
+    expectedRunId: deps.proofRunId,
+    requireActiveCampaign: deps.requireProofCampaign,
+    metadataPath: deps.proofMetadataPath,
+    requireMetadataFile: deps.requireProofMetadataFile,
+    enableLiveRailRadar: liveEnabled,
+    maxRequests: options.maxRequests,
+    category: 'alternatives',
+    nowIso: () => nowDate.toISOString(),
+  });
   const provider = new LiveAlternativesProvider({
     apiKey,
     baseUrl: deps.baseUrl,
-    enableLiveRailRadar: true,
-    budgetRepo: cappedBudget,
+    enableLiveRailRadar: liveEnabled,
+    budgetRepo: authoritativeGuard,
+    minRequestIntervalMs: inProofMode ? DEFAULT_B4_MIN_REQUEST_INTERVAL_MS : 0,
     budgetLimit: budgetBefore.providerLimit,
     reserveFloor: budgetBefore.reserveFloor,
     resetDayOfMonth: resetDay,
     maxOperationRequests: options.maxRequests,
     fetchImpl: deps.fetchImpl,
+    sleepImpl: deps.sleepImpl,
   });
 
   const datesToQuery = [primaryDate];
@@ -418,13 +406,16 @@ export async function runAlternativesSmoke(
       }
     } catch (err) {
       if (err instanceof AlternativesBudgetProtectedError) {
+        const reasonSuffix = authoritativeGuard.lastDenialReason
+          ? ` (${authoritativeGuard.lastDenialReason})`
+          : '';
         throw new Error(
-          `Stopped by request cap or reserve floor protection after ${cappedBudget.attemptsReserved} HTTP attempt(s).`
+          `Stopped by request cap or reserve floor protection after ${authoritativeGuard.reservedCount} HTTP attempt(s)${reasonSuffix}.`
         );
       }
       if (err instanceof AlternativesUpstreamError) {
         throw new Error(
-          `Stopped immediately on upstream error (${err.reasonCode}). HTTP attempts made: ${cappedBudget.attemptsReserved}.`
+          `Stopped immediately on upstream error (${err.reasonCode}). HTTP attempts made: ${authoritativeGuard.reservedCount}.`
         );
       }
       throw err;
@@ -458,7 +449,7 @@ export async function runAlternativesSmoke(
       ...(options.secondDate ? { secondDate: options.secondDate } : {}),
     },
     cacheHit,
-    upstreamHttpAttempts: cappedBudget.attemptsReserved,
+    upstreamHttpAttempts: authoritativeGuard.reservedCount,
     maxRequestsAllowed: options.maxRequests,
     diagnosticStatsAvailable,
     rawTrainCount: diagnosticStatsAvailable ? rawTrainCount : null,
@@ -484,6 +475,6 @@ export async function runAlternativesSmoke(
     budgetAfter,
     message: cacheHit
       ? 'Served from valid DynamoDB alternatives cache (0 upstream requests).'
-      : `Live alternatives smoke succeeded with ${cappedBudget.attemptsReserved} upstream HTTP request(s).`,
+      : `Live alternatives smoke succeeded with ${authoritativeGuard.reservedCount} upstream HTTP request(s).`,
   };
 }
