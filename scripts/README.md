@@ -64,7 +64,20 @@ npm run proof:end -- --confirm
 
 - **Important operational limits:** `LiveRailRadarProvider` and `LiveAlternativesProvider` serialize `2200 ms` request spacing per provider instance/process before quota reservation (`abort` cancels consume `0` slots), which does not synchronize across separate worker processes; run one LIVE journey at a time during B4 proof. `worker:telegram` creates one `LiveAlternativesProvider` at startup (`maxOperationRequests = 2` uncached upstream calls per worker lifetime).
 
-## 5. Manual SIMULATED Telegram E2E Verification (`npm run telegram:verify`)
+## 5. Isolated End-to-End Local AWS Proof (`npm run aws:proof`)
+Implemented in `backend/services/awsProof.ts` and `scripts/aws-proof.ts`. See [`docs/aws-architecture.md`](../docs/aws-architecture.md) and [`docs/backend-readme-section.md`](../docs/backend-readme-section.md) for architecture and interpretation details.
+
+```cmd
+:: Human-readable proof summary (requires running DynamoDB Local 8000 & LocalStack 4566; zero .env or API keys)
+npm run aws:proof
+
+:: Machine-readable redacted JSON report
+npm run aws:proof -- --json
+```
+
+- Creates strictly isolated temporary resources (`FogMode_proof_<id>`, `fog-monitor-proof-<id>`, `fog-monitor-proof-dlq-<id>`, `fog-monitor-proof-schedule-<id>`), verifies genuine LocalStack EventBridge Scheduler -> SQS delivery -> local worker -> Lambda-compatible `monitorTickHandler` -> risk engine + policy -> DynamoDB -> transactional outbox -> `DashboardSink` -> in-process protected API check -> controlled duplicate replay idempotency, then cleans up ONLY temporary proof resources without touching `FogMode`, `fog-monitor`, `fog-monitor-dlq`, or `fog-monitor-1m`.
+
+## 6. Manual SIMULATED Telegram E2E Verification (`npm run telegram:verify`)
 Targets only the isolated `FogMode_tg_manual` DynamoDB Local table in strict `SIMULATED` mode with `destinationStation: NDLS`:
 
 ```cmd
