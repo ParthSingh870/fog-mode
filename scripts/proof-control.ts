@@ -17,6 +17,7 @@ import {
   endProofCampaign,
   resolveDefaultProofMetadataPath,
 } from '../backend/services/proofCampaign';
+import type { BudgetRepo, ProofCampaignRepo } from '../shared/types';
 
 export interface ParsedProofControlArgs {
   action: 'begin' | 'end';
@@ -25,6 +26,13 @@ export interface ParsedProofControlArgs {
   tableName: string;
   runId?: string;
   endReason?: string;
+}
+
+export interface ProofControlDeps {
+  budgetRepo?: BudgetRepo;
+  proofCampaignRepo?: ProofCampaignRepo;
+  metadataPath?: string | null;
+  now?: () => Date;
 }
 
 export function parseProofControlArgs(argv: string[]): ParsedProofControlArgs {
@@ -50,9 +58,27 @@ export function parseProofControlArgs(argv: string[]): ParsedProofControlArgs {
     } else if (arg === '--table' && next !== undefined) {
       tableName = next.trim();
       i++;
-    } else if (arg === '--run-id' && next !== undefined) {
-      runId = next.trim();
-      i++;
+    } else if (arg === '--run-id' || arg.startsWith('--run-id=')) {
+      if (rawAction === 'begin') {
+        throw new Error(
+          'Refusing proof:begin with manual --run-id. Each proof:begin invocation must generate a fresh run ID automatically (use --run-id only with proof:end).'
+        );
+      }
+      const value = arg.startsWith('--run-id=')
+        ? arg.slice('--run-id='.length).trim()
+        : next !== undefined
+          ? next.trim()
+          : '';
+      if (!arg.startsWith('--run-id=') && next === undefined) {
+        throw new Error('Missing value for --run-id.');
+      }
+      if (!value) {
+        throw new Error('--run-id must be a non-empty string.');
+      }
+      runId = value;
+      if (!arg.startsWith('--run-id=')) {
+        i++;
+      }
     } else if (arg === '--reason' && next !== undefined) {
       endReason = next.trim();
       i++;
@@ -75,15 +101,33 @@ export function parseProofControlArgs(argv: string[]): ParsedProofControlArgs {
   };
 }
 
-async function main(): Promise<void> {
-  const parsed = parseProofControlArgs(process.argv.slice(2));
-  const endpoint = resolveSafeLocalDynamoEndpoint(
-    process.env.DYNAMODB_ENDPOINT ?? 'http://127.0.0.1:8000'
-  );
-  const { docClient } = createDynamoClients({ endpoint });
-  const budgetRepo = new DynamoBudgetRepo(docClient, parsed.tableName);
-  const proofCampaignRepo = new DynamoProofCampaignRepo(docClient, parsed.tableName);
-  const metadataPath = resolveDefaultProofMetadataPath();
+export async function runProofControl(
+  argv: string[],
+  deps?: ProofControlDeps
+): Promise<Record<string, unknown>> {
+  const parsed = parseProofControlArgs(argv);
+  if (parsed.action === 'begin' && parsed.runId !== undefined) {
+    throw new Error(
+      'Refusing proof:begin with manual --run-id. Each proof:begin invocation must generate a fresh run ID automatically (use --run-id only with proof:end).'
+    );
+  }
+  if (parsed.action === 'end' && !parsed.confirm) {
+    throw new Error('Refusing proof:end without explicit --confirm flag.');
+  }
+
+  let endpoint = 'injected';
+  let budgetRepo = deps?.budgetRepo;
+  let proofCampaignRepo = deps?.proofCampaignRepo;
+  if (!budgetRepo || !proofCampaignRepo) {
+    endpoint = resolveSafeLocalDynamoEndpoint(
+      process.env.DYNAMODB_ENDPOINT ?? 'http://127.0.0.1:8000'
+    );
+    const { docClient } = createDynamoClients({ endpoint });
+    budgetRepo = budgetRepo ?? new DynamoBudgetRepo(docClient, parsed.tableName);
+    proofCampaignRepo = proofCampaignRepo ?? new DynamoProofCampaignRepo(docClient, parsed.tableName);
+  }
+  const metadataPath =
+    deps?.metadataPath !== undefined ? deps.metadataPath : resolveDefaultProofMetadataPath();
 
   if (parsed.action === 'begin') {
     const res = await beginProofCampaign(
@@ -93,42 +137,31 @@ async function main(): Promise<void> {
         tableName: parsed.tableName,
         budgetLimit: DEFAULT_BUDGET_LIMIT,
         reserveFloor: DEFAULT_RESERVE_FLOOR,
-        runId: parsed.runId,
       },
       {
         budgetRepo,
         proofCampaignRepo,
         metadataPath,
+        now: deps?.now,
       }
     );
-    console.log(
-      JSON.stringify(
-        {
-          action: 'proof:begin',
-          tableName: parsed.tableName,
-          endpoint,
-          status: res.status,
-          runId: res.campaign.runId,
-          cap: res.campaign.cap,
-          cumulativeUsedAttempts: res.campaign.usedAttempts,
-          byPath: res.campaign.byPath,
-          cycleKey: res.campaign.cycleKey,
-          baselineMonthlyUsed: res.campaign.baselineMonthlyUsed,
-          usableMonthlyRemaining: res.budgetState.usableRemaining,
-          effectiveB4Allowance: res.effectiveAllowance,
-          startedAtUtc: res.campaign.startedAtUtc,
-          metadataWritten: Boolean(res.metadataPath),
-          windowsCmdEnv: res.windowsCmdEnv,
-        },
-        null,
-        2
-      )
-    );
-    return;
-  }
-
-  if (!parsed.confirm) {
-    throw new Error('Refusing proof:end without explicit --confirm flag.');
+    return {
+      action: 'proof:begin',
+      tableName: parsed.tableName,
+      endpoint,
+      status: res.status,
+      runId: res.campaign.runId,
+      cap: res.campaign.cap,
+      cumulativeUsedAttempts: res.campaign.usedAttempts,
+      byPath: res.campaign.byPath,
+      cycleKey: res.campaign.cycleKey,
+      baselineMonthlyUsed: res.campaign.baselineMonthlyUsed,
+      usableMonthlyRemaining: res.budgetState.usableRemaining,
+      effectiveB4Allowance: res.effectiveAllowance,
+      startedAtUtc: res.campaign.startedAtUtc,
+      metadataWritten: Boolean(res.metadataPath),
+      windowsCmdEnv: res.windowsCmdEnv,
+    };
   }
 
   const ended = await endProofCampaign(
@@ -140,27 +173,27 @@ async function main(): Promise<void> {
     {
       proofCampaignRepo,
       metadataPath,
+      now: deps?.now,
     }
   );
-  console.log(
-    JSON.stringify(
-      {
-        action: 'proof:end',
-        tableName: parsed.tableName,
-        endpoint,
-        status: ended.status,
-        runId: ended.campaign?.runId ?? null,
-        usedAttempts: ended.campaign?.usedAttempts ?? 0,
-        cap: ended.campaign?.cap ?? null,
-        byPath: ended.campaign?.byPath ?? {},
-        startedAtUtc: ended.campaign?.startedAtUtc ?? null,
-        endedAtUtc: ended.campaign?.endedAtUtc ?? null,
-        metadataUpdated: Boolean(ended.metadataPath),
-      },
-      null,
-      2
-    )
-  );
+  return {
+    action: 'proof:end',
+    tableName: parsed.tableName,
+    endpoint,
+    status: ended.status,
+    runId: ended.campaign?.runId ?? null,
+    usedAttempts: ended.campaign?.usedAttempts ?? 0,
+    cap: ended.campaign?.cap ?? null,
+    byPath: ended.campaign?.byPath ?? {},
+    startedAtUtc: ended.campaign?.startedAtUtc ?? null,
+    endedAtUtc: ended.campaign?.endedAtUtc ?? null,
+    metadataUpdated: Boolean(ended.metadataPath),
+  };
+}
+
+async function main(): Promise<void> {
+  const output = await runProofControl(process.argv.slice(2));
+  console.log(JSON.stringify(output, null, 2));
 }
 
 const entryArg = process.argv[1];

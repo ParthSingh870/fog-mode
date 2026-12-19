@@ -19,11 +19,13 @@ import {
   DEFAULT_RESERVE_FLOOR,
   type BudgetRepo,
   type BudgetState,
+  type ProofCampaignRepo,
   type TrainSnapshot,
 } from '../../shared/types';
 import { resolveBudgetCycleKey } from '../repositories/timeUtils';
 import { resolveIstDate } from './liveSmoke';
 import { normaliseRailRadarResponse, toIstIso } from './normaliser';
+import { DEFAULT_B4_CAMPAIGN_KEY, readProofMetadataFile } from './proofCampaign';
 import { isValidNonPlaceholderApiKey } from './providerFactory';
 
 export const ABSOLUTE_MAX_COLLECTOR_REQUESTS = 40;
@@ -479,7 +481,9 @@ class CollectorCappedBudgetRepo implements BudgetRepo {
 
   constructor(
     private readonly inner: BudgetRepo,
-    private readonly maxAttempts: number
+    private readonly maxAttempts: number,
+    private readonly proofCampaignRepo?: ProofCampaignRepo,
+    private readonly proofMetadataPath?: string | null
   ) {}
 
   get(cycleKey: string, limit?: number, reserveFloor?: number): Promise<BudgetState> {
@@ -490,13 +494,38 @@ class CollectorCappedBudgetRepo implements BudgetRepo {
     cycleKey: string,
     limit: number,
     reserveFloor: number,
-    options?: { requireSynced?: boolean }
-  ): Promise<{ allowed: boolean; state: BudgetState }> {
+    options?: {
+      requireSynced?: boolean;
+      rejectIfProofCampaignOpen?: boolean;
+      campaignKey?: string;
+    }
+  ): Promise<{ allowed: boolean; reason?: string; state: BudgetState }> {
     if (this.attemptsReserved >= this.maxAttempts) {
       const state = await this.inner.get(cycleKey, limit, reserveFloor);
       return { allowed: false, state };
     }
-    const res = await this.inner.tryConsume(cycleKey, limit, reserveFloor, options);
+    if (this.proofCampaignRepo) {
+      const campaign = await this.proofCampaignRepo.get(DEFAULT_B4_CAMPAIGN_KEY);
+      if (campaign && campaign.status !== 'CLOSED') {
+        const state = await this.inner.get(cycleKey, limit, reserveFloor);
+        return { allowed: false, reason: 'PROOF_CAMPAIGN_ACTIVE', state };
+      }
+    }
+    if (typeof this.proofMetadataPath === 'string' && this.proofMetadataPath.length > 0) {
+      const meta = readProofMetadataFile(this.proofMetadataPath);
+      if (
+        meta.status === 'INVALID' ||
+        (meta.status === 'VALID' && meta.metadata.status !== 'CLOSED')
+      ) {
+        const state = await this.inner.get(cycleKey, limit, reserveFloor);
+        return { allowed: false, reason: 'PROOF_CAMPAIGN_ACTIVE', state };
+      }
+    }
+    const res = await this.inner.tryConsume(cycleKey, limit, reserveFloor, {
+      ...options,
+      rejectIfProofCampaignOpen: true,
+      campaignKey: DEFAULT_B4_CAMPAIGN_KEY,
+    });
     if (res.allowed) {
       this.attemptsReserved += 1;
     }
@@ -516,6 +545,8 @@ class CollectorCappedBudgetRepo implements BudgetRepo {
 
 export interface CollectorDeps {
   budgetRepo: BudgetRepo;
+  proofCampaignRepo?: ProofCampaignRepo;
+  proofMetadataPath?: string | null;
   privateDir?: string;
   apiKey?: string;
   baseUrl?: string;
@@ -549,6 +580,7 @@ export interface CollectorSummary {
     | 'RUN_REQUEST_CAP_REACHED'
     | 'CAMPAIGN_CAP_REACHED'
     | 'BUDGET_PROTECTED'
+    | 'PROOF_CAMPAIGN_ACTIVE'
     | 'UPSTREAM_AUTH_FAILED'
     | 'UPSTREAM_RATE_LIMITED'
     | 'UPSTREAM_ERROR_STOPPED';
@@ -799,6 +831,36 @@ export async function runFixtureCollection(
     );
   }
 
+  if (deps.proofCampaignRepo) {
+    const activeCampaign = await deps.proofCampaignRepo.get(DEFAULT_B4_CAMPAIGN_KEY);
+    if (activeCampaign && activeCampaign.status !== 'CLOSED') {
+      throw new CollectorPreconditionError(
+        `Refusing historical fixture collection while B4 proof campaign "${activeCampaign.runId}" is ${activeCampaign.status}.`
+      );
+    }
+  }
+  if (deps.budgetRepo.isProofCampaignOpen) {
+    const campaignOpen = await deps.budgetRepo.isProofCampaignOpen(DEFAULT_B4_CAMPAIGN_KEY);
+    if (campaignOpen) {
+      throw new CollectorPreconditionError(
+        'Refusing historical fixture collection while B4 proof campaign is OPEN.'
+      );
+    }
+  }
+  if (typeof deps.proofMetadataPath === 'string' && deps.proofMetadataPath.length > 0) {
+    const meta = readProofMetadataFile(deps.proofMetadataPath);
+    if (meta.status === 'INVALID') {
+      throw new CollectorPreconditionError(
+        `Refusing historical fixture collection: local proof metadata is invalid (${meta.error}).`
+      );
+    }
+    if (meta.status === 'VALID' && meta.metadata.status !== 'CLOSED') {
+      throw new CollectorPreconditionError(
+        `Refusing historical fixture collection while local proof metadata indicates B4 campaign "${meta.metadata.runId}" is ${meta.metadata.status}.`
+      );
+    }
+  }
+
   const remainingCampaignRoom = Math.max(
     0,
     options.campaignCap - manifest.campaignHttpAttemptsUsed
@@ -838,7 +900,12 @@ export async function runFixtureCollection(
 
   mkdirSync(privateDir, { recursive: true });
   const effectiveMaxForRun = Math.min(options.maxRequests, remainingCampaignRoom);
-  const cappedBudget = new CollectorCappedBudgetRepo(deps.budgetRepo, effectiveMaxForRun);
+  const cappedBudget = new CollectorCappedBudgetRepo(
+    deps.budgetRepo,
+    effectiveMaxForRun,
+    deps.proofCampaignRepo,
+    deps.proofMetadataPath
+  );
   const baseUrl = validateHttpsOrigin(
     deps.baseUrl ?? process.env.RAILRADAR_BASE_URL ?? 'https://api.railradar.in/v1'
   );
@@ -867,7 +934,14 @@ export async function runFixtureCollection(
     | { ok: true; check: TrainGroundTruthCheck; fileName: string; fromDisk: boolean }
     | {
         ok: false;
-        fatalStop?: 'BUDGET_PROTECTED' | 'UPSTREAM_AUTH_FAILED' | 'UPSTREAM_RATE_LIMITED' | 'UPSTREAM_ERROR_STOPPED' | 'RUN_REQUEST_CAP_REACHED' | 'CAMPAIGN_CAP_REACHED';
+        fatalStop?:
+          | 'BUDGET_PROTECTED'
+          | 'PROOF_CAMPAIGN_ACTIVE'
+          | 'UPSTREAM_AUTH_FAILED'
+          | 'UPSTREAM_RATE_LIMITED'
+          | 'UPSTREAM_ERROR_STOPPED'
+          | 'RUN_REQUEST_CAP_REACHED'
+          | 'CAMPAIGN_CAP_REACHED';
         reason: string;
         fileName: string;
       };
@@ -943,15 +1017,21 @@ export async function runFixtureCollection(
       cycleKey,
       budgetBefore.providerLimit,
       budgetBefore.reserveFloor,
-      { requireSynced: true }
+      {
+        requireSynced: true,
+        rejectIfProofCampaignOpen: true,
+        campaignKey: DEFAULT_B4_CAMPAIGN_KEY,
+      }
     );
     if (!attemptReserve.allowed) {
       const stopKind =
-        cappedBudget.attemptsReserved >= effectiveMaxForRun
-          ? manifest.campaignHttpAttemptsUsed >= options.campaignCap
-            ? 'CAMPAIGN_CAP_REACHED'
-            : 'RUN_REQUEST_CAP_REACHED'
-          : 'BUDGET_PROTECTED';
+        attemptReserve.reason === 'PROOF_CAMPAIGN_ACTIVE'
+          ? 'PROOF_CAMPAIGN_ACTIVE'
+          : cappedBudget.attemptsReserved >= effectiveMaxForRun
+            ? manifest.campaignHttpAttemptsUsed >= options.campaignCap
+              ? 'CAMPAIGN_CAP_REACHED'
+              : 'RUN_REQUEST_CAP_REACHED'
+            : 'BUDGET_PROTECTED';
       return {
         ok: false,
         fatalStop: stopKind,

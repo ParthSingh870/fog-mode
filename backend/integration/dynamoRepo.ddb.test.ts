@@ -1,15 +1,20 @@
 import { DeleteTableCommand } from '@aws-sdk/client-dynamodb';
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Journey, RiskEvaluation, TrainSnapshot } from '../../shared/types';
 import { resolveBudgetCycleKey } from '../repositories/timeUtils';
+import { CollectorPreconditionError, runFixtureCollection } from '../services/fixtureCollector';
 import { toIstIso } from '../services/normaliser';
 import { beginProofCampaign, endProofCampaign, ProofRequestGuard } from '../services/proofCampaign';
+import { resolveSnapshotProvider } from '../services/providerFactory';
 import { ensureFogModeTable } from '../repositories/bootstrap';
 import { createDynamoClients } from '../repositories/dynamoClient';
 import { createDynamoRepos } from '../repositories/dynamoRepo';
 import { monitorTickHandler, resetDefaultMonitorTickDepsForTests } from '../handlers/monitorTick';
-import { SimulatedProvider, SnapshotCoordinator } from '../services/snapshotProviders';
+import { BudgetProtectedError, SimulatedProvider, SnapshotCoordinator } from '../services/snapshotProviders';
 
 const endpoint = process.env.DYNAMODB_ENDPOINT ?? 'http://127.0.0.1:8000';
 const tempTableName = `FogMode_test_${Date.now()}_${randomUUID().slice(0, 6)}`;
@@ -1221,5 +1226,276 @@ describe(`DynamoRepo integration (isolated table ${tempTableName})`, () => {
         other: 0,
       });
     }
+  });
+
+  it('Fix A (A8): enforces transactional prohibition against historical fixture collection during OPEN B4 campaign on DynamoDB Local', async () => {
+    const reposA = createDynamoRepos(docClient, tempTableName);
+    const reposB = createDynamoRepos(docClient, tempTableName);
+    const nowUtc = '2027-02-18T10:00:00.000Z';
+    const cycleKey = resolveBudgetCycleKey(toIstIso(nowUtc), 14);
+
+    // Ensure clean CLOSED baseline on shared B4 key from prior tests
+    const prior = await reposA.proofCampaign!.get('B4');
+    if (prior?.status === 'OPEN') {
+      await endProofCampaign(
+        { confirm: true, runId: prior.runId, endReason: 'RESET_FOR_A8' },
+        { proofCampaignRepo: reposA.proofCampaign!, metadataPath: null, now: () => new Date(nowUtc) }
+      );
+    }
+
+    await reposA.budget.syncFromProvider({
+      cycleKey,
+      used: 15,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: '2027-02-18T09:55:00.000Z',
+    });
+
+    // 1. Outside OPEN B4 campaign, historical budget reservation succeeds atomically via TransactWrite
+    const outsideRes = await reposA.budget.tryConsume(cycleKey, 500, 150, {
+      requireSynced: true,
+      rejectIfProofCampaignOpen: true,
+      campaignKey: 'B4',
+    });
+    expect(outsideRes.allowed).toBe(true);
+    expect((await reposB.budget.get(cycleKey, 500, 150)).used).toBe(16);
+
+    // 2. Open B4 campaign
+    await beginProofCampaign(
+      { cap: 5, confirm: true, tableName: tempTableName, runId: 'b4_ddb_a8_open' },
+      { budgetRepo: reposA.budget, proofCampaignRepo: reposA.proofCampaign!, metadataPath: null, now: () => new Date(nowUtc) }
+    );
+
+    // 3. Atomic DynamoDB budget reservation with rejectIfProofCampaignOpen MUST fail closed and preserve counters
+    const rejectedAtomic = await reposB.budget.tryConsume(cycleKey, 500, 150, {
+      requireSynced: true,
+      rejectIfProofCampaignOpen: true,
+      campaignKey: 'B4',
+    });
+    expect(rejectedAtomic.allowed).toBe(false);
+    expect(rejectedAtomic.reason).toBe('PROOF_CAMPAIGN_ACTIVE');
+    expect((await reposA.budget.get(cycleKey, 500, 150)).used).toBe(16);
+    expect((await reposA.proofCampaign!.get('B4'))?.usedAttempts).toBe(0);
+
+    // 4. Full runFixtureCollection during OPEN B4 rejects with 0 HTTP calls & 0 mutations
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'fogmode-ddb-a8-'));
+    let httpCalls = 0;
+    try {
+      await expect(
+        runFixtureCollection(
+          { dates: ['2027-02-17'], confirm: true, maxRequests: 2, minIntervalMs: 0 },
+          {
+            budgetRepo: reposB.budget,
+            proofCampaignRepo: reposB.proofCampaign,
+            proofMetadataPath: null,
+            privateDir: tmpDir,
+            enableLiveRailRadar: true,
+            apiKey: 'fake_ddb_collector_key',
+            now: () => new Date(nowUtc),
+            fetchImpl: async () => {
+              httpCalls += 1;
+              return new Response('{}', { status: 200 });
+            },
+          }
+        )
+      ).rejects.toBeInstanceOf(CollectorPreconditionError);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+    expect(httpCalls).toBe(0);
+    expect((await reposA.budget.get(cycleKey, 500, 150)).used).toBe(16);
+    expect((await reposA.proofCampaign!.get('B4'))?.usedAttempts).toBe(0);
+
+    // 5. Concurrent race between historical tryConsume and endProofCampaign/beginProofCampaign preserves invariant
+    await endProofCampaign(
+      { confirm: true, runId: 'b4_ddb_a8_open', endReason: 'A8_RACE_PREP' },
+      { proofCampaignRepo: reposA.proofCampaign!, metadataPath: null, now: () => new Date(nowUtc) }
+    );
+    const [histRace, beginRace] = await Promise.allSettled([
+      reposB.budget.tryConsume(cycleKey, 500, 150, {
+        requireSynced: true,
+        rejectIfProofCampaignOpen: true,
+        campaignKey: 'B4',
+      }),
+      beginProofCampaign(
+        { cap: 5, confirm: true, tableName: tempTableName, runId: 'b4_ddb_a8_race' },
+        { budgetRepo: reposA.budget, proofCampaignRepo: reposA.proofCampaign!, metadataPath: null, now: () => new Date(nowUtc) }
+      ),
+    ]);
+    const finalBudget = await reposA.budget.get(cycleKey, 500, 150);
+    if (beginRace.status === 'fulfilled') {
+      expect(finalBudget.used).toBe(beginRace.value.campaign.baselineMonthlyUsed);
+      expect(histRace.status).toBe('fulfilled');
+      if (histRace.status === 'fulfilled' && histRace.value.allowed) {
+        expect(finalBudget.used).toBe(17);
+      } else {
+        expect(finalBudget.used).toBe(16);
+      }
+    } else {
+      expect(histRace.status).toBe('fulfilled');
+      expect(histRace.status === 'fulfilled' && histRace.value.allowed).toBe(true);
+      expect(finalBudget.used).toBe(17);
+    }
+    const postRaceCampaign = await reposA.proofCampaign!.get('B4');
+    if (postRaceCampaign?.status === 'OPEN') {
+      await endProofCampaign(
+        { confirm: true, runId: postRaceCampaign.runId, endReason: 'A8_DONE' },
+        { proofCampaignRepo: reposA.proofCampaign!, metadataPath: null, now: () => new Date(nowUtc) }
+      );
+    }
+  });
+
+  it('Fix B (B10): rejects stale latched run ID and stale provider across closed campaign A -> open campaign B on DynamoDB Local', async () => {
+    const reposA = createDynamoRepos(docClient, tempTableName);
+    const reposB = createDynamoRepos(docClient, tempTableName);
+    const nowUtc = '2027-03-18T10:00:00.000Z';
+    const cycleKey = resolveBudgetCycleKey(toIstIso(nowUtc), 14);
+
+    const prior = await reposA.proofCampaign!.get('B4');
+    if (prior?.status === 'OPEN') {
+      await endProofCampaign(
+        { confirm: true, runId: prior.runId, endReason: 'RESET_FOR_B10' },
+        { proofCampaignRepo: reposA.proofCampaign!, metadataPath: null, now: () => new Date(nowUtc) }
+      );
+    }
+
+    await reposA.budget.syncFromProvider({
+      cycleKey,
+      used: 25,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: '2027-03-18T09:55:00.000Z',
+    });
+
+    // Open Campaign A (cap=4)
+    await beginProofCampaign(
+      { cap: 4, confirm: true, tableName: tempTableName, runId: 'b4_ddb_stale_A' },
+      { budgetRepo: reposA.budget, proofCampaignRepo: reposA.proofCampaign!, metadataPath: null, now: () => new Date(nowUtc) }
+    );
+
+    // 1. Guard without explicit expectedRunId latches A on first valid reservation
+    const staleGuardA = new ProofRequestGuard({
+      budgetRepo: reposA.budget,
+      proofCampaignRepo: reposA.proofCampaign,
+      enableLiveRailRadar: true,
+      metadataPath: null,
+      category: 'monitoring',
+      nowIso: () => nowUtc,
+    });
+    expect((await staleGuardA.tryConsume(cycleKey, 500, 150, { requireSynced: true })).allowed).toBe(true);
+    expect(staleGuardA.boundCampaignRunId).toBe('b4_ddb_stale_A');
+
+    // 2. Provider initialized via resolveSnapshotProvider during A (without proofRunId) also binds to A
+    let httpCalls = 0;
+    const staleProviderA = await resolveSnapshotProvider({
+      providerMode: 'live',
+      profile: 'aws-local',
+      enableLiveRailRadar: true,
+      apiKey: 'fake_ddb_live_key',
+      budgetRepo: reposA.budget,
+      proofCampaignRepo: reposA.proofCampaign,
+      proofMetadataPath: null,
+      minRequestIntervalMs: 0,
+      nowIso: nowUtc,
+      fetchImpl: (async () => {
+        httpCalls += 1;
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              trainNumber: '12367',
+              startDate: '2027-03-18',
+              lastUpdatedAt: '2027-03-18T15:20:00+05:30',
+              route: [
+                {
+                  stationCode: 'PNBE',
+                  isHalt: true,
+                  scheduledArrival: '2027-03-18T15:00:00+05:30',
+                  actualArrival: '2027-03-18T15:10:00+05:30',
+                },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch,
+    });
+
+    // End A (usedAttempts=1) and open B (cap=4) in the same cycle -> 3 cumulative slots remain
+    await endProofCampaign(
+      { confirm: true, runId: 'b4_ddb_stale_A', endReason: 'ROTATE_B10' },
+      { proofCampaignRepo: reposA.proofCampaign!, metadataPath: null, now: () => new Date(nowUtc) }
+    );
+    const begunB = await beginProofCampaign(
+      { cap: 4, confirm: true, tableName: tempTableName, runId: 'b4_ddb_stale_B' },
+      { budgetRepo: reposB.budget, proofCampaignRepo: reposB.proofCampaign!, metadataPath: null, now: () => new Date(nowUtc) }
+    );
+    expect(begunB.campaign.usedAttempts).toBe(1);
+    expect(begunB.effectiveAllowance).toBe(3);
+
+    // 3. Stale guard, stale provider, and direct stale tryConsumeWithBudget all fail atomically against B
+    const guardRej = await staleGuardA.tryConsume(cycleKey, 500, 150, { requireSynced: true });
+    expect(guardRej.allowed).toBe(false);
+    expect(staleGuardA.lastDenialReason).toBe('PROOF_CAMPAIGN_RUN_ID_MISMATCH');
+
+    await expect(staleProviderA.getSnapshot('12367', '2027-03-18', nowUtc)).rejects.toThrow(
+      BudgetProtectedError
+    );
+
+    const directStale = await reposB.proofCampaign!.tryConsumeWithBudget({
+      campaignKey: 'B4',
+      expectedRunId: 'b4_ddb_stale_A',
+      cycleKey,
+      limit: 500,
+      reserveFloor: 150,
+      category: 'monitoring',
+      nowUtcIso: nowUtc,
+    });
+    expect(directStale.allowed).toBe(false);
+    expect(directStale.reason).toBe('PROOF_CAMPAIGN_RUN_ID_MISMATCH');
+
+    expect(httpCalls).toBe(0);
+    expect((await reposB.budget.get(cycleKey, 500, 150)).used).toBe(26);
+    expect((await reposB.proofCampaign!.get('B4'))?.usedAttempts).toBe(1);
+
+    // 4. Fresh provider constructed against B succeeds cleanly up to cumulative cap=4
+    const freshProviderB = await resolveSnapshotProvider({
+      providerMode: 'live',
+      profile: 'aws-local',
+      enableLiveRailRadar: true,
+      apiKey: 'fake_ddb_live_key',
+      budgetRepo: reposB.budget,
+      proofCampaignRepo: reposB.proofCampaign,
+      proofMetadataPath: null,
+      minRequestIntervalMs: 0,
+      nowIso: nowUtc,
+      fetchImpl: (async () => {
+        httpCalls += 1;
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              trainNumber: '12367',
+              startDate: '2027-03-18',
+              lastUpdatedAt: '2027-03-18T15:20:00+05:30',
+              route: [
+                {
+                  stationCode: 'PNBE',
+                  isHalt: true,
+                  scheduledArrival: '2027-03-18T15:00:00+05:30',
+                  actualArrival: '2027-03-18T15:10:00+05:30',
+                },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch,
+    });
+    const snap = await freshProviderB.getSnapshot('12367', '2027-03-18', nowUtc);
+    expect(snap?.trainNumber).toBe('12367');
+    expect(httpCalls).toBe(1);
+    expect((await reposB.budget.get(cycleKey, 500, 150)).used).toBe(27);
+    expect((await reposB.proofCampaign!.get('B4'))?.usedAttempts).toBe(2);
   });
 });

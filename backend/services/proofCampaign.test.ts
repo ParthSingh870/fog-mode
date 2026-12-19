@@ -1,10 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { B4_PROOF_MAX_CAP } from '../../shared/types';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { parseProofControlArgs, runProofControl } from '../../scripts/proof-control';
+import { B4_PROOF_MAX_CAP, type ProofCampaignRepo } from '../../shared/types';
 import { createInMemoryRepos } from '../repositories/inMemoryRepo';
 import { resolveBudgetCycleKey } from '../repositories/timeUtils';
+import { AlternativesBudgetProtectedError } from './alternativesProviders';
 import { runAlternativesSmoke } from './alternativesSmoke';
 import { LiveAlternativesProvider } from './liveAlternativesProvider';
 import { runLiveSmoke } from './liveSmoke';
@@ -881,5 +883,584 @@ describe('B4 ProofCampaign cap, fail-closed guards, metadata integrity, and paci
         else process.env[k] = v;
       }
     }
+  });
+
+  it('Fix B (B1-B5, B8): binds explicit and latched run IDs permanently to campaign A, rejects campaign B even when metadata/env point to B, and preserves cumulative allowance', async () => {
+    const repos = createInMemoryRepos();
+    const metaPath = makeTempMetaPath();
+    const nowDate = new Date('2026-12-18T12:00:00.000Z');
+    const nowIso = nowDate.toISOString();
+    const cycleKey = resolveBudgetCycleKey(toIstIso(nowIso), 14);
+
+    await repos.budget.syncFromProvider({
+      cycleKey,
+      used: 20,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: '2026-12-18T11:55:00.000Z',
+    });
+
+    await beginProofCampaign(
+      { cap: 5, confirm: true, runId: 'b4_run_A' },
+      {
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign!,
+        metadataPath: metaPath,
+        now: () => nowDate,
+      }
+    );
+
+    const prevRunIdEnv = process.env.FOGMODE_B4_PROOF_RUN_ID;
+    const prevFlagEnv = process.env.FOGMODE_B4_PROOF;
+    try {
+      delete process.env.FOGMODE_B4_PROOF_RUN_ID;
+      delete process.env.FOGMODE_B4_PROOF;
+
+      // B1: Explicit run ID reserves against A
+      const guardExplicitA = new ProofRequestGuard({
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign,
+        expectedRunId: 'b4_run_A',
+        enableLiveRailRadar: true,
+        metadataPath: metaPath,
+        requireMetadataFile: true,
+        category: 'monitoring',
+        nowIso: () => nowIso,
+      });
+      expect((await guardExplicitA.tryConsume(cycleKey, 500, 150, { requireSynced: true })).allowed).toBe(true);
+      expect(guardExplicitA.boundCampaignRunId).toBe('b4_run_A');
+
+      // B2: Missing explicit run ID latches A on first valid binding
+      const guardLatchedA = new ProofRequestGuard({
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign,
+        enableLiveRailRadar: true,
+        metadataPath: metaPath,
+        requireMetadataFile: true,
+        category: 'alternatives',
+        nowIso: () => nowIso,
+      });
+      expect(guardLatchedA.boundCampaignRunId).toBeUndefined();
+      expect((await guardLatchedA.tryConsume(cycleKey, 500, 150, { requireSynced: true })).allowed).toBe(true);
+      expect(guardLatchedA.boundCampaignRunId).toBe('b4_run_A');
+
+      // Close A and open B in the same cycle; update local metadata AND env to point to B
+      await endProofCampaign(
+        { confirm: true, runId: 'b4_run_A', endReason: 'SWITCH_TO_B' },
+        { proofCampaignRepo: repos.proofCampaign!, metadataPath: metaPath, now: () => nowDate }
+      );
+      const begunB = await beginProofCampaign(
+        { cap: 5, confirm: true, runId: 'b4_run_B' },
+        {
+          budgetRepo: repos.budget,
+          proofCampaignRepo: repos.proofCampaign!,
+          metadataPath: metaPath,
+          now: () => nowDate,
+        }
+      );
+
+      // B8: Cumulative allowance survived closing A & reopening B (2 used -> 3 remaining)
+      expect(begunB.campaign.usedAttempts).toBe(2);
+      expect(begunB.effectiveAllowance).toBe(3);
+
+      // Point env and metadata to B; old guards MUST still reject!
+      process.env.FOGMODE_B4_PROOF = 'true';
+      process.env.FOGMODE_B4_PROOF_RUN_ID = 'b4_run_B';
+
+      // B3 & B4: Both old guards reject B with 0 budget & 0 B consumption
+      const rejExplicit = await guardExplicitA.tryConsume(cycleKey, 500, 150, { requireSynced: true });
+      expect(rejExplicit.allowed).toBe(false);
+      expect(guardExplicitA.lastDenialReason).toBe('PROOF_CAMPAIGN_RUN_ID_MISMATCH');
+
+      const rejLatched = await guardLatchedA.tryConsume(cycleKey, 500, 150, { requireSynced: true });
+      expect(rejLatched.allowed).toBe(false);
+      expect(guardLatchedA.lastDenialReason).toBe('PROOF_CAMPAIGN_RUN_ID_MISMATCH');
+      expect(guardLatchedA.boundCampaignRunId).toBe('b4_run_A');
+
+      expect((await repos.budget.get(cycleKey)).used).toBe(22);
+      expect((await repos.proofCampaign!.get('B4'))?.usedAttempts).toBe(2);
+
+      // B5 & B8: A newly constructed guard operates normally on B up to cumulative cap 5
+      delete process.env.FOGMODE_B4_PROOF_RUN_ID;
+      const freshGuardB = new ProofRequestGuard({
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign,
+        enableLiveRailRadar: true,
+        metadataPath: metaPath,
+        requireMetadataFile: true,
+        category: 'monitoring',
+        nowIso: () => nowIso,
+      });
+      for (let i = 0; i < 3; i++) {
+        expect((await freshGuardB.tryConsume(cycleKey, 500, 150, { requireSynced: true })).allowed).toBe(true);
+      }
+      expect(freshGuardB.boundCampaignRunId).toBe('b4_run_B');
+      const overCap = await freshGuardB.tryConsume(cycleKey, 500, 150, { requireSynced: true });
+      expect(overCap.allowed).toBe(false);
+      expect(freshGuardB.lastDenialReason).toBe('PROOF_CAMPAIGN_CAP_REACHED');
+      expect((await repos.budget.get(cycleKey)).used).toBe(25);
+      expect((await repos.proofCampaign!.get('B4'))?.usedAttempts).toBe(5);
+    } finally {
+      if (prevRunIdEnv === undefined) delete process.env.FOGMODE_B4_PROOF_RUN_ID;
+      else process.env.FOGMODE_B4_PROOF_RUN_ID = prevRunIdEnv;
+      if (prevFlagEnv === undefined) delete process.env.FOGMODE_B4_PROOF;
+      else process.env.FOGMODE_B4_PROOF = prevFlagEnv;
+    }
+  });
+
+  it('Fix B (B6/B7): serializes concurrent first-use binding and fails atomically on mid-flight campaign replacement', async () => {
+    const nowDate = new Date('2026-12-18T13:00:00.000Z');
+    const nowIso = nowDate.toISOString();
+    const cycleKey = resolveBudgetCycleKey(toIstIso(nowIso), 14);
+
+    // B6: Concurrent first-use calls on one guard cannot bind it to different campaigns
+    const reposB6 = createInMemoryRepos();
+    await reposB6.budget.syncFromProvider({
+      cycleKey,
+      used: 10,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: '2026-12-18T12:55:00.000Z',
+    });
+    await beginProofCampaign(
+      { cap: 5, confirm: true, runId: 'b4_conc_A' },
+      { budgetRepo: reposB6.budget, proofCampaignRepo: reposB6.proofCampaign!, metadataPath: null, now: () => nowDate }
+    );
+
+    let firstTxEnteredResolve!: () => void;
+    const firstTxEntered = new Promise<void>((r) => {
+      firstTxEnteredResolve = r;
+    });
+    let allowFirstTxFinishResolve!: () => void;
+    const allowFirstTxFinish = new Promise<void>((r) => {
+      allowFirstTxFinishResolve = r;
+    });
+
+    let txCalls = 0;
+    const hookedRepoB6: ProofCampaignRepo = {
+      get: (k) => reposB6.proofCampaign!.get(k),
+      begin: (p) => reposB6.proofCampaign!.begin(p),
+      end: (p) => reposB6.proofCampaign!.end(p),
+      tryConsumeWithBudget: async (p) => {
+        txCalls += 1;
+        if (txCalls === 1) {
+          firstTxEnteredResolve();
+          await allowFirstTxFinish;
+          const res = await reposB6.proofCampaign!.tryConsumeWithBudget(p);
+          // Immediately swap A -> B right after Call 1 succeeds on A, BEFORE Call 2 runs
+          await reposB6.proofCampaign!.end({ runId: 'b4_conc_A', nowUtcIso: nowIso });
+          await reposB6.proofCampaign!.begin({
+            cap: 5,
+            runId: 'b4_conc_B',
+            cycleKey,
+            budgetLimit: 500,
+            reserveFloor: 150,
+            nowUtcIso: nowIso,
+          });
+          return res;
+        }
+        return reposB6.proofCampaign!.tryConsumeWithBudget(p);
+      },
+    };
+
+    const guardB6 = new ProofRequestGuard({
+      budgetRepo: reposB6.budget,
+      proofCampaignRepo: hookedRepoB6,
+      enableLiveRailRadar: true,
+      metadataPath: null,
+      category: 'monitoring',
+      nowIso: () => nowIso,
+    });
+
+    const p1 = guardB6.tryConsume(cycleKey, 500, 150, { requireSynced: true });
+    await firstTxEntered;
+    const p2 = guardB6.tryConsume(cycleKey, 500, 150, { requireSynced: true });
+    allowFirstTxFinishResolve();
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.allowed).toBe(true);
+    expect(r2.allowed).toBe(false);
+    expect(guardB6.boundCampaignRunId).toBe('b4_conc_A');
+    expect(guardB6.lastDenialReason).toBe('PROOF_CAMPAIGN_RUN_ID_MISMATCH');
+    expect((await reposB6.budget.get(cycleKey)).used).toBe(11);
+    expect((await reposB6.proofCampaign!.get('B4'))?.usedAttempts).toBe(1);
+
+    // B7: Campaign replacement between guard validation and authoritative reservation fails atomically
+    const reposB7 = createInMemoryRepos();
+    const metaB7 = makeTempMetaPath();
+    await reposB7.budget.syncFromProvider({
+      cycleKey,
+      used: 40,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: '2026-12-18T12:55:00.000Z',
+    });
+    await beginProofCampaign(
+      { cap: 5, confirm: true, runId: 'b4_replace_A' },
+      { budgetRepo: reposB7.budget, proofCampaignRepo: reposB7.proofCampaign!, metadataPath: metaB7, now: () => nowDate }
+    );
+
+    let swappedBeforeTx = false;
+    const hookedRepoB7: ProofCampaignRepo = {
+      get: (k) => reposB7.proofCampaign!.get(k),
+      begin: (p) => reposB7.proofCampaign!.begin(p),
+      end: (p) => reposB7.proofCampaign!.end(p),
+      tryConsumeWithBudget: async (p) => {
+        if (!swappedBeforeTx) {
+          swappedBeforeTx = true;
+          await endProofCampaign(
+            { confirm: true, runId: 'b4_replace_A', endReason: 'MID_FLIGHT_REPLACE' },
+            { proofCampaignRepo: reposB7.proofCampaign!, metadataPath: metaB7, now: () => nowDate }
+          );
+          await beginProofCampaign(
+            { cap: 5, confirm: true, runId: 'b4_replace_B' },
+            { budgetRepo: reposB7.budget, proofCampaignRepo: reposB7.proofCampaign!, metadataPath: metaB7, now: () => nowDate }
+          );
+        }
+        return reposB7.proofCampaign!.tryConsumeWithBudget(p);
+      },
+    };
+
+    const guardB7 = new ProofRequestGuard({
+      budgetRepo: reposB7.budget,
+      proofCampaignRepo: hookedRepoB7,
+      enableLiveRailRadar: true,
+      metadataPath: metaB7,
+      requireMetadataFile: true,
+      category: 'monitoring',
+      nowIso: () => nowIso,
+    });
+
+    const firstAttempt = await guardB7.tryConsume(cycleKey, 500, 150, { requireSynced: true });
+    expect(swappedBeforeTx).toBe(true);
+    expect(firstAttempt.allowed).toBe(false);
+    expect(guardB7.lastDenialReason).toBe('PROOF_CAMPAIGN_RUN_ID_MISMATCH');
+    expect((await reposB7.budget.get(cycleKey)).used).toBe(40);
+    expect((await reposB7.proofCampaign!.get('B4'))?.usedAttempts).toBe(0);
+
+    // Repeating on the same guard still rejects B!
+    const retryAttempt = await guardB7.tryConsume(cycleKey, 500, 150, { requireSynced: true });
+    expect(retryAttempt.allowed).toBe(false);
+    expect(guardB7.lastDenialReason).toBe('PROOF_CAMPAIGN_RUN_ID_MISMATCH');
+    expect((await reposB7.budget.get(cycleKey)).used).toBe(40);
+    expect((await reposB7.proofCampaign!.get('B4'))?.usedAttempts).toBe(0);
+  });
+
+  it('Fix B (B9): rejects stale LiveRailRadarProvider and LiveAlternativesProvider instances across campaign A -> B while newly constructed providers succeed on B', async () => {
+    const repos = createInMemoryRepos();
+    const metaPath = makeTempMetaPath();
+    const nowDate = new Date('2026-12-18T14:00:00.000Z');
+    const nowIso = nowDate.toISOString();
+    const cycleKey = resolveBudgetCycleKey(toIstIso(nowIso), 14);
+
+    await repos.budget.syncFromProvider({
+      cycleKey,
+      used: 30,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: '2026-12-18T13:55:00.000Z',
+    });
+
+    await beginProofCampaign(
+      { cap: 6, confirm: true, runId: 'b4_prov_A' },
+      { budgetRepo: repos.budget, proofCampaignRepo: repos.proofCampaign!, metadataPath: metaPath, now: () => nowDate }
+    );
+
+    let httpCalls = 0;
+    const fetchStub = (async (url: string | URL) => {
+      httpCalls += 1;
+      const s = String(url);
+      if (s.includes('/trains/between/')) {
+        return new Response(JSON.stringify(makeFakeTrainsBetweenJson()), { status: 200 });
+      }
+      const t = s.includes('12367') ? '12367' : '20801';
+      return new Response(
+        JSON.stringify(
+          makeFakeTrainJson(
+            t,
+            '2026-12-18',
+            '2026-12-18T16:00:00+05:30',
+            '2026-12-18T16:40:00+05:30'
+          )
+        ),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+
+    const prevRunIdEnv = process.env.FOGMODE_B4_PROOF_RUN_ID;
+    const prevFlagEnv = process.env.FOGMODE_B4_PROOF;
+    try {
+      delete process.env.FOGMODE_B4_PROOF_RUN_ID;
+      delete process.env.FOGMODE_B4_PROOF;
+
+      // 1. Factory-resolved monitoring provider initialized while A is open (no explicit proofRunId passed!)
+      const monViaFactoryA = await resolveSnapshotProvider({
+        providerMode: 'live',
+        profile: 'aws-local',
+        enableLiveRailRadar: true,
+        apiKey: 'fake_live_key_for_offline_test',
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign,
+        proofMetadataPath: metaPath,
+        requireProofMetadataFile: true,
+        minRequestIntervalMs: 0,
+        nowIso,
+        fetchImpl: fetchStub,
+      });
+
+      // 2. Direct monitoring provider without explicit proofRunId -> latches on first call to A
+      const monDirectA = new LiveRailRadarProvider({
+        apiKey: 'fake_live_key_for_offline_test',
+        enableLiveRailRadar: true,
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign,
+        proofMetadataPath: metaPath,
+        requireProofMetadataFile: true,
+        maxRetries: 0,
+        retryOn429: false,
+        minRequestIntervalMs: 0,
+        fetchImpl: fetchStub,
+      });
+
+      // 3. Direct alternatives provider without explicit proofRunId (mirrors long-lived telegramWorker)
+      const altDirectA = new LiveAlternativesProvider({
+        apiKey: 'fake_live_key_for_offline_test',
+        enableLiveRailRadar: true,
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign,
+        proofMetadataPath: metaPath,
+        requireProofMetadataFile: true,
+        minRequestIntervalMs: 0,
+        fetchImpl: fetchStub,
+      });
+
+      await monDirectA.getSnapshot('12367', '2026-12-18', nowIso);
+      await altDirectA.fetchCandidates({
+        fromStation: 'PNBE',
+        toStation: 'NDLS',
+        boardingDate: '2026-12-18',
+        nowIso,
+      });
+      expect(httpCalls).toBe(2);
+      expect((await repos.budget.get(cycleKey)).used).toBe(32);
+
+      // End A and open B; set env + metadata to B
+      await endProofCampaign(
+        { confirm: true, runId: 'b4_prov_A', endReason: 'ROTATE_B' },
+        { proofCampaignRepo: repos.proofCampaign!, metadataPath: metaPath, now: () => nowDate }
+      );
+      await beginProofCampaign(
+        { cap: 6, confirm: true, runId: 'b4_prov_B' },
+        { budgetRepo: repos.budget, proofCampaignRepo: repos.proofCampaign!, metadataPath: metaPath, now: () => nowDate }
+      );
+      process.env.FOGMODE_B4_PROOF = 'true';
+      process.env.FOGMODE_B4_PROOF_RUN_ID = 'b4_prov_B';
+
+      // All three old providers MUST reject B with 0 HTTP calls and 0 budget/campaign impact
+      await expect(monViaFactoryA.getSnapshot('12367', '2026-12-18', nowIso)).rejects.toThrow(
+        BudgetProtectedError
+      );
+      await expect(monDirectA.getSnapshot('12367', '2026-12-18', nowIso)).rejects.toThrow(
+        BudgetProtectedError
+      );
+      await expect(
+        altDirectA.fetchCandidates({
+          fromStation: 'PNBE',
+          toStation: 'NDLS',
+          boardingDate: '2026-12-18',
+          nowIso,
+        })
+      ).rejects.toThrow(AlternativesBudgetProtectedError);
+
+      expect(httpCalls).toBe(2);
+      expect((await repos.budget.get(cycleKey)).used).toBe(32);
+      expect((await repos.proofCampaign!.get('B4'))?.usedAttempts).toBe(2);
+
+      // Newly constructed providers operate normally on B
+      const freshMonB = await resolveSnapshotProvider({
+        providerMode: 'live',
+        profile: 'aws-local',
+        enableLiveRailRadar: true,
+        apiKey: 'fake_live_key_for_offline_test',
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign,
+        proofMetadataPath: metaPath,
+        requireProofMetadataFile: true,
+        minRequestIntervalMs: 0,
+        nowIso,
+        fetchImpl: fetchStub,
+      });
+      const freshAltB = new LiveAlternativesProvider({
+        apiKey: 'fake_live_key_for_offline_test',
+        enableLiveRailRadar: true,
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign,
+        proofMetadataPath: metaPath,
+        requireProofMetadataFile: true,
+        minRequestIntervalMs: 0,
+        fetchImpl: fetchStub,
+      });
+
+      const snapB = await freshMonB.getSnapshot('20801', '2026-12-18', nowIso);
+      const altB = await freshAltB.fetchCandidates({
+        fromStation: 'PNBE',
+        toStation: 'NDLS',
+        boardingDate: '2026-12-18',
+        nowIso,
+      });
+      expect(snapB?.trainNumber).toBe('20801');
+      expect(altB.upstreamRequests).toBe(1);
+      expect(httpCalls).toBe(4);
+      expect((await repos.budget.get(cycleKey)).used).toBe(34);
+      expect((await repos.proofCampaign!.get('B4'))?.usedAttempts).toBe(4);
+    } finally {
+      if (prevRunIdEnv === undefined) delete process.env.FOGMODE_B4_PROOF_RUN_ID;
+      else process.env.FOGMODE_B4_PROOF_RUN_ID = prevRunIdEnv;
+      if (prevFlagEnv === undefined) delete process.env.FOGMODE_B4_PROOF;
+      else process.env.FOGMODE_B4_PROOF = prevFlagEnv;
+    }
+  });
+
+  it('N1: proof:begin CLI rejects manual --run-id with 0 DB/metadata writes, generates fresh IDs when omitted, preserves proof:end --run-id, and keeps stale providers blocked', async () => {
+    const repos = createInMemoryRepos();
+    const metaPath = makeTempMetaPath();
+    const nowDate = new Date('2026-12-18T15:00:00.000Z');
+    const nowIso = nowDate.toISOString();
+    const cycleKey = resolveBudgetCycleKey(toIstIso(nowIso), 14);
+
+    await repos.budget.syncFromProvider({
+      cycleKey,
+      used: 15,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: '2026-12-18T14:55:00.000Z',
+    });
+
+    // 1. Parser rejects manual --run-id on proof:begin across flag forms
+    expect(() =>
+      parseProofControlArgs(['begin', '--cap', '5', '--confirm', '--run-id', 'b4_manual_reuse'])
+    ).toThrow(/manual --run-id/i);
+    expect(() =>
+      parseProofControlArgs(['begin', '--cap', '5', '--confirm', '--run-id=b4_manual_reuse'])
+    ).toThrow(/manual --run-id/i);
+    expect(() =>
+      parseProofControlArgs(['begin', '--cap', '5', '--confirm', '--run-id'])
+    ).toThrow(/manual --run-id/i);
+    expect(() =>
+      parseProofControlArgs(['begin', '--cap', '5', '--confirm', '--run-id', ''])
+    ).toThrow(/manual --run-id/i);
+
+    // 2. Rejected proof:begin performs ZERO database writes and ZERO metadata writes
+    const beginSpy = vi.spyOn(repos.proofCampaign!, 'begin');
+    const endSpy = vi.spyOn(repos.proofCampaign!, 'end');
+    await expect(
+      runProofControl(
+        ['begin', '--cap', '5', '--confirm', '--run-id', 'b4_manual_reuse'],
+        {
+          budgetRepo: repos.budget,
+          proofCampaignRepo: repos.proofCampaign!,
+          metadataPath: metaPath,
+          now: () => nowDate,
+        }
+      )
+    ).rejects.toThrow(/manual --run-id/i);
+    expect(beginSpy).not.toHaveBeenCalled();
+    expect(endSpy).not.toHaveBeenCalled();
+    expect(await repos.proofCampaign!.get('B4')).toBeNull();
+    expect(existsSync(metaPath)).toBe(false);
+
+    // 3. proof:begin without --run-id succeeds and generates a fresh b4_... run ID
+    const begun1 = await runProofControl(['begin', '--cap', '5', '--confirm'], {
+      budgetRepo: repos.budget,
+      proofCampaignRepo: repos.proofCampaign!,
+      metadataPath: metaPath,
+      now: () => nowDate,
+    });
+    const runA = String(begun1.runId);
+    expect(begun1.status).toBe('OPEN');
+    expect(runA).toMatch(/^b4_\d{8}T\d{6}Z_[0-9a-f]{6}$/);
+    expect(existsSync(metaPath)).toBe(true);
+
+    const staleProviderA = await resolveSnapshotProvider({
+      providerMode: 'live',
+      profile: 'aws-local',
+      enableLiveRailRadar: true,
+      apiKey: 'fake_live_key_for_offline_test',
+      budgetRepo: repos.budget,
+      proofCampaignRepo: repos.proofCampaign,
+      proofMetadataPath: metaPath,
+      requireProofMetadataFile: true,
+      minRequestIntervalMs: 0,
+      nowIso,
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify(
+            makeFakeTrainJson(
+              '12367',
+              '2026-12-18',
+              '2026-12-18T16:00:00+05:30',
+              '2026-12-18T16:40:00+05:30'
+            )
+          ),
+          { status: 200 }
+        )) as typeof fetch,
+    });
+    await staleProviderA.getSnapshot('12367', '2026-12-18', nowIso);
+
+    // 4. proof:end preserves explicit --run-id (rejects mismatch, accepts matching ID)
+    await expect(
+      runProofControl(['end', '--confirm', '--run-id', 'b4_wrong_end_id'], {
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign!,
+        metadataPath: metaPath,
+        now: () => nowDate,
+      })
+    ).rejects.toThrow(/mismatch/i);
+
+    const parsedEnd = parseProofControlArgs(['end', '--confirm', `--run-id=${runA}`, '--reason', 'N1_DONE']);
+    expect(parsedEnd.action).toBe('end');
+    expect(parsedEnd.runId).toBe(runA);
+
+    const ended1 = await runProofControl(
+      ['end', '--confirm', '--run-id', runA, '--reason', 'N1_DONE'],
+      {
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign!,
+        metadataPath: metaPath,
+        now: () => nowDate,
+      }
+    );
+    expect(ended1.status).toBe('CLOSED');
+    expect(ended1.runId).toBe(runA);
+
+    // 5. Attempting to reopen with historical runA via CLI fails with 0 DB/metadata writes
+    const callsBeforeRejectedReopen = beginSpy.mock.calls.length;
+    await expect(
+      runProofControl(['begin', '--cap', '5', '--confirm', '--run-id', runA], {
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign!,
+        metadataPath: metaPath,
+        now: () => nowDate,
+      })
+    ).rejects.toThrow(/manual --run-id/i);
+    expect(beginSpy.mock.calls.length).toBe(callsBeforeRejectedReopen);
+    expect((await repos.proofCampaign!.get('B4'))?.status).toBe('CLOSED');
+
+    // 6. New proof:begin generates a fresh distinct runB; staleProviderA stays permanently rejected
+    const begun2 = await runProofControl(['begin', '--cap', '5', '--confirm'], {
+      budgetRepo: repos.budget,
+      proofCampaignRepo: repos.proofCampaign!,
+      metadataPath: metaPath,
+      now: () => nowDate,
+    });
+    const runB = String(begun2.runId);
+    expect(runB).not.toBe(runA);
+    expect(begun2.cumulativeUsedAttempts).toBe(1);
+
+    await expect(staleProviderA.getSnapshot('12367', '2026-12-18', nowIso)).rejects.toThrow(
+      BudgetProtectedError
+    );
+    expect((await repos.budget.get(cycleKey)).used).toBe(16);
+    expect((await repos.proofCampaign!.get('B4'))?.usedAttempts).toBe(1);
   });
 });

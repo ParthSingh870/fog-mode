@@ -125,9 +125,13 @@ export async function resolveSnapshotProvider(
   const activeCampaign = options.proofCampaignRepo
     ? await options.proofCampaignRepo.get('B4')
     : null;
+  const explicitOrEnvRunId =
+    (options.proofRunId ?? process.env.FOGMODE_B4_PROOF_RUN_ID ?? '').trim() || undefined;
+  const boundRunId =
+    explicitOrEnvRunId ?? (activeCampaign?.status === 'OPEN' ? activeCampaign.runId : undefined);
   const inProofMode = Boolean(
     options.requireProofCampaign ||
-      options.proofRunId ||
+      boundRunId ||
       isProofModeExplicitlyRequested() ||
       activeCampaign?.status === 'OPEN'
   );
@@ -135,8 +139,8 @@ export async function resolveSnapshotProvider(
   return new LiveRailRadarProvider({
     budgetRepo: options.budgetRepo,
     proofCampaignRepo: options.proofCampaignRepo,
-    proofRunId: options.proofRunId,
-    requireProofCampaign: options.requireProofCampaign,
+    proofRunId: boundRunId,
+    requireProofCampaign: options.requireProofCampaign ?? activeCampaign?.status === 'OPEN',
     proofMetadataPath: options.proofMetadataPath,
     requireProofMetadataFile: options.requireProofMetadataFile,
     enableLiveRailRadar: liveEnabled,

@@ -143,6 +143,15 @@ export class LiveAlternativesProvider implements AlternativesProvider {
           'Conflicting ProofRequestGuard and proofCampaignRepo supplied to LiveAlternativesProvider.'
         );
       }
+      if (
+        options.proofRunId?.trim() &&
+        options.budgetRepo.boundCampaignRunId &&
+        options.proofRunId.trim() !== options.budgetRepo.boundCampaignRunId
+      ) {
+        throw new Error(
+          'Conflicting ProofRequestGuard and proofRunId supplied to LiveAlternativesProvider.'
+        );
+      }
       this.budgetRepo = options.budgetRepo;
     } else {
       this.budgetRepo = new ProofRequestGuard({

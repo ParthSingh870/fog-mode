@@ -7,9 +7,10 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { BudgetRepo, ProofCampaignRepo } from '../../shared/types';
 import { addDaysYmdUtc } from '../../shared/engine';
-import { InMemoryBudgetRepo } from '../repositories/inMemoryRepo';
+import { createInMemoryRepos, InMemoryBudgetRepo } from '../repositories/inMemoryRepo';
 import {
   ABSOLUTE_MAX_COLLECTOR_REQUESTS,
   CollectorPreconditionError,
@@ -17,6 +18,7 @@ import {
   runFixtureCollection,
 } from './fixtureCollector';
 import { exportRealHeroBundle } from './heroExporter';
+import { beginProofCampaign, endProofCampaign } from './proofCampaign';
 
 const tempDirs: string[] = [];
 function makeTempDir(): string {
@@ -550,5 +552,411 @@ describe('B3 historical fixture collector & real hero exporter', () => {
       { requiredTransferMinutes: 35, fogModeLevel: 'AT_RISK', naiveLevel: 'CRITICAL' },
       { requiredTransferMinutes: 45, fogModeLevel: 'CRITICAL', naiveLevel: 'CRITICAL' },
     ]);
+  });
+
+  it('Fix A (A1/A2/A5): permits collection outside OPEN B4, preserves dry-run during OPEN B4, and rejects live collection during OPEN B4 with 0 HTTP/budget/campaign impact', async () => {
+    const repos = createInMemoryRepos();
+    await repos.budget.syncFromProvider({
+      cycleKey: CYCLE_KEY,
+      used: 19,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: NOW_ISO,
+    });
+
+    const mockOkFetch: typeof fetch = async (url) => {
+      const sUrl = String(url);
+      const isA = sUrl.includes('12367');
+      const train = isA ? '12367' : '20801';
+      return new Response(
+        JSON.stringify(
+          makeRawHistoricalTrain({
+            trainNumber: train,
+            startDate: '2026-12-17',
+            ...(isA
+              ? { pnbeObsArr: '2026-12-17T17:15:00+05:30' }
+              : { pnbeObsDep: '2026-12-17T18:05:00+05:30' }),
+          })
+        ),
+        { status: 200 }
+      );
+    };
+
+    // A1: Works normally outside active B4 campaign
+    const cleanDir = makeTempDir();
+    const okRun = await runFixtureCollection(
+      { dates: ['2026-12-17'], confirm: true, maxRequests: 2, minIntervalMs: 0 },
+      {
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign,
+        proofMetadataPath: null,
+        privateDir: cleanDir,
+        enableLiveRailRadar: true,
+        apiKey: 'fake_collector_key_1234',
+        now: () => new Date(NOW_ISO),
+        fetchImpl: mockOkFetch,
+      }
+    );
+    expect(okRun.upstreamHttpAttemptsThisRun).toBe(2);
+    expect(okRun.totalCompletePairsCount).toBe(1);
+    expect((await repos.budget.get(CYCLE_KEY)).used).toBe(21);
+
+    // Open B4 campaign
+    await beginProofCampaign(
+      { cap: 5, confirm: true, runId: 'b4_active_blocks_b3' },
+      {
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign!,
+        metadataPath: null,
+        now: () => new Date(NOW_ISO),
+      }
+    );
+
+    // A5: Dry-run during OPEN B4 performs 0 HTTP, 0 budget writes, 0 fixture writes
+    const dryDir = makeTempDir();
+    let dryFetchCalls = 0;
+    const dryRes = await runFixtureCollection(
+      { dates: ['2026-12-16'], confirm: false, maxRequests: 2 },
+      {
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign,
+        proofMetadataPath: null,
+        privateDir: dryDir,
+        now: () => new Date(NOW_ISO),
+        fetchImpl: async () => {
+          dryFetchCalls += 1;
+          return new Response('{}', { status: 200 });
+        },
+      }
+    );
+    expect(dryRes.dryRun).toBe(true);
+    expect(dryRes.stoppedReason).toBe('DRY_RUN');
+    expect(dryFetchCalls).toBe(0);
+    expect(existsSync(path.join(dryDir, 'fixtures-manifest.json'))).toBe(false);
+    expect((await repos.budget.get(CYCLE_KEY)).used).toBe(21);
+
+    // A2: Confirmed live historical collection during OPEN B4 is rejected (both with and without proofCampaignRepo passed)
+    const blockedDir = makeTempDir();
+    let blockedFetchCalls = 0;
+    const blockedFetch: typeof fetch = async () => {
+      blockedFetchCalls += 1;
+      return new Response('{}', { status: 200 });
+    };
+
+    await expect(
+      runFixtureCollection(
+        { dates: ['2026-12-16'], confirm: true, maxRequests: 2, minIntervalMs: 0 },
+        {
+          budgetRepo: repos.budget,
+          proofCampaignRepo: repos.proofCampaign,
+          proofMetadataPath: null,
+          privateDir: blockedDir,
+          enableLiveRailRadar: true,
+          apiKey: 'fake_collector_key_1234',
+          now: () => new Date(NOW_ISO),
+          fetchImpl: blockedFetch,
+        }
+      )
+    ).rejects.toBeInstanceOf(CollectorPreconditionError);
+
+    await expect(
+      runFixtureCollection(
+        { dates: ['2026-12-16'], confirm: true, maxRequests: 2, minIntervalMs: 0 },
+        {
+          budgetRepo: repos.budget,
+          proofMetadataPath: null,
+          privateDir: blockedDir,
+          enableLiveRailRadar: true,
+          apiKey: 'fake_collector_key_1234',
+          now: () => new Date(NOW_ISO),
+          fetchImpl: blockedFetch,
+        }
+      )
+    ).rejects.toBeInstanceOf(CollectorPreconditionError);
+
+    expect(blockedFetchCalls).toBe(0);
+    expect(existsSync(path.join(blockedDir, 'fixtures-manifest.json'))).toBe(false);
+    expect(existsSync(path.join(blockedDir, '12367_2026-12-16.json'))).toBe(false);
+    expect((await repos.budget.get(CYCLE_KEY)).used).toBe(21);
+    expect((await repos.proofCampaign!.get('B4'))?.usedAttempts).toBe(0);
+
+    // A1 again: Closing B4 allows historical collection to proceed cleanly
+    await endProofCampaign(
+      { confirm: true, runId: 'b4_active_blocks_b3', endReason: 'DONE' },
+      { proofCampaignRepo: repos.proofCampaign!, metadataPath: null, now: () => new Date(NOW_ISO) }
+    );
+    const afterClose = await runFixtureCollection(
+      { dates: ['2026-12-16'], confirm: true, maxRequests: 2, minIntervalMs: 0 },
+      {
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign,
+        proofMetadataPath: null,
+        privateDir: makeTempDir(),
+        enableLiveRailRadar: true,
+        apiKey: 'fake_collector_key_1234',
+        now: () => new Date(NOW_ISO),
+        fetchImpl: async (url) => {
+          const isA = String(url).includes('12367');
+          return new Response(
+            JSON.stringify(
+              makeRawHistoricalTrain({
+                trainNumber: isA ? '12367' : '20801',
+                startDate: '2026-12-16',
+                ...(isA
+                  ? { pnbeObsArr: '2026-12-16T17:15:00+05:30' }
+                  : { pnbeObsDep: '2026-12-16T18:05:00+05:30' }),
+              })
+            ),
+            { status: 200 }
+          );
+        },
+      }
+    );
+    expect(afterClose.upstreamHttpAttemptsThisRun).toBe(2);
+    expect((await repos.budget.get(CYCLE_KEY)).used).toBe(23);
+  });
+
+  it('Fix A (A3): rejects atomically when B4 campaign opens between preflight and reservation with 0 HTTP/budget/fixture writes', async () => {
+    const repos = createInMemoryRepos();
+    await repos.budget.syncFromProvider({
+      cycleKey: CYCLE_KEY,
+      used: 19,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: NOW_ISO,
+    });
+
+    const privateDir = makeTempDir();
+    let openedDuringRace = false;
+    const racingBudgetRepo: BudgetRepo = {
+      get: (cycleKey, limit, reserveFloor) => repos.budget.get(cycleKey, limit, reserveFloor),
+      isProofCampaignOpen: (key) => repos.budget.isProofCampaignOpen!(key),
+      syncFromProvider: (p) => repos.budget.syncFromProvider(p),
+      tryConsume: async (cycleKey, limit, reserveFloor, options) => {
+        if (!openedDuringRace) {
+          openedDuringRace = true;
+          await beginProofCampaign(
+            { cap: 5, confirm: true, runId: 'b4_opened_before_reserve' },
+            {
+              budgetRepo: repos.budget,
+              proofCampaignRepo: repos.proofCampaign!,
+              metadataPath: null,
+              now: () => new Date(NOW_ISO),
+            }
+          );
+        }
+        return repos.budget.tryConsume(cycleKey, limit, reserveFloor, options);
+      },
+    };
+
+    let fetchCalls = 0;
+    const res = await runFixtureCollection(
+      { dates: ['2026-12-16'], confirm: true, maxRequests: 2, minIntervalMs: 0 },
+      {
+        budgetRepo: racingBudgetRepo,
+        proofMetadataPath: null,
+        privateDir,
+        enableLiveRailRadar: true,
+        apiKey: 'fake_collector_key_1234',
+        now: () => new Date(NOW_ISO),
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          return new Response('{}', { status: 200 });
+        },
+      }
+    );
+
+    expect(openedDuringRace).toBe(true);
+    expect(res.stoppedReason).toBe('PROOF_CAMPAIGN_ACTIVE');
+    expect(res.upstreamHttpAttemptsThisRun).toBe(0);
+    expect(res.totalCompletePairsCount).toBe(0);
+    expect(fetchCalls).toBe(0);
+    expect(existsSync(path.join(privateDir, '12367_2026-12-16.json'))).toBe(false);
+    expect((await repos.budget.get(CYCLE_KEY)).used).toBe(19);
+    const campaign = await repos.proofCampaign!.get('B4');
+    expect(campaign?.status).toBe('OPEN');
+    expect(campaign?.usedAttempts).toBe(0);
+    expect(campaign?.baselineMonthlyUsed).toBe(19);
+  });
+
+  it('Fix A (A4/A7): blocks subsequent historical attempts when B4 opens mid-collection and resumes cleanly after B4 closes', async () => {
+    const repos = createInMemoryRepos();
+    await repos.budget.syncFromProvider({
+      cycleKey: CYCLE_KEY,
+      used: 19,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: NOW_ISO,
+    });
+
+    const privateDir = makeTempDir();
+    const fetchedUrls: string[] = [];
+    const partialRes = await runFixtureCollection(
+      { dates: ['2026-12-16'], confirm: true, maxRequests: 4, minIntervalMs: 0 },
+      {
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign,
+        proofMetadataPath: null,
+        privateDir,
+        enableLiveRailRadar: true,
+        apiKey: 'fake_collector_key_1234',
+        now: () => new Date(NOW_ISO),
+        fetchImpl: async (url) => {
+          fetchedUrls.push(String(url));
+          if (String(url).includes('12367')) {
+            // Campaign opens AFTER Train A's pre-HTTP reservation + response, BEFORE Train B's reservation
+            await beginProofCampaign(
+              { cap: 5, confirm: true, runId: 'b4_opened_mid_pair' },
+              {
+                budgetRepo: repos.budget,
+                proofCampaignRepo: repos.proofCampaign!,
+                metadataPath: null,
+                now: () => new Date(NOW_ISO),
+              }
+            );
+            return new Response(
+              JSON.stringify(
+                makeRawHistoricalTrain({
+                  trainNumber: '12367',
+                  startDate: '2026-12-16',
+                  pnbeObsArr: '2026-12-16T17:15:00+05:30',
+                })
+              ),
+              { status: 200 }
+            );
+          }
+          throw new Error(`Train B HTTP must not execute after B4 opened: ${url}`);
+        },
+      }
+    );
+
+    expect(fetchedUrls).toHaveLength(1);
+    expect(fetchedUrls[0]).toContain('12367/live?date=2026-12-16');
+    expect(partialRes.stoppedReason).toBe('PROOF_CAMPAIGN_ACTIVE');
+    expect(partialRes.upstreamHttpAttemptsThisRun).toBe(1);
+    expect(partialRes.totalCompletePairsCount).toBe(0);
+    expect(existsSync(path.join(privateDir, '12367_2026-12-16.json'))).toBe(true);
+    expect(existsSync(path.join(privateDir, '20801_2026-12-16.json'))).toBe(false);
+
+    const manifest = JSON.parse(
+      readFileSync(path.join(privateDir, 'fixtures-manifest.json'), 'utf8')
+    );
+    expect(manifest.pairs['12367_20801_PNBE_2026-12-16'].status).toBe('PARTIAL_A_ONLY');
+    expect((await repos.budget.get(CYCLE_KEY)).used).toBe(20);
+    const openCampaign = await repos.proofCampaign!.get('B4');
+    expect(openCampaign?.baselineMonthlyUsed).toBe(20);
+    expect(openCampaign?.usedAttempts).toBe(0);
+
+    // Close B4 and resume -> reuses Train A (0 HTTP) and fetches Train B only (1 HTTP)
+    await endProofCampaign(
+      { confirm: true, runId: 'b4_opened_mid_pair', endReason: 'FINISHED' },
+      { proofCampaignRepo: repos.proofCampaign!, metadataPath: null, now: () => new Date(NOW_ISO) }
+    );
+
+    const resumedUrls: string[] = [];
+    const resumed = await runFixtureCollection(
+      { dates: ['2026-12-16'], confirm: true, maxRequests: 4, minIntervalMs: 0 },
+      {
+        budgetRepo: repos.budget,
+        proofCampaignRepo: repos.proofCampaign,
+        proofMetadataPath: null,
+        privateDir,
+        enableLiveRailRadar: true,
+        apiKey: 'fake_collector_key_1234',
+        now: () => new Date(NOW_ISO),
+        fetchImpl: async (url) => {
+          resumedUrls.push(String(url));
+          return new Response(
+            JSON.stringify(
+              makeRawHistoricalTrain({
+                trainNumber: '20801',
+                startDate: '2026-12-16',
+                pnbeObsDep: '2026-12-16T18:05:00+05:30',
+              })
+            ),
+            { status: 200 }
+          );
+        },
+      }
+    );
+
+    expect(resumedUrls).toHaveLength(1);
+    expect(resumedUrls[0]).toContain('20801/live?date=2026-12-16');
+    expect(resumed.upstreamHttpAttemptsThisRun).toBe(1);
+    expect(resumed.campaignHttpAttemptsUsed).toBe(2);
+    expect(resumed.totalCompletePairsCount).toBe(1);
+    expect((await repos.budget.get(CYCLE_KEY)).used).toBe(21);
+  });
+
+  it('Fix A (A6): storage failure fails closed without falling back to unguarded monthly budget consumption', async () => {
+    const repos = createInMemoryRepos();
+    await repos.budget.syncFromProvider({
+      cycleKey: CYCLE_KEY,
+      used: 19,
+      limit: 500,
+      reserveFloor: 150,
+      syncedAtIso: NOW_ISO,
+    });
+
+    const failingCampaignRepo: ProofCampaignRepo = {
+      get: vi.fn(async () => {
+        throw new Error('DDB_CAMPAIGN_READ_FAILED');
+      }),
+      begin: (...a) => repos.proofCampaign!.begin(...a),
+      end: (...a) => repos.proofCampaign!.end(...a),
+      tryConsumeWithBudget: (...a) => repos.proofCampaign!.tryConsumeWithBudget(...a),
+    };
+
+    let fetchCalls = 0;
+    await expect(
+      runFixtureCollection(
+        { dates: ['2026-12-16'], confirm: true, maxRequests: 2, minIntervalMs: 0 },
+        {
+          budgetRepo: repos.budget,
+          proofCampaignRepo: failingCampaignRepo,
+          proofMetadataPath: null,
+          privateDir: makeTempDir(),
+          enableLiveRailRadar: true,
+          apiKey: 'fake_collector_key_1234',
+          now: () => new Date(NOW_ISO),
+          fetchImpl: async () => {
+            fetchCalls += 1;
+            return new Response('{}', { status: 200 });
+          },
+        }
+      )
+    ).rejects.toThrow(/DDB_CAMPAIGN_READ_FAILED/);
+    expect(fetchCalls).toBe(0);
+    expect((await repos.budget.get(CYCLE_KEY)).used).toBe(19);
+
+    const failingReserveBudget: BudgetRepo = {
+      get: (c, l, r) => repos.budget.get(c, l, r),
+      isProofCampaignOpen: async () => false,
+      syncFromProvider: (p) => repos.budget.syncFromProvider(p),
+      tryConsume: vi.fn(async () => {
+        throw new Error('DDB_TX_UNAVAILABLE');
+      }),
+    };
+
+    await expect(
+      runFixtureCollection(
+        { dates: ['2026-12-16'], confirm: true, maxRequests: 2, minIntervalMs: 0 },
+        {
+          budgetRepo: failingReserveBudget,
+          proofCampaignRepo: repos.proofCampaign,
+          proofMetadataPath: null,
+          privateDir: makeTempDir(),
+          enableLiveRailRadar: true,
+          apiKey: 'fake_collector_key_1234',
+          now: () => new Date(NOW_ISO),
+          fetchImpl: async () => {
+            fetchCalls += 1;
+            return new Response('{}', { status: 200 });
+          },
+        }
+      )
+    ).rejects.toThrow(/DDB_TX_UNAVAILABLE/);
+    expect(fetchCalls).toBe(0);
+    expect((await repos.budget.get(CYCLE_KEY)).used).toBe(19);
   });
 });
