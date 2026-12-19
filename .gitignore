@@ -15,6 +15,9 @@ backend/samples/private/
 samples/private/
 data/raw/
 *.private.json
+*.private.md
+*.private.csv
+*.private.jsonl
 
 # Logs & OS artifacts
 *.log
