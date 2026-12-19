@@ -79,6 +79,8 @@ function makeMockInfraDeps(
       wrongScheduleTargetArn?: string;
       neverDeliverSchedule?: boolean;
       corruptDeliveredSource?: boolean;
+      scheduleStillPresentOnDeletesRemaining?: number;
+      scheduleVerifyFailRemaining?: number;
       commitTickErr?: Error;
       saveDashErr?: Error;
       breakProtectedApiAuth?: boolean;
@@ -385,6 +387,9 @@ function makeMockInfraDeps(
     },
   };
 
+  let deleteScheduleCalls = 0;
+  let scheduleStillPresentDeletesRemaining = failOn.scheduleStillPresentOnDeletesRemaining ?? 0;
+  let scheduleVerifyFailRemaining = failOn.scheduleVerifyFailRemaining ?? 0;
   const schedulerClient = {
     async send(cmd: unknown) {
       if (cmd instanceof ListSchedulesCommand) {
@@ -392,6 +397,10 @@ function makeMockInfraDeps(
       }
       if (cmd instanceof GetScheduleCommand) {
         const name = (cmd.input as { Name: string }).Name;
+        if (deleteScheduleCalls > 0 && scheduleVerifyFailRemaining > 0) {
+          scheduleVerifyFailRemaining -= 1;
+          throw new Error('Transient GetSchedule verification failure');
+        }
         const found = state.schedules.get(name);
         if (!found) {
           const err = new Error(`Schedule ${name} not found`);
@@ -435,6 +444,16 @@ function makeMockInfraDeps(
       }
       if (cmd instanceof DeleteScheduleCommand) {
         const name = (cmd.input as { Name: string }).Name;
+        deleteScheduleCalls += 1;
+        if (!state.schedules.has(name)) {
+          const err = new Error(`Schedule ${name} not found`);
+          err.name = 'ResourceNotFoundException';
+          throw err;
+        }
+        if (scheduleStillPresentDeletesRemaining > 0) {
+          scheduleStillPresentDeletesRemaining -= 1;
+          return {};
+        }
         state.schedules.delete(name);
         state.deletedLog.push(`schedule:${name}`);
         return {};
@@ -942,5 +961,68 @@ describe('B5 AWS end-to-end proof orchestrator (offline mocked suite)', () => {
     expect(postDupCleanupFail.overallResult).toBe('FAIL');
     expect(formatAwsProofHumanReport(postDupCleanupFail)).toContain('FINAL RESULT: FAIL');
     expect(formatAwsProofHumanReport(postDupCleanupFail)).toContain('Cleanup: status=CLEANUP_FAILED');
+  });
+
+  it('PR#6: retains schedule ownership when first absence check fails, retries cleanly in finally (including NotFound on already-absent delete), and emits recovery command on persistent verify failure', async () => {
+    // Case A: First DeleteScheduleCommand leaves schedule present so Stage D GetScheduleCommand fails;
+    // finally retains ownership, retries DeleteScheduleCommand, verifies absence, avoids duplicate counts,
+    // and keeps overallResult=FAIL without touching pre-existing fog-monitor-1m.
+    const orphanMock = makeMockInfraDeps({
+      failOn: { scheduleStillPresentOnDeletesRemaining: 1 },
+    });
+    const orphanRes = await runAwsProof(
+      { ddbEndpoint: 'http://127.0.0.1:8000', localstackEndpoint: 'http://127.0.0.1:4566' },
+      orphanMock.deps
+    );
+    const schedId = `schedule:${orphanRes.resources.scheduleName}`;
+    expect(orphanRes.stages.find((s) => s.key === 'scheduler_delivered_tick')?.status).toBe('FAIL');
+    expect(orphanRes.overallResult).toBe('FAIL');
+    expect(orphanRes.cleanup.status).toBe('DELETED_AND_VERIFIED');
+    expect(orphanRes.cleanup.succeeded).toBe(true);
+    expect(orphanRes.cleanup.attempted.filter((x) => x === schedId)).toHaveLength(1);
+    expect(orphanRes.cleanup.deleted.filter((x) => x === schedId)).toHaveLength(1);
+    expect(orphanRes.cleanup.verifiedAbsent.filter((x) => x === schedId)).toHaveLength(1);
+    expect(orphanMock.state.schedules.has(orphanRes.resources.scheduleName)).toBe(false);
+    expect(orphanMock.state.schedules.has('fog-monitor-1m')).toBe(true);
+    expect(orphanMock.state.deletedLog).not.toContain('schedule:fog-monitor-1m');
+
+    // Case B: First DeleteScheduleCommand really removed schedule, first GetScheduleCommand threw transient error;
+    // finally retry gets ResourceNotFoundException on DeleteScheduleCommand, verifies absence via GetScheduleCommand,
+    // avoids duplicate cleanup counts, and preserves Stage D FAIL -> overallResult=FAIL.
+    const transientMock = makeMockInfraDeps({
+      failOn: { scheduleVerifyFailRemaining: 1 },
+    });
+    const transientRes = await runAwsProof(
+      { ddbEndpoint: 'http://127.0.0.1:8000', localstackEndpoint: 'http://127.0.0.1:4566' },
+      transientMock.deps
+    );
+    const transientSchedId = `schedule:${transientRes.resources.scheduleName}`;
+    expect(transientRes.stages.find((s) => s.key === 'scheduler_delivered_tick')?.status).toBe('FAIL');
+    expect(transientRes.overallResult).toBe('FAIL');
+    expect(transientRes.cleanup.status).toBe('DELETED_AND_VERIFIED');
+    expect(transientRes.cleanup.succeeded).toBe(true);
+    expect(transientRes.cleanup.attempted.filter((x) => x === transientSchedId)).toHaveLength(1);
+    expect(transientRes.cleanup.deleted.filter((x) => x === transientSchedId)).toHaveLength(1);
+    expect(transientRes.cleanup.verifiedAbsent.filter((x) => x === transientSchedId)).toHaveLength(1);
+    expect(transientMock.state.schedules.has(transientRes.resources.scheduleName)).toBe(false);
+    expect(transientMock.state.schedules.has('fog-monitor-1m')).toBe(true);
+
+    // Case C: Persistent absence verification failure -> CLEANUP_FAILED, overallResult=FAIL, and exact local recovery command
+    const persistentMock = makeMockInfraDeps({
+      failOn: { scheduleStillPresentOnDeletesRemaining: 10 },
+    });
+    const persistentRes = await runAwsProof(
+      { ddbEndpoint: 'http://127.0.0.1:8000', localstackEndpoint: 'http://127.0.0.1:4566' },
+      persistentMock.deps
+    );
+    expect(persistentRes.overallResult).toBe('FAIL');
+    expect(persistentRes.cleanup.status).toBe('CLEANUP_FAILED');
+    expect(persistentRes.cleanup.succeeded).toBe(false);
+    expect(persistentRes.cleanup.failed[0]?.resource).toBe(`schedule:${persistentRes.resources.scheduleName}`);
+    expect(persistentRes.cleanup.manualRecoveryCommands).toContain(
+      `aws --endpoint-url=http://127.0.0.1:4566 scheduler delete-schedule --name ${persistentRes.resources.scheduleName}`
+    );
+    expect(persistentMock.state.schedules.has('fog-monitor-1m')).toBe(true);
+    expect(persistentMock.state.deletedLog).not.toContain('schedule:fog-monitor-1m');
   });
 });

@@ -482,6 +482,9 @@ export async function runAwsProof(
   const markUncertain = (resourceId: string, recoveryCmd: string) => {
     uncertainOwnership.set(resourceId, recoveryCmd);
   };
+  const pushUnique = (arr: string[], value: string) => {
+    if (!arr.includes(value)) arr.push(value);
+  };
 
   try {
     // Stage A1: Endpoint validation & DynamoDB Local preflight (strictly no cloud / no .env)
@@ -920,17 +923,18 @@ export async function runAwsProof(
           );
         }
 
-        // Remove isolated schedule immediately and verify absence before continuing
-        cleanup.attempted.push(`schedule:${resources.scheduleName}`);
+        // Remove isolated schedule immediately and clear ownership ONLY after absence is verified
+        const scheduleResourceId = `schedule:${resources.scheduleName}`;
+        pushUnique(cleanup.attempted, scheduleResourceId);
         await schedulerClient.send(new DeleteScheduleCommand({ Name: resources.scheduleName }));
-        ownedResources.scheduleCreatedByRun = false;
-        cleanup.deleted.push(`schedule:${resources.scheduleName}`);
+        pushUnique(cleanup.deleted, scheduleResourceId);
         try {
           await schedulerClient.send(new GetScheduleCommand({ Name: resources.scheduleName }));
           throw new Error(`Deleted schedule "${resources.scheduleName}" still exists`);
         } catch (err) {
           if (!isNotFoundError(err)) throw err;
-          cleanup.verifiedAbsent.push(`schedule:${resources.scheduleName}`);
+          ownedResources.scheduleCreatedByRun = false;
+          pushUnique(cleanup.verifiedAbsent, scheduleResourceId);
         }
 
         evidence.schedulerDeliveryMs = Math.max(0, nowFn().getTime() - schedStartMs);
@@ -1404,22 +1408,31 @@ export async function runAwsProof(
     // Stage H: Strict ownership-based cleanup using ONLY trusted local SDK configs/names + absence verification
     if (ownedResources.scheduleCreatedByRun && schedulerClient) {
       const id = `schedule:${resources.scheduleName}`;
-      cleanup.attempted.push(id);
+      pushUnique(cleanup.attempted, id);
       try {
-        await schedulerClient.send(new DeleteScheduleCommand({ Name: resources.scheduleName }));
-        cleanup.deleted.push(id);
+        try {
+          await schedulerClient.send(new DeleteScheduleCommand({ Name: resources.scheduleName }));
+          pushUnique(cleanup.deleted, id);
+        } catch (delErr) {
+          // Stage D may have already deleted the schedule before verification failed; still verify absence below.
+          if (!isNotFoundError(delErr)) {
+            throw delErr;
+          }
+        }
         try {
           await schedulerClient.send(new GetScheduleCommand({ Name: resources.scheduleName }));
           throw new Error(`Schedule "${resources.scheduleName}" still present after deletion`);
         } catch (vErr) {
           if (!isNotFoundError(vErr)) throw vErr;
-          cleanup.verifiedAbsent.push(id);
+          ownedResources.scheduleCreatedByRun = false;
+          pushUnique(cleanup.verifiedAbsent, id);
         }
       } catch (err) {
         cleanup.failed.push({ resource: id, reason: safeRedact(err) });
-        cleanup.manualRecoveryCommands.push(
-          `aws --endpoint-url=${safeLsEndpoint} scheduler delete-schedule --name ${resources.scheduleName}`
-        );
+        const recoveryCmd = `aws --endpoint-url=${safeLsEndpoint} scheduler delete-schedule --name ${resources.scheduleName}`;
+        if (!cleanup.manualRecoveryCommands.includes(recoveryCmd)) {
+          cleanup.manualRecoveryCommands.push(recoveryCmd);
+        }
       }
     }
 
