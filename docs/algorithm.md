@@ -96,7 +96,7 @@ A change in `evaluate().level` does **not** automatically emit a notification. `
 | `journey.status` | Eligibility |
 |---|---|
 | `ACTIVE` | Eligible (blocked in `prod` if `dataMode !== 'LIVE'`) |
-| `RESOLVED_MISSED_CONFIRMED` | Eligible within `0..180` min of closure (`lastCheckedAt ?? updatedAt`; unresettable by metadata edits); then `TERMINAL_WINDOW_EXPIRED` |
+| `RESOLVED_MISSED_CONFIRMED` | Eligible within `0..180` min of closure (`closedAt ?? lastCheckedAt ?? updatedAt`; unresettable by metadata edits); then `TERMINAL_WINDOW_EXPIRED` |
 | `RESOLVED_MISSED`, unexpected status | `NOT_ELIGIBLE` (`UNSUPPORTED_LEGACY_STATUS`, fail closed) |
 | `STOPPED`, `STOPPED_BY_USER` | `NOT_ELIGIBLE` (`STOPPED_BY_USER`) |
 | `COMPLETED_OUTCOME_UNKNOWN` | `NOT_ELIGIBLE` (`COMPLETED_OUTCOME_UNKNOWN`) |

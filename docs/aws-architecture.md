@@ -1,0 +1,195 @@
+# Fog Mode — AWS-Compatible Event-Driven Architecture & Local Proof Guide
+
+**Project:** Fog Mode | **Team:** NeuralNexus | **Hackathon:** AWS Winter Hacks 2026
+
+> [!IMPORTANT]
+> **Honesty & Environment Boundary:** All AWS services described as executed in Task B5 run against **local AWS emulators** (`DynamoDB Local` on `http://127.0.0.1:8000` and `LocalStack` EventBridge Scheduler + SQS on `http://127.0.0.1:4566`), with local Node/TypeScript workers directly invoking Lambda-compatible handlers. Fog Mode is **not** claiming a live AWS cloud deployment or automatic LocalStack Community Lambda container invocation.
+
+---
+
+## 1. Problem & Why Event-Driven Monitoring Matters
+
+When fog delays long-distance Indian trains, passengers face rolling predicted arrival times and multi-hour connection uncertainty before a connecting train departs. Polling a railway API inside every client HTTP request wastes quota, risks rate-limit lockouts, and misses timely escalations while a user is offline.
+
+An event-driven pipeline solves this by:
+- Decoupling **time triggers** (1-minute EventBridge Scheduler ticks) from **work buffering** (SQS with redrive/DLQ).
+- Coordinating multi-journey evaluations under strict **upstream API budget protection**, **adaptive polling intervals**, **lease fencing**, and **deterministic tick deduplication**.
+- Persisting every state transition, risk evaluation, and notification intent inside a single atomic DynamoDB transaction before asynchronous outbox delivery.
+
+---
+
+## 2. Current Implemented AWS-Compatible Architecture
+
+The runtime uses identical TypeScript domain logic (`shared/engine/**`), repositories (`backend/repositories/dynamoRepo.ts`), services (`backend/services/**`), and Lambda-compatible handlers (`backend/handlers/api.ts`, `backend/handlers/monitorTick.ts`) bundled via `npm run build:lambdas` for AWS SAM (`template.yaml`).
+
+---
+
+## 3. Architecture Diagram
+
+```mermaid
+flowchart TD
+    EB["EventBridge Scheduler (rate 1 minute, UTC)"] -->|"MONITOR_TICK JSON"| SQS["SQS Main Queue (fog-monitor)"]
+    SQS -->|"RedrivePolicy maxReceiveCount=3"| DLQ["SQS Dead Letter Queue (fog-monitor-dlq)"]
+    SQS -->|"Local poller (sqsPoller.ts -> pollSqsOnce)"| MT["Lambda-Compatible Monitor Handler (monitorTick.ts)"]
+    MT --> MS["Monitor Service (monitorService.ts)"]
+    MS -->|"Coordinator + BudgetRepo"| SP["Snapshot Provider (SIMULATED / RECORDED / LIVE)"]
+    MS -->|"Deterministic Risk + Policy"| ENG["Shared Engine (evaluate.ts + policy.ts)"]
+    ENG -->|"TransactWriteCommand"| DDB["DynamoDB Single Table (PK/SK, GSI1, ttl)"]
+    DDB -->|"PENDING Outbox Items"| OB["Outbox Service (outboxService.ts)"]
+    OB --> DS["DashboardSink (DASH# records)"]
+    OB -.->|"Optional when Telegram enabled"| TG["TelegramOutboxSink (@FogModeAlertsBot)"]
+    API["Lambda-Compatible API Handler (api.ts)"] -->|"Allowlisted Reads & Token-Protected Routes"| DDB
+    TW["Long-Polling Telegram Worker (telegramWorker.ts)"] -->|"getUpdates /ack & /alt callbacks"| DDB
+```
+
+---
+
+## 4. EventBridge Scheduler Responsibility
+
+- Configured in [`template.yaml`](../template.yaml) as `FogMonitorSchedule` (`fog-monitor-1m`, `rate(1 minute)`, `FlexibleTimeWindow.Mode: OFF`) assuming `FogMonitorSchedulerRole` (`sqs:SendMessage` scoped solely to `FogMonitorQueue.Arn`).
+- Emits `{"type":"MONITOR_TICK","tickId":"<aws.scheduler.execution-id>","scheduledAt":"<aws.scheduler.scheduled-time>"}`.
+- Outside active verification/proof windows, `fog-monitor-1m` stays `DISABLED` (`npm run scheduler:pause`).
+
+---
+
+## 5. SQS Main Queue & Dead-Letter Queue (DLQ)
+
+- `FogMonitorQueue` (`fog-monitor`): buffers scheduled ticks, configures visibility timeouts and long polling (`ReceiveMessageWaitTimeSeconds`), and deletes messages **only** if excluded from `batchItemFailures` in `pollSqsOnce()` (`backend/workers/sqsPoller.ts`).
+- `FogMonitorDLQ` (`fog-monitor-dlq`, `MessageRetentionPeriod: 1209600` = 14 days): receives poison/repeatedly failing messages once `maxReceiveCount: 3` expires (`localstack.e2e.test.ts` Test 2 verifies genuine poison message redrive).
+
+---
+
+## 6. Lambda-Compatible Monitor Handler
+
+- [`backend/handlers/monitorTick.ts`](../backend/handlers/monitorTick.ts) exposes AWS Lambda SQS entrypoint `monitorTickHandler(event, context)` and dependency-injected factory `createMonitorTickHandler(deps)`.
+- **Local emulation vs Cloud Lambda:** Locally (`sqsWorker.ts` and `npm run aws:proof`), Node runs `pollSqsOnce()` to long-poll LocalStack SQS and directly invokes `createMonitorTickHandler()`. In cloud AWS deployment, SAM `MonitorTickSQS` (`BatchSize: 5`, `FunctionResponseTypes: [ReportBatchItemFailures]`) maps SQS directly to `FogModeMonitorTickFunction`.
+
+---
+
+## 7. DynamoDB Single-Table Design (`FogMode`)
+
+Implemented in [`backend/repositories/dynamoRepo.ts`](../backend/repositories/dynamoRepo.ts) and bootstrapped idempotently by `ensureFogModeTable()` (`backend/repositories/bootstrap.ts`):
+
+| Entity | Partition Key (`PK`) | Sort Key (`SK`) | Index / Purpose |
+| --- | --- | --- | --- |
+| Journey | `JRN#<journeyId>` | `META` | `GSI1` (`gsi1pk = ACTIVE#DUE`, `gsi1sk = <nextCheckAtUtc>#<journeyId>`) for due monitoring |
+| Acknowledgement | `JRN#<journeyId>` | `ACK` | Separate monotonic ack version (`ackVersion`) + suppressed episode/level |
+| Risk History | `JRN#<journeyId>` | `HIST#<ts>#<tickId>` | Audit log (`7-day` TTL + app-level checks) |
+| Notification Outbox | `JRN#<journeyId>` | `NOTIF#<notificationKey>` | Idempotent `PENDING -> CLAIMED -> SENT / SUPPRESSED / FAILED` delivery |
+| Dashboard Item | `JRN#<journeyId>` | `DASH#<notificationKey>` | Clean UI notification projection |
+| Tick Marker | `JRN#<journeyId>` | `TICK#<tickId>` | Durable processed-tick deduplication (`24h` TTL) |
+| Snapshot Cache | `SNAP#<label>#<train>#<date>` | `LATEST` | Monotonic `sourceUpdatedAt` + logical TTL cache |
+| API Budget | `BUDGET#<cycleKey>` | `RAILRADAR` | Pre-request atomic monthly reserve (`reserveFloor >= 150`) |
+| B4 Proof Campaign | `PROOF_CAMPAIGN#B4` | `META` | Cumulative `<= 40` attempt cap per billing cycle |
+| Watchdog & Poller | `WATCHDOG#MONITOR`, `TG_POLLER#OFFSET` | `STATE` | Heartbeats, tick health, and single-writer Telegram offset lease |
+| Route Alternatives | `ALTS#<routeKey>`, `ALTS_CLAIM#<...>` | `LATEST`, `STATE` | `600s` route cache and `60s` per-journey cooldown |
+
+---
+
+## 8. Transactional Outbox
+
+`DynamoJourneyRepo.commitTickEvaluation()` executes an atomic `TransactWriteCommand` storing up to **four** coordinated concerns under **one lease fence**:
+1. Conditional update on `JRN#<journeyId> / META` (rejects expired or stolen `leaseToken` and checks matching `ackVersion`).
+2. `ConditionCheck` on `JRN#<journeyId> / ACK` (`ackVersion` consistency so late `"Got it"` ACKs never race alert emission).
+3. Conditional `Put` on `JRN#<journeyId> / TICK#<tickId>` (`attribute_not_exists(PK)` deduplication).
+4. Optional `Put` on `HIST#...` plus conditional `Put` on `NOTIF#<key>` intents (`PENDING` outbox records, handling duplicate intent conflicts cleanly without aborting valid journey updates).
+
+---
+
+## 9. Dashboard Delivery (`DashboardSink`)
+
+`outboxService.runOutboxOnce()` claims `PENDING` (or expired `CLAIMED` / due `RETRY`) intents with lease fencing, re-evaluates suppression rules against current `Journey` + `ACK` state, and routes `DASHBOARD` records to `DashboardSink`, writing `DASH#<notificationKey>` idempotently (`externalDeliveryStatus: 'NOT_APPLICABLE_PHASE_4A'`) and marking `NOTIF#` as `SENT` without any external network call.
+
+---
+
+## 10. Telegram Worker Integration vs Template Lambda
+
+Important architectural distinction:
+- **`template.yaml` declares TWO Lambda functions:** `FogModeApiFunction` (`api.apiHandler`) and `FogModeMonitorTickFunction` (`monitorTick.monitorTickHandler`).
+- **Active local Telegram ingestion:** [`backend/workers/telegramWorker.ts`](../backend/workers/telegramWorker.ts) runs a continuous local Node long-polling loop invoking `pollTelegramOnce()`, protected by a single-writer `DynamoTelegramRepo` lease + `PENDING_CONFIRMATION` send-before-`SENT` race handling, while [`outboxWorker.ts`](../backend/workers/outboxWorker.ts) pushes alerts via `TelegramOutboxSink`.
+- **Unused/Unwired Lambda helper:** [`backend/handlers/telegramPoller.ts`](../backend/handlers/telegramPoller.ts) provides `createTelegramPollerHandler` and `telegramPollerHandler()` as a Lambda-compatible polling helper wrapper (used in tests, **not** wired into `template.yaml` or `scripts/build-lambdas.mjs`).
+- **Future cloud consideration:** Production AWS deployment should either expose a secured API Gateway Telegram Webhook route (`X-Telegram-Bot-Api-Secret-Token`) invoking `processTelegramUpdate` or carefully configure an EventBridge-scheduled Lambda poller around single-lease `pollTelegramOnce()`.
+
+---
+
+## 11. Tick Deduplication & Lease Behavior
+
+- `resolveLogicalTick()` derives `tickId = tick_<YYYY-MM-DDTHH:mm>` strictly from Scheduler `scheduledAt` (falling back to immutable SQS `SentTimestamp` when unexpanded), so SQS redeliveries or duplicate executions within the same scheduled minute converge to the identical deduplication key.
+- `runMonitorTick()` checks both `journey.lastProcessedTickId`, durable `TICK#` existence, chronological `tick.scheduledAt >= journey.lastTickScheduledAt`, and exclusive `claimLease(leaseToken)` before touching upstream snapshots or persistence.
+
+---
+
+## 12. Budget Protection
+
+- Every live call goes through `ProofRequestGuard` and pre-request `BudgetRepo.tryConsume(..., { requireSynced: true })` protecting the mandatory `150` monthly reserve floor (`500` monthly ceiling -> `effectiveLimit <= 350`).
+- B5's `npm run aws:proof` executes strictly in `SIMULATED` mode with `ScenarioProvider`, `0` upstream API keys, `0` RailRadar HTTP requests, and `0` mutations to the real `FogMode` budget item.
+
+---
+
+## 13. Failure & Recovery Behavior
+
+- Handler errors throw or return `batchItemFailures` items so `pollSqsOnce()` skips deleting failed messages, letting SQS redeliver up to `maxReceiveCount: 3` before moving poison ticks to `fog-monitor-dlq`.
+- In `aws:proof`, partial resource initialization, scheduler timeout, wrong target ARN, corrupted correlation, outbox/API assertion failure, and cleanup failures all return non-zero exit codes (`overallResult: 'FAIL'`), redact secrets/paths, and emit exact manual cleanup recovery commands for isolated proof resources.
+
+---
+
+## 14. LocalStack & DynamoDB Local Limitations
+
+- LocalStack Community runs EventBridge Scheduler and SQS locally, but local Node scripts host the polling worker (`sqsWorker.ts` / `pollSqsOnce`) rather than AWS cloud Lambda service triggers.
+- DynamoDB Local `-sharedDb` / credential namespaces isolate host scripts vs SAM containers (`DYNAMODB_LOCAL_ACCESS_KEY_ID`).
+- LocalStack Scheduler timing (`rate(1 minute)`) depends on container clock/scheduler polling cadence (`~1–75 seconds`) rather than AWS production SLA jitter.
+- IAM policies declared in `template.yaml` are validated structurally (`template.test.ts` + `sam validate --lint`), not enforced dynamically by LocalStack Community IAM simulators.
+
+---
+
+## 15. Implemented Locally vs Future Cloud Deployment
+
+- **Implemented & Verified Locally:** `template.yaml` SAM definitions (`sam validate --lint` + offline `template.test.ts`), `dist/lambdas/` cjs Node 22 bundles (`build:lambdas`), DynamoDB Local single-table + transactions + atomic claims, LocalStack EventBridge Scheduler -> SQS -> DLQ redrive, `sqsWorker`, `outboxWorker`, `telegramWorker`, in-process API verification, and B4 controlled live RailRadar smoke/monitoring harness.
+- **Future Cloud Deployment:** Provisioning AWS stack via `sam deploy`, storing `RailRadarApiKey` & `TelegramBotToken` in AWS SSM SecureString / Secrets Manager, wiring API Gateway custom domain/throttling/WAF, deciding Telegram Webhook vs scheduled Lambda polling, and running CloudWatch alarms on `fog-monitor-dlq` depth.
+
+---
+
+## 16. Independently Reproducing `npm run aws:proof`
+
+Ensure Docker Desktop is running with `dynamodb-practice` (`127.0.0.1:8000`) and `localstack-practice` (`127.0.0.1:4566` with `sqs,scheduler`), then run in Windows CMD:
+
+```cmd
+npm run aws:proof
+```
+For machine-readable redacted JSON output:
+```cmd
+npm run aws:proof -- --json
+```
+*(No `.env`, API keys, Telegram bot tokens, or pre-existing `FogMode` mutations are required.)*
+
+---
+
+## 17. Interpreting Proof Stages (Stages A–H)
+
+| Stage | Meaning |
+| --- | --- |
+| `DynamoDB Local reachable` / `LocalStack SQS and Scheduler reachable` | Endpoints passed local allowlist check and responded to `ListTables` / `ListQueues` / `ListSchedules`. |
+| `Isolated resources created` | Verified zero pre-existing name collision (`DescribeTable`, `GetQueueUrl`, `GetSchedule`), then tracked creation ownership immediately after `CreateTableCommand` and `CreateQueueCommand` (binding trusted local URLs before `validateSafeLocalQueueUrl`, `KeySchema`/`GSI1`/`TTL`, and `RedrivePolicy` checks). Ambiguous pre-confirmation create failures mark `UNVERIFIED_OWNERSHIP` without blind deletion. |
+| `Scheduler delivered monitor tick to SQS` | Real LocalStack `CreateScheduleCommand` (`rate(1 minute)`) enqueued a tick into `mainQueueUrl` with proof correlation tag, then deleted the temp schedule and verified its absence. |
+| `Worker processed monitor tick` | `pollSqsOnce` received the Scheduler-enqueued message, validated correlation tag, invoked `createMonitorTickHandler`, and deleted it after commit. |
+| `Risk engine evaluated connection` / `DynamoDB state persisted` / `Transactional outbox created` | `12367 -> 20801 @ PNBE` (`luggage` `25m` req vs `20m` simulated gap) evaluated `CRITICAL`, persisted Journey + 1 History + `TICK#` marker + `PENDING` outbox item. |
+| `Dashboard notification delivered` | `runOutboxOnce()` + `DashboardSink` transitioned `PENDING -> SENT` and saved `DASH#` notification (zero Telegram/external calls). |
+| `Protected API authorization verified` | In-process `createApiHandler` rejected missing/invalid auth (`401`) and served authenticated notification (`200`), redacting tokens. |
+| `Duplicate tick protection verified` | Controlled SQS replay matched `MessageId`, `type: 'MONITOR_TICK'`, `source`, input `tickId`, exact UTC `scheduledAt`, and `resolveLogicalTick().tickId` at `nextCheckAt` (`due=1`), while non-invasive public `RepoBundle` instrumentation confirmed `priorTickMarkerVerified=true`, `leaseClaims=0`, `commits=0`, and `0/0/0` history/notification/dashboard deltas (`OBSERVED_IDEMPOTENT_BEHAVIOR`). |
+| `Temporary resources cleaned up` | Finalized AFTER `finally` completes so cleanup status (`NOTHING_CREATED`, `DELETED_AND_VERIFIED`, `CLEANUP_FAILED`, or `UNVERIFIED_OWNERSHIP`) determines `overallResult`. Deletes ONLY resources owned by this run via trusted local SDK configs/URLs, verifies absence (`GetSchedule`, `GetQueueUrl`, `DescribeTable`), and forces `overallResult = 'FAIL'` (exit `1`) on cleanup failures or unverified ownership. |
+
+---
+
+## 18. Troubleshooting & Safe Cleanup
+
+- **If `ECONNREFUSED 127.0.0.1:8000` or `4566`:** Start your local DynamoDB Local and LocalStack Docker containers first (`aws:proof` never modifies Docker containers or triggers `aws:bootstrap`).
+- **If Scheduler times out:** Confirm LocalStack includes `scheduler` in `SERVICES` (`docker-compose.yml` specifies `SERVICES=sqs,scheduler,lambda,logs`) and increase `--scheduler-timeout-ms` if host CPU is slow. (`vitest.localstack.config.ts` enforces `fileParallelism: false` and `testTimeout: 140000` so concurrent tests do not starve LocalStack Scheduler delivery.)
+- **If partial cleanup fails or ownership is unverified:** Use only the exact printed recovery commands for `FogMode_proof_<runId>` / `fog-monitor-proof-*` — **never** delete `FogMode`, `fog-monitor`, or `fog-monitor-dlq`.
+
+---
+
+## 19. Limitations & Honest Evidence Boundaries
+
+- Proof evaluates deterministic `SIMULATED` railway data and invokes the Lambda-compatible API & monitor handlers locally in Node rather than in deployed cloud AWS Lambda/API Gateway.
+- Stage G duplicate replay reports `OBSERVED_IDEMPOTENT_BEHAVIOR` from measured message validation and public `RepoBundle` counters (`due=1`, `leaseClaims=0`, `commits=0`, `0/0/0` write deltas); internal `runMonitorTick` skip counters are not exposed through the Lambda-shaped `SqsBatchResponse`.
+- Cleanup runs reliably in normal execution, `finally`, and handled `SIGINT`/`SIGTERM`, verifies post-delete absence, and reports `UNVERIFIED_OWNERSHIP` if creation fails ambiguously before confirmation, but **cannot** run after sudden power loss, OS crash, or forced `SIGKILL` / `taskkill /F`.

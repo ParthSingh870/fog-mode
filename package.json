@@ -13,6 +13,7 @@
     "verify:hero": "tsx backend/scripts/verify-hero-10dec.ts",
     "ddb:bootstrap": "tsx scripts/bootstrap-ddb.ts",
     "aws:bootstrap": "tsx scripts/bootstrap-aws.ts",
+    "aws:proof": "tsx scripts/aws-proof.ts",
     "scheduler:status": "tsx scripts/scheduler-control.ts status",
     "scheduler:pause": "tsx scripts/scheduler-control.ts pause",
     "scheduler:resume": "tsx scripts/scheduler-control.ts resume",
