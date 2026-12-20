@@ -207,9 +207,9 @@ flowchart TD
 
 | Layer | Tools |
 |:--|:--|
-| Interface | React 19.2, Vite 7.3.8, Tailwind 4.1, Lucide |
+| Interface | React 19.3.1, Vite 7.3.8, Tailwind 4.3.5, Lucide |
 | Runtime | Node 22.12+ in the 22.x series, Zod 4.6.7 |
-| TypeScript | 5.7 at the root, ~5.9.3 in the frontend |
+| TypeScript | 5.9.3 in both packages |
 | Infrastructure | AWS SDK v3, SAM, Docker Compose |
 | Testing and builds | Vitest 5.1.2, Node test runner, tsx, esbuild 0.25 |
 
