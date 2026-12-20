@@ -1,16 +1,27 @@
-# Fog Mode — Connection Intelligence
+![Fog Mode — Two trains. One connection. AWS Winter Hacks 2026](docs/readme/fog-mode.png)
 
-Fog Mode tracks both trains in a railway connection and tells passengers when to act. Built by **Team NeuralNexus** for **AWS Winter Hacks 2026**.
+**Your train is late. Can you still make the connection?** During winter fog in northern India, both trains can lose or recover time. Fog Mode checks both trains and the time you need to change platforms, then suggests when to act.
 
-## 1. 60-Second Overview
+**Team NeuralNexus** · `React` `TypeScript` `AWS SAM` · Simulated demo · AWS services emulated locally
 
-- **The Real-World Problem:** During winter fog across Northern India, long-distance trains frequently lose or recover time over multi-hour runs. Passengers transferring at a junction often see isolated rolling delay numbers in the middle of the night and have to guess whether their connection is safe, tight, or lost.
-- **Why Tracking Only Train A Misleads:** A single-train tracker causes **false panic** when Train A is late but connecting Train B is also delayed—and **false reassurance** when stale updates, unconfirmed predictions, or physical transfer needs (luggage, family, senior mobility) shrink an apparently positive paper gap.
-- **How Fog Mode Evaluates Connections:** Fog Mode jointly monitors incoming Train A and connecting Train B in `+05:30` IST, applies the passenger's transfer requirement (`15–45` min presets or `1–240` min custom), adds provenance and horizon uncertainty buffers, fails closed to `UNKNOWN` when evidence is stale (`> 15` min) or incomplete, and uses a stateful alert policy rather than raw single-train delay thresholds.
-- **Simulated Patna Replay Example (`SIM-A7 -> SIM-B8 @ PNBE`, `SIMULATED`):**
-  - **09:33 IST decision:** Train A arrives `33` minutes late (`09:33` vs. scheduled `09:00`). A **Naive tracker** comparing against Train B's scheduled `09:52` departure alerts **CRITICAL**, while **Fog Mode** uses Train B's latest upstream delay (`10:16` IST estimated departure at `09:33`) and classifies the connection as **WATCH**.
-  - **Final observed simulated transfer gap (`33` minutes, `09:33` arrival -> `10:06` IST final observed departure):** The same two trains yield opposite outcomes by passenger profile—a **Luggage** transfer (`25` min needed) finishes with **`+8` minutes**, whereas a **Senior** transfer (`35` min needed) finishes at **`-2` minutes**.
-  - *Note:* Simulated replay outcomes model reconstructed timings and do **not** guarantee real-world boarding or physical station transfer.
+[Run the replay](#2-try-the-simulated-replay-quick-start) · [Architecture](#7-system-architecture) · [Local AWS proof](#local-proof) · [Evaluation](docs/evaluation-methodology.md) · [Limitations](docs/limitations.md)
+
+## 1. Patna Junction in 60 seconds
+
+**09:33 IST · Simulated replay · SIM-A7 → SIM-B8 at PNBE**
+
+The incoming train arrives 33 minutes late. With luggage, you need **25 minutes** to change trains. The connecting train is running late too.
+
+| What you know at 09:33 | First train only | Fog Mode |
+|:---|---:|---:|
+| Connecting departure | 09:52 scheduled | 10:16 estimated |
+| Time to change trains | 19 min | 43 min |
+| Margin after a 25 min transfer | −6 min | +18 min |
+| Risk | 🔴 **CRITICAL** | 🟡 **WATCH** |
+
+Fog Mode allows 8 minutes for uncertainty in the departure estimate. That leaves **10 minutes** of margin, right at the WATCH threshold. Check the platform and keep watching for updates.
+
+> **What happened in the simulation?** The second train left at **10:06**, earlier than estimated. The 33-minute gap left **8 minutes to spare** with luggage, but a passenger needing 35 minutes fell **2 minutes short**. These timings cannot confirm whether anyone boarded.
 
 ---
 
@@ -26,9 +37,19 @@ npm --prefix frontend run dev
 
 Open [Interactive Replay](http://127.0.0.1:5173/#replay) and compare the two methods as the second train’s departure changes. If Vite prints a different address, append `/#replay` to that address. Stop Vite with Ctrl+C before starting the continuous demo in section 10.
 
----
+Select **Featured · Patna Junction** and **Luggage**. Move the slider from 08:50 to 09:33 for the comparison above. At the last step, switch to **Senior** to see how the same journey changes.
+
+<details>
+<summary>Preview the opening replay screen at 08:50 IST</summary>
+
+![Simulated replay at 08:50 showing the first-train tracker and Fog Mode side by side](docs/readme/replay.png)
+
+</details>
 
 ## 3. How Fog Mode Works
+
+<details>
+<summary>Transfer profiles, time buffers, alerts and alternatives</summary>
 
 - **Dual-Train Monitoring:** Tracks incoming Train A (`arrival` at interchange `S`) and connecting Train B (`departure` from `S`) jointly with full timezone-aware (`+05:30` IST) timestamp arithmetic.
 - **Personalized Transfer Requirements:** Applies passenger mobility profiles (`normal` `15m`, `luggage` `25m`, `family` `30m`, `senior` `35m`, `extra_mobility` `45m`, or `custom` `1–240m`).
@@ -39,9 +60,12 @@ Open [Interactive Replay](http://127.0.0.1:5173/#replay) and compare the two met
 - **Data Freshness & Labeling:** Every response and screen is explicitly labeled `LIVE`, `RECORDED`, or `SIMULATED`. Missing or stale data (`> 15` minutes old) fails closed to `UNKNOWN`—never `SAFE`.
 - **Interactive Replay (`frontend/src/replay/`):** Reconstructs visible as-of frames step by step with seek/rewind, live profile switching, duplicate-source tests, feed-freeze staleness demos, and interactive notification policy previews.
 
----
+</details>
 
 ## 4. Passenger Journey Examples (`SIMULATED`)
+
+<details>
+<summary>Three ways to explore simulated journeys</summary>
 
 > **Example Data Label:** Every demo and local proof below uses deterministic **`[SIMULATED]`** schedules (zero API keys or private upstream records). Private `RECORDED` fixtures remain gitignored pending explicit upstream publication permission.
 
@@ -49,7 +73,7 @@ Open [Interactive Replay](http://127.0.0.1:5173/#replay) and compare the two met
 2. **AWS Proof (`npm run aws:proof`, `12367 -> 20801 @ PNBE -> NDLS`, `SIMULATED`):** Evaluates `25m` luggage transfer against a `20m` simulated gap (`-5m` margin -> `CRITICAL`) triggered via a LocalStack EventBridge Scheduler → SQS tick.
 3. **Interactive Patna Replay (`#replay`, `SIM-A7 -> SIM-B8 @ PNBE`, `SIMULATED`):** Compares Train-A-only alerts against dual-train Fog Mode evaluation at `09:17 IST` (`CRITICAL` on both) and `09:33 IST` (`CRITICAL` on single-train naive baseline vs `WATCH` when connecting Train B’s delay restores buffer).
 
----
+</details>
 
 ## 5. Risk Levels & Recommended Passenger Actions
 
@@ -62,9 +86,10 @@ Open [Interactive Replay](http://127.0.0.1:5173/#replay) and compare the two met
 | **`MISSED`** | Observed B departure `<` A arrival | **Estimated:** *"Connection may have been missed"* (remains `ACTIVE`). **Confirmed:** both `observed` -> closes `RESOLVED_MISSED_CONFIRMED`. |
 | **`UNKNOWN`** | Stale (`> 15m`), missing, scheduled-only, cancelled, or `B_DEPARTED_OUTCOME_UNKNOWN`. After arrival, an overdue unconfirmed departure with a SAFE or WATCH gap also gives UNKNOWN | Confirm both trains on the official station board or with station staff. Never classified as `SAFE`. |
 
----
-
 ## 6. Intelligent Notification Policy (`shared/engine/policy.ts`)
+
+<details>
+<summary>Confirmation, reminders and acknowledgement rules</summary>
 
 1. **Source Freshness Monotonicity:** Only updates where `!stale` and at least one leg’s `sourceUpdatedAt` strictly advances count as `isFreshUpdate = true`; cached polling reads never confirm escalations or recoveries.
 2. **Two-Fresh Confirmation vs. Urgent Escalation:** `WATCH` and `AT_RISK` require `2` consecutive fresh evaluations (`pendingWatchCount`, `pendingAtRiskCount` tracked independently). **`CRITICAL`** notifies immediately (even on time-driven evaluations), and **`MISSED_CONFIRMED`** always notifies immediately.
@@ -78,9 +103,23 @@ Open [Interactive Replay](http://127.0.0.1:5173/#replay) and compare the two met
 8. **Duplicate Protection:** Logical ticks derive `tick_<YYYY-MM-DDTHH:mm>` from scheduled time (checked against `TICK#` + `claimLease`), and notification outbox intents deduplicate atomically in `TransactWriteCommand`.
 9. **`MISSED_ESTIMATED` vs. `MISSED_CONFIRMED`:** Observed B departure while A has fresh `predicted`/`derived` arrival `> B` emits `MISSED_ESTIMATED` (`ACTIVE` + `ESTIMATED_MISSED_CLEARED` if disproved); observed A arrival `> observed B` emits `MISSED_CONFIRMED` and closes monitoring. Both triggering `MISSED_ESTIMATED` and disproving it (`ESTIMATED_MISSED_CLEARED`) strictly require `isFreshUpdate && !stale` (`CACHED_READ_NO_ESTIMATED_MISS` / `CACHED_READ_NO_CLEARANCE` otherwise, preserving confirmed state and `lastRisk`). Equal observed arrival/departure timestamps evaluate to `UNKNOWN` (`B_DEPARTED_OUTCOME_UNKNOWN`).
 
----
+</details>
 
 ## 7. System Architecture
+
+The local proof sends a scheduled tick through a queue, evaluates the connection and stores the alert with the journey update. A separate worker delivers the dashboard alert.
+
+```mermaid
+flowchart TD
+    A["EventBridge Scheduler · LocalStack"] --> B["SQS · LocalStack"]
+    B --> C["Local poller → Lambda-compatible handler"]
+    C --> D["Risk and alert rules"]
+    D --> E["DynamoDB Local · Journey, history and outbox"]
+    E --> F["Outbox worker → Dashboard"]
+```
+
+<details>
+<summary>Full architecture including data sources, API and optional Telegram delivery</summary>
 
 ```mermaid
 flowchart TD
@@ -98,7 +137,7 @@ flowchart TD
     TGW["Long-Polling Telegram Worker (telegramWorker.ts)"] -->|"Single-Writer Offset Lease + /start /ack /alt /stop"| DDB
 ```
 
----
+</details>
 
 ## 8. AWS Architecture & Execution Reality
 
@@ -120,8 +159,6 @@ Fog Mode separates its local development runtime, local AWS emulation proof, and
 
 > See [docs/aws-architecture.md](docs/aws-architecture.md) and [docs/aws-cost-estimate.md](docs/aws-cost-estimate.md) for architecture details and pricing formulas.
 
----
-
 ## 9. Technology Stack
 
 - **Runtime & Language:** TypeScript (`5.7` root, `~5.9.3` frontend), Node.js `22.12+` in the 22.x series (`22.14.0` verified), Zod `4.6.7`.
@@ -129,9 +166,10 @@ Fog Mode separates its local development runtime, local AWS emulation proof, and
 - **Frontend:** React `19.2`, Vite `7.3.8`, Tailwind CSS `v4.1`, `lucide-react`.
 - **Tooling & Testing:** Vitest `5.1.2`, Node built-in `node --test` (`tsx`), `esbuild` `0.25`.
 
----
-
 ## 10. Quick Start (1-Minute Judge Demo — Zero Docker, Zero Keys, `SIMULATED`)
+
+<details>
+<summary>Installation, monitoring, replay and backtesting commands</summary>
 
 **Prerequisites:** Node.js `22.12+` in the 22.x series (`22.14.0` verified) and npm (`v10.x`). Run all commands from the **repository root** (`fog-mode/`). **Zero** Docker containers, AWS credentials, `.env` files, or API keys are required for Modes **A–D**. (`frontend/vite.config.ts` sets `strictPort: true` on `127.0.0.1:5173`, so stop any previous Vite dev server before switching modes.)
 
@@ -192,7 +230,9 @@ npm run test:backtest
 ```
 Regenerates `frontend/backtest/results.{json,md}` (`40`-run synthetic study) and runs the `5` backtest/historical/station test suites.
 
----
+</details>
+
+<a name="local-proof"></a>
 
 ## 11. Mode E — Optional Isolated AWS Local Proof (Requires Docker, `SIMULATED`)
 
@@ -205,9 +245,10 @@ The local proof uses temporary resources and simulated data (`12367 -> 20801 @ P
   ```
 - Creates strictly isolated temporary resources (`FogMode_proof_<id>`, `fog-monitor-proof-*`), waits for emulated EventBridge Scheduler → SQS delivery, runs `pollSqsOnce` → `monitorTickHandler` → `DynamoDB` → `Outbox` → `DashboardSink` → in-process API auth (`401`/`401`/`200`) → controlled duplicate replay idempotency, then deletes and verifies absence of every temporary proof resource. See [docs/aws-architecture.md](docs/aws-architecture.md).
 
----
-
 ## 12. Testing & Verification
+
+<details>
+<summary>Test suites, builds, audits and environment requirements</summary>
 
 Run the following reproducible verification commands from the repository root (`fog-mode/`):
 
@@ -226,7 +267,7 @@ Run the following reproducible verification commands from the repository root (`
 | `sam validate --lint --region us-east-1` | Validates `template.yaml` with AWS SAM CLI |
 | `npm audit` & `npm --prefix frontend audit` | Dependency vulnerability checks |
 
----
+</details>
 
 ## 13. Comparative Evaluation Methodology & Trade-Offs
 
@@ -235,23 +276,20 @@ Fog Mode evaluates three strictly separated evidence streams documented in **[do
 2. **Observed Historical Transfer Feasibility (`RECORDED`):** Offline manifest/timestamp ground-truth verification (`historical-cli.ts`).
 3. **Assumption-Based Historical Reconstruction (`--reconstruct`):** Constant-delay sensitivity check without archived forecasts; private counts/records remain unpublished pending provider terms.
 
----
-
 ## 14. Reliability & Failure Handling
 
 - **Concurrency & Idempotency:** Exclusive journey `leaseToken` fencing, deterministic `tick_<YYYY-MM-DDTHH:mm>` markers (`TICK#`), atomic DynamoDB `TransactWriteCommand` (`META` + `SK=ACK` `ackVersion` check + `RISK#` + `TICK#` + sparse `GSI1` `OUTBOX_PENDING` outbox), and outbox delivery claim tokens with bounded retry backoff (`15s`, `60s`, `300s`).
 - **DLQ & Crash Recovery:** Failed SQS batches stay undeleted for retry and route to `fog-monitor-dlq` after `3` failed receives (`localstack.e2e.test.ts`).
 - **Quota Fail-Closed Guards:** `BudgetRepo` protects `150` monthly reserve requests before any live HTTP attempt (`requireSynced: true`, `0` automatic retries on `401`/`403`/`429`/`3xx`), and `ProofRequestGuard` enforces cumulative `<= 40` campaign caps.
 
----
-
 ## 15. Known Limitations
 
 Key limitations include unofficial crowdsourced RailRadar telemetry, strict `500`-request monthly API quota, heuristic transfer allowances and buffers, absence of seat/fare/PNR checks or runtime weather telemetry, local Docker/Node execution vs. cloud deployment, halt-gap assumptions in historical reconstruction, and unprivileged Windows symlink restrictions. See the full breakdown in **[docs/limitations.md](docs/limitations.md)**.
 
----
-
 ## 16. Repository Structure
+
+<details>
+<summary>Browse the project folders</summary>
 
 ```text
 fog-mode/
@@ -265,7 +303,7 @@ fog-mode/
 └── docker-compose.yml    # Local DynamoDB Local & LocalStack services
 ```
 
----
+</details>
 
 ## 17. Documentation Index
 
@@ -282,21 +320,15 @@ fog-mode/
 - [scripts/README.md](scripts/README.md) — Operational CLI script reference
 - [docs/engineering-notes.md](docs/engineering-notes.md) & [docs/TEAM_ROADMAP.md](docs/TEAM_ROADMAP.md) — Engineering log & team ownership
 
----
-
 ## 18. Team Contributions (Team NeuralNexus)
 
 - **Parth Madhav Singh:** Backend and AWS architecture (`template.yaml`, Lambda handlers, DynamoDB single-table persistence, transactional outbox), shared risk engine & alert policy (`shared/engine/**`), Telegram integration (`@FogModeAlertsBot`), data collection/validation & RailRadar budget/campaign guards, alternative-train backend, `npm run aws:proof` infrastructure proof, dependency security upgrades, and cross-branch integration.
 - **Nilesh:** Passenger React UI (`Setup`, `Monitor`, `ActionWindow`, `AlternativesPanel`), interactive as-of `Replay` engine and scenarios, comparative synthetic backtesting & timing studies (`frontend/dev/backtest/**`), historical collector validator/CLI, responsive mobile UI, and frontend-backend API integration.
 - **Both (Parth & Nilesh):** Cross-review across PRs, end-to-end integration testing, honesty & limitation reviews, and hackathon demonstration preparation.
 
----
-
 ## 19. AI-Assisted Development Disclosure
 
 AI coding assistants (**Gemini via Antigravity**, **Claude**, **ChatGPT**, and **OpenAI Codex**) were used during planning, implementation drafting, independent code review, and documentation verification. The risk and notification rules run in TypeScript without an LLM at runtime. See section 12 for reproducible verification commands.
-
----
 
 ## 20. Data Sources & Attribution
 
