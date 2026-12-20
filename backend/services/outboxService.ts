@@ -53,6 +53,166 @@ export interface OutboxRunSummary {
   claimLostCount: number;
 }
 
+function parseWatchImprovementSeq(
+  notificationKey: string | undefined,
+  expectedEpisode?: string
+): number | undefined {
+  if (!notificationKey) return undefined;
+  const m = /^(?:TG:)?RECOVERY:([^:]+):WATCH:(\d+)$/.exec(notificationKey);
+  if (!m) return undefined;
+  if (expectedEpisode !== undefined && m[1] !== expectedEpisode) return undefined;
+  const seq = Number(m[2]);
+  return Number.isInteger(seq) && seq >= 1 ? seq : undefined;
+}
+
+function parseActionableEscSeq(notificationKey: string | undefined): number | undefined {
+  if (!notificationKey) return undefined;
+  const m = /^(?:TG:)?ESCALATION:[^:]+:(?:CRITICAL|AT_RISK):(\d+)$/.exec(notificationKey);
+  return m ? Number(m[1]) : undefined;
+}
+
+function getEffectiveDeliveryMs(record: NotificationRecord): number {
+  return Date.parse(record.deliveredAt ?? record.sentAt ?? record.createdAt);
+}
+
+/**
+ * Checks whether a specific channel has a SENT CRITICAL or AT_RISK warning
+ * in the active warning cycle (i.e. since the previous WATCH improvement, if any),
+ * and rejects obsolete improvement records superseded by a newer improvement cycle.
+ */
+export function hasChannelActionableWarningInCycle(params: {
+  notifications: readonly NotificationRecord[];
+  channel: 'DASHBOARD' | 'TELEGRAM';
+  episode: string;
+  lastImprovementAt?: string;
+  lastImprovementEscalationSeq?: number;
+  currentImprovementSeq?: number;
+  forItem?: NotificationRecord;
+}): boolean {
+  const {
+    notifications,
+    channel,
+    episode,
+    lastImprovementAt,
+    lastImprovementEscalationSeq,
+    currentImprovementSeq,
+    forItem,
+  } = params;
+  const episodeRecords = notifications.filter((n) => n.episode === episode);
+  const channelActionableSent = episodeRecords.filter(
+    (n) =>
+      n.channel === channel &&
+      n.status === 'SENT' &&
+      (n.alertKind === 'ESCALATION' || n.alertKind === 'REMINDER') &&
+      (n.level === 'CRITICAL' || n.level === 'AT_RISK')
+  );
+  if (channelActionableSent.length === 0) {
+    return false;
+  }
+
+  let cutoffMs: number | undefined;
+  if (forItem) {
+    const itemSeq = parseWatchImprovementSeq(forItem.notificationKey, episode);
+    if (itemSeq === undefined) {
+      return false;
+    }
+    if (currentImprovementSeq !== undefined && itemSeq !== currentImprovementSeq) {
+      return false;
+    }
+    const itemCreatedMs = Date.parse(forItem.createdAt);
+    const otherImps = episodeRecords.filter((n) => {
+      if (n.alertKind !== 'RECOVERY' || n.level !== 'WATCH') return false;
+      const nKey = n.notificationKey ?? '';
+      const iKey = forItem.notificationKey ?? '';
+      if (nKey && iKey && (nKey === iKey || nKey === `TG:${iKey}` || `TG:${nKey}` === iKey)) {
+        return false;
+      }
+      return true;
+    });
+
+    const hasNewerImprovement = otherImps.some((n) => {
+      const nSeq = parseWatchImprovementSeq(n.notificationKey, episode);
+      if (nSeq !== undefined && nSeq > itemSeq) return true;
+      const nMs = Date.parse(n.createdAt);
+      return !Number.isNaN(itemCreatedMs) && !Number.isNaN(nMs) && nMs > itemCreatedMs;
+    });
+    if (hasNewerImprovement) {
+      return false;
+    }
+
+    const priorImps = otherImps.filter((n) => {
+      const nSeq = parseWatchImprovementSeq(n.notificationKey, episode);
+      if (nSeq !== undefined) return nSeq < itemSeq;
+      const nMs = Date.parse(n.createdAt);
+      return !Number.isNaN(itemCreatedMs) && !Number.isNaN(nMs) && nMs < itemCreatedMs;
+    });
+
+    // Reject if a newer actionable warning cycle was already created/sent strictly after this WATCH item
+    const hasNewerActionableWarning = episodeRecords.some((n) => {
+      if (
+        (n.alertKind !== 'ESCALATION' && n.alertKind !== 'REMINDER') ||
+        (n.level !== 'CRITICAL' && n.level !== 'AT_RISK')
+      ) {
+        return false;
+      }
+      const nCreatedMs = Date.parse(n.createdAt);
+      return !Number.isNaN(itemCreatedMs) && !Number.isNaN(nCreatedMs) && nCreatedMs > itemCreatedMs;
+    });
+    if (hasNewerActionableWarning) {
+      return false;
+    }
+
+    if (priorImps.length > 0) {
+      cutoffMs = Math.max(
+        ...priorImps
+          .map((n) => Date.parse(n.createdAt))
+          .filter((ms) => !Number.isNaN(ms))
+      );
+    }
+    const maxAllowedMs = !Number.isNaN(itemCreatedMs) ? itemCreatedMs : undefined;
+    return channelActionableSent.some((n) => {
+      const sentCreatedMs = Date.parse(n.createdAt);
+      const deliveryMs = getEffectiveDeliveryMs(n);
+      if (
+        maxAllowedMs !== undefined &&
+        ((!Number.isNaN(sentCreatedMs) && sentCreatedMs > maxAllowedMs) ||
+          (!Number.isNaN(deliveryMs) && deliveryMs > maxAllowedMs))
+      ) {
+        return false;
+      }
+      if (cutoffMs !== undefined && !Number.isNaN(cutoffMs)) {
+        return !Number.isNaN(deliveryMs) && deliveryMs > cutoffMs;
+      }
+      return true;
+    });
+  }
+
+  if (lastImprovementAt) {
+    const parsed = Date.parse(lastImprovementAt);
+    if (!Number.isNaN(parsed)) {
+      cutoffMs = parsed;
+    }
+  }
+  if (cutoffMs === undefined && lastImprovementEscalationSeq === undefined) {
+    return true;
+  }
+  return channelActionableSent.some((n) => {
+    const escSeq = parseActionableEscSeq(n.notificationKey);
+    if (
+      lastImprovementEscalationSeq !== undefined &&
+      escSeq !== undefined &&
+      escSeq > lastImprovementEscalationSeq
+    ) {
+      return true;
+    }
+    if (cutoffMs !== undefined && !Number.isNaN(cutoffMs)) {
+      const deliveryMs = getEffectiveDeliveryMs(n);
+      return !Number.isNaN(deliveryMs) && deliveryMs > cutoffMs;
+    }
+    return false;
+  });
+}
+
 function getOutboxKey(record: NotificationRecord): string {
   return record.notificationKey ?? `${record.episode}#${record.level}`;
 }
@@ -94,7 +254,7 @@ export function evaluateSuppressionReason(params: {
     return `SUPPRESSED_BY_TERMINAL_STATUS_${journey.status}`;
   }
 
-  if (journey.status === 'RESOLVED_MADE' && record.alertKind !== 'RECOVERY') {
+  if (journey.status === 'RESOLVED_MADE' && (record.alertKind !== 'RECOVERY' || record.level !== 'SAFE')) {
     return 'SUPPRESSED_BY_TERMINAL_STATUS_RESOLVED_MADE';
   }
 
@@ -167,7 +327,44 @@ export function evaluateSuppressionReason(params: {
   }
 
   if (record.alertKind === 'RECOVERY') {
-    if (
+    if (record.level === 'WATCH') {
+      const impSeq = parseWatchImprovementSeq(record.notificationKey, record.episode);
+      if (impSeq === undefined) {
+        return 'SUPPRESSED_BY_SUPERSEDED_IMPROVEMENT';
+      }
+      if (alertState.improvementSeq !== undefined && impSeq !== alertState.improvementSeq) {
+        return 'SUPPRESSED_BY_SUPERSEDED_IMPROVEMENT';
+      }
+      if (alertState.lastImprovementAt) {
+        const lastImpMs = Date.parse(alertState.lastImprovementAt);
+        const recMs = Date.parse(record.createdAt);
+        if (!Number.isNaN(lastImpMs) && !Number.isNaN(recMs) && recMs < lastImpMs) {
+          return 'SUPPRESSED_BY_SUPERSEDED_IMPROVEMENT';
+        }
+      }
+
+      if (
+        !activeEpisodeId ||
+        activeEpisodeId !== record.episode ||
+        alertState.confirmedLevel !== 'WATCH'
+      ) {
+        return 'SUPPRESSED_BY_RENEWED_ESCALATION';
+      }
+
+      const lastRisk = journey.lastRisk;
+      if (!lastRisk || lastRisk.stale) {
+        return 'SUPPRESSED_MISSING_OR_STALE_EVALUATION';
+      }
+      if (
+        lastRisk.transferState === 'CONNECTING_DEPARTED' ||
+        lastRisk.etdB?.provenance === 'observed'
+      ) {
+        return 'SUPPRESSED_BY_CONNECTING_DEPARTED';
+      }
+      if (LEVEL_RANK[lastRisk.level] > LEVEL_RANK['WATCH']) {
+        return 'SUPPRESSED_BY_LATEST_RISK_DETERIORATION';
+      }
+    } else if (
       alertState.episodeActive ||
       alertState.confirmedLevel !== 'SAFE' ||
       (alertState.episodeId !== undefined && alertState.episodeId !== record.episode)
@@ -298,11 +495,23 @@ export async function runOutboxOnce(deps: OutboxDeps): Promise<OutboxRunSummary>
 
         if (
           !suppressedReason &&
-          ((item.channel === 'TELEGRAM' && item.alertKind === 'RECOVERY') ||
+          ((item.alertKind === 'RECOVERY' && item.level === 'WATCH') ||
+            (item.channel === 'TELEGRAM' && item.alertKind === 'RECOVERY') ||
             item.alertKind === 'REMINDER')
         ) {
           const allNotifs = await deps.repos.notifications.listByJourney(item.journeyId);
-          if (item.channel === 'TELEGRAM' && item.alertKind === 'RECOVERY') {
+          if (item.alertKind === 'RECOVERY' && item.level === 'WATCH') {
+            const hasPriorChannelWarning = hasChannelActionableWarningInCycle({
+              notifications: allNotifs,
+              channel: item.channel,
+              episode: item.episode,
+              currentImprovementSeq: journey?.alertState.improvementSeq,
+              forItem: item,
+            });
+            if (!hasPriorChannelWarning) {
+              suppressedReason = 'SUPPRESSED_IMPROVEMENT_NO_PRIOR_CHANNEL_WARNING';
+            }
+          } else if (item.channel === 'TELEGRAM' && item.alertKind === 'RECOVERY') {
             const hasPriorTgSent = allNotifs.some(
               (n) =>
                 n.channel === 'TELEGRAM' &&

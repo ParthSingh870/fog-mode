@@ -62,21 +62,42 @@ export function Results({ result: r }: { result: Alternatives }) {
         {' '}These tiers describe backup transfers, not your current connection.</p>
       <p className="small">Ranked by transfer margin tier, then arrival and departure. A SAFE margin does not guarantee boarding.</p>
       <p className="backup-disclaimer"><strong>{r.seatDisclaimer}</strong> Confirm running status, platform and departure before changing plans.</p>
-      <ol>{r.alternatives.map(o => <li key={o.rank}>
-        <div className="backup-head">
-          <h3>#{o.rank} · {o.trainNumber}{o.trainName && ' · ' + o.trainName}</h3>
-          <RiskBadge level={o.marginTier} size="sm" suffix="calculated margin" />
-        </div>
-        {o.provenance === 'scheduled' && <p className="backup-caution">Timetable only · running status unverified.</p>}
-        <div className="backup-times tabular">
-          <div>Board at {b.fromStation} · {o.provenance}<strong>{when(o.departureAt)}</strong></div>
-          <div>Arrive at {b.toStation}{o.arrivalAtDestination && ' · ' + (o.arrivalProvenance ?? 'source unknown')}
-            <strong>{o.arrivalAtDestination ? when(o.arrivalAtDestination) : 'Time unavailable'}</strong></div>
-        </div>
-        <p><strong>{o.pessimisticMarginMinutes < 0
-          ? formatMinutesAndSeconds(-o.pessimisticMarginMinutes) + ' short after buffer'
-          : formatMinutesAndSeconds(o.pessimisticMarginMinutes) + ' spare after buffer'}</strong> · {formatMinutesAndSeconds(o.bufferMinutes)} buffer</p>
-      </li>)}</ol>
+      <ol>{r.alternatives.map(o => {
+        const scheduled = o.provenance === 'scheduled';
+        const provLabel = scheduled
+          ? 'Timetable only'
+          : o.provenance === 'observed'
+            ? 'Observed'
+            : o.provenance === 'predicted'
+              ? 'Predicted'
+              : 'Derived';
+        return <li key={o.rank}>
+          <div className="backup-head">
+            <h3>#{o.rank} · {o.trainNumber}{o.trainName && ' · ' + o.trainName}</h3>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={`prov-pill ${o.provenance}`}>{provLabel}</span>
+              {scheduled && o.marginTier === 'SAFE' ? (
+                <RiskBadge level="UNKNOWN" size="sm" suffix="SAFE margin · unverified" />
+              ) : (
+                <RiskBadge level={o.marginTier} size="sm" suffix="calculated margin" />
+              )}
+            </div>
+          </div>
+          {scheduled && (
+            <p className="backup-caution">
+              Timetable only · running status unverified. Confirm live status before relying on this option.
+            </p>
+          )}
+          <div className="backup-times tabular">
+            <div>Board at {b.fromStation} · {o.provenance}<strong>{when(o.departureAt)}</strong></div>
+            <div>Arrive at {b.toStation}{o.arrivalAtDestination && ' · ' + (o.arrivalProvenance ?? 'source unknown')}
+              <strong>{o.arrivalAtDestination ? when(o.arrivalAtDestination) : 'Time unavailable'}</strong></div>
+          </div>
+          <p><strong>{o.pessimisticMarginMinutes < 0
+            ? formatMinutesAndSeconds(-o.pessimisticMarginMinutes) + ' short after buffer'
+            : formatMinutesAndSeconds(o.pessimisticMarginMinutes) + ' spare after buffer'}</strong> · {formatMinutesAndSeconds(o.bufferMinutes)} buffer</p>
+        </li>;
+      })}</ol>
     </>}
   </div>;
 }
@@ -138,7 +159,7 @@ function Search({ api, journey, status, evaluation, busy }: Props) {
   }
   const unsupported = journey.dataMode === 'SIMULATED' &&
     (journey.interchangeStation !== 'PNBE' || journey.destinationStation !== 'NDLS');
-  const stale = result?.basis && (expired || superseded(result, evaluation));
+  const stale = result?.basis && (expired || superseded(result, evaluation, status));
   const done = result?.availability === 'NOT_ELIGIBLE' || result?.availability === 'NO_DESTINATION';
   return <section className="panel backup" aria-label="Alternative trains">
     <div className="backup-head">

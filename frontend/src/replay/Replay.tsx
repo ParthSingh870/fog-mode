@@ -250,7 +250,11 @@ export function Outcome({ ending, passenger, custom, back }: {
 
 export function Replay({ scenarios }: { scenarios: Scenario[] }) {
   if (scenarios.some(s => s.label !== 'SIMULATED')) throw new Error('Public Replay accepts only simulations.');
-  const [state, dispatch] = useReducer(playback, scenarios.find(s => s.id === 'recovery') ?? scenarios[0]!, start);
+  const [state, dispatch] = useReducer(
+    playback,
+    scenarios.find(s => s.id === 'patna') ?? scenarios.find(s => s.id === 'recovery') ?? scenarios[0]!,
+    start,
+  );
   const [profile, setProfile] = useState<ProfilePreset>('luggage');
   const [custom, setCustom] = useState('25');
   const [speed, setSpeed] = useState(1);
@@ -279,7 +283,7 @@ export function Replay({ scenarios }: { scenarios: Scenario[] }) {
         <div>
           <h1>Connection replay</h1>
           <p className="rp-heading-sub">
-            Step through as-of timeline reconstructions without future information leakage.
+            Same trains. Different passengers. Different connection decisions. Step through as-of reconstructions without future leakage.
           </p>
         </div>
         <DataChip mode="SIMULATED" detail="Not live" />

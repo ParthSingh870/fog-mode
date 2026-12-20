@@ -95,7 +95,10 @@ export function searchEligible(status: JourneyStatus, ev?: RiskEvaluation) {
   return status === 'ACTIVE' && !!ev && !ev.stale && ['AT_RISK','CRITICAL','MISSED'].includes(ev.level);
 }
 
-export function superseded(r: Alternatives, ev?: RiskEvaluation) {
-  return !!ev && (ev.stale || Date.parse(ev.evaluatedAt) > Date.parse(r.evaluatedAt) ||
+export function superseded(r: Alternatives, ev?: RiskEvaluation, status: JourneyStatus = 'ACTIVE') {
+  const terminalWindow = status === 'RESOLVED_MISSED_CONFIRMED';
+  const eligibilityChanged = !!ev && ev.level !== undefined && !terminalWindow &&
+    (ev.stale || ev.level === 'UNKNOWN' || !['AT_RISK', 'CRITICAL', 'MISSED'].includes(ev.level));
+  return !!ev && (eligibilityChanged || Date.parse(ev.evaluatedAt) > Date.parse(r.evaluatedAt) ||
     (r.basis?.anchor === 'ETA_A' && !!ev.etaA && Math.abs(Date.parse(ev.etaA.at) - Date.parse(r.basis.anchorAt)) >= 1000));
 }

@@ -92,7 +92,9 @@ Notes:
 ---
 
 ### 2. `GET /journeys/:id`
-Return explicit allowlisted public journey summary: journey details, lifecycle state, `currentRisk` (`evaluation` + `explanation`), and both train summaries at the interchange (`label`, `sourceUpdatedAt`, `ageMinutes`, safe `interchangeCall`). Never exposes `token`, `tokenHash`, `telegramChatId`, binding codes, claim/lease tokens, internal errors, or private ACK/notification message payloads. *(Runtime weather ingestion and UI weather chips are deferred / not implemented.)*
+Return explicit allowlisted public journey summary: journey details (including optional `lastCheckedAt` for the latest monitoring check attempt, separate from `currentRisk.evaluation.evaluatedAt`), lifecycle state, `currentRisk` (`evaluation` + `explanation`), and both train summaries at the interchange (`label`, `sourceUpdatedAt`, `ageMinutes`, safe `interchangeCall`). Never exposes `token`, `tokenHash`, `telegramChatId`, binding codes, claim/lease tokens, internal errors, internal `assessmentDisposition` flags, or private ACK/notification message payloads. *(Runtime weather ingestion and UI weather chips are deferred / not implemented.)*
+
+- **Authoritative evidence & read-time projection:** When `journey.lastRisk` exists, both `GET /journeys/:id` and `GET /journeys/:id/risk` project from `journey.lastRisk` at read time (`projectAuthoritativeRisk`): preserving the accepted `evaluatedAt` and `sourceUpdatedAtA/B` (without fabricating timestamps or mixing rejected/TTL-expired cache snapshots), exposing `projectedAt` alongside original `assessmentAgeMinutesA`/`assessmentAgeMinutesB` vs current `ageMinutesA`/`ageMinutesB` (`null`/`undefined` on missing/invalid timestamps, never `0`), recomputing live departure-dependent countdowns, prediction expiry, and B7R-01 unconfirmed-departure status via `evaluate()`, and failing closed to `UNKNOWN` (`stale: true`, `STALE_DATA` / `MISSING_SOURCE_FRESHNESS` / `FUTURE_SOURCE_TIMESTAMP`) once non-`RECORDED` evidence ages past `15` minutes (`> 15`). `RECORDED` historical journeys never become wall-clock stale.
 
 **Illustrative response excerpt (`200 OK`)** — simulated values and example wording. Times use IST. Minute values are rounded for display only.
 ```json
@@ -163,7 +165,7 @@ Return explicit allowlisted public journey summary: journey details, lifecycle s
 ---
 
 ### 3. `GET /journeys/:id/risk`
-Return latest `RiskEvaluation`, naive Train-A-only comparison, and templated explanation (`en` and `hinglish`).
+Return latest authoritative `RiskEvaluation`, naive Train-A-only comparison, and templated explanation (`en` and `hinglish`), using the same read-time freshness projection as `GET /journeys/:id` once a worker evaluation exists (unless blocked earlier by `DATA_MODE_MISMATCH`), while keeping `RECORDED` retrospective evaluation non-stale.
 
 **Illustrative response excerpt (`200 OK`)** — simulated values and example wording. Times use IST. Minute values are rounded for display only.
 ```json
@@ -192,8 +194,9 @@ Return latest `RiskEvaluation`, naive Train-A-only comparison, and templated exp
 ---
 
 ### 4. `GET /journeys/:id/history`
-Return chronological (`oldest -> newest`) public risk transitions (`history`) and allowlisted notification decision summaries (`notifications`).
-- **Query parameter (`?limit=`):** optional integer clamped to `1..100` (default: `50`). When more than `limit` risk evaluations exist, returns the **latest `limit`** entries ordered chronologically (`oldest -> newest`); `notifications` are similarly capped at up to `100` entries.
+Return chronological (`oldest -> newest`) public accepted risk transitions (`history`) and allowlisted notification decision summaries (`notifications`).
+- **Query parameters (`?limit=`, `?cursor=`):** optional `limit` integer clamped to `1..100` (default: `50`) and optional `cursor` for reverse-chronological continuation. Bounded queries (`listAcceptedByJourneyPage`) filter out `assessmentDisposition === 'REJECTED'` and legacy pre-B7.6 rejection reasons (`CACHED_READ_NO_CLEARANCE`, `CACHED_READ_NO_ESTIMATED_MISS`), while preserving legitimate silent/pending entries and retaining rejected rows internally in `RISK#` for auditability. Returns the latest `limit` accepted entries ordered chronologically (`oldest -> newest`) plus `historyHasMore` (`boolean`) and optional `historyNextCursor` (`string`) when additional bounded pages remain; `notifications` are similarly capped at up to `100` entries.
+- **Alert kinds in summaries & outbox:** includes `ESCALATION`, `REMINDER`, `UNKNOWN_NOTICE`, `ESTIMATED_MISSED_CLEARED`, and `RECOVERY` (`level: "SAFE"` closes the episode; `level: "WATCH"` represents a confirmed B7.2 improvement alert from `AT_RISK`/`CRITICAL` that keeps `episodeActive: true`).
 - **Privacy allowlist:** Excludes protected notification `messageText`, `ack` metadata, tokens, `telegramChatId`, `telegramMessageId`, `claimToken`, and internal delivery error details (full notification records remain on token-protected `GET /journeys/:id/notifications`).
 
 **Response (`200 OK`):**

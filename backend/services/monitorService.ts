@@ -24,7 +24,11 @@ import {
   type NotificationSink,
   type OutboxDeliverySink,
 } from './notificationSink';
-import { runOutboxOnce, type OutboxRunSummary } from './outboxService';
+import {
+  hasChannelActionableWarningInCycle,
+  runOutboxOnce,
+  type OutboxRunSummary,
+} from './outboxService';
 import type { SnapshotCoordinator } from './snapshotProviders';
 import type { ITelegramClient } from './telegramClient';
 import { buildGotItCallbackData } from './telegramPollerService';
@@ -353,6 +357,28 @@ export async function runMonitorTick(
         ? dashboardDeliveredAlert || telegramDeliveredAlert
         : dashboardDeliveredAlert;
 
+      const dashboardActionableDeliveredInCycle = activeEp
+        ? hasChannelActionableWarningInCycle({
+            notifications: episodeNotifications,
+            channel: 'DASHBOARD',
+            episode: activeEp,
+            lastImprovementAt: journey.alertState.lastImprovementAt,
+            lastImprovementEscalationSeq: journey.alertState.lastImprovementEscalationSeq,
+          })
+        : false;
+      const telegramActionableDeliveredInCycle = activeEp
+        ? hasChannelActionableWarningInCycle({
+            notifications: episodeNotifications,
+            channel: 'TELEGRAM',
+            episode: activeEp,
+            lastImprovementAt: journey.alertState.lastImprovementAt,
+            lastImprovementEscalationSeq: journey.alertState.lastImprovementEscalationSeq,
+          })
+        : false;
+      const hasDeliveredActionableAlertInEpisode = journey.telegramChatId
+        ? dashboardActionableDeliveredInCycle || telegramActionableDeliveredInCycle
+        : dashboardActionableDeliveredInCycle;
+
       const earliestCriticalDeliveredAt = (channel: 'DASHBOARD' | 'TELEGRAM'): string | undefined =>
         episodeSent
           .filter(
@@ -409,6 +435,7 @@ export async function runMonitorTick(
           interchangeTargetIso: evaluation.etaA?.at ?? evaluation.scheduledArrivalA,
           ack,
           hasDeliveredAlertInEpisode,
+          hasDeliveredActionableAlertInEpisode,
           criticalDeliveredAt,
         });
 
@@ -440,12 +467,16 @@ export async function runMonitorTick(
             requiredTransferMinutes: journey.requiredTransferMinutes,
             evaluation,
             alertKind: decision.alertKind,
+            notifyLevel: decision.notifyLevel,
             reminderNumber: decision.reminderNumber,
           });
           intentText = journey.language === 'hinglish' ? msg.hinglish : msg.en;
+          const isWatchImprovement =
+            decision.alertKind === 'RECOVERY' && decision.notifyLevel === 'WATCH';
           const allowDashboardIntent =
             (decision.alertKind !== 'REMINDER' || Boolean(dashboardCriticalDeliveredAt)) &&
-            (decision.alertKind !== 'RECOVERY' || dashboardDeliveredAlert);
+            (!isWatchImprovement || dashboardActionableDeliveredInCycle) &&
+            (decision.alertKind !== 'RECOVERY' || isWatchImprovement || dashboardDeliveredAlert);
           if (allowDashboardIntent) {
             notificationIntent = {
               journeyId: journey.journeyId,
@@ -470,7 +501,8 @@ export async function runMonitorTick(
           const allowTelegramIntent =
             Boolean(journey.telegramChatId) &&
             (decision.alertKind !== 'REMINDER' || Boolean(telegramCriticalDeliveredAt)) &&
-            (decision.alertKind !== 'RECOVERY' || telegramDeliveredAlert);
+            (!isWatchImprovement || telegramActionableDeliveredInCycle) &&
+            (decision.alertKind !== 'RECOVERY' || isWatchImprovement || telegramDeliveredAlert);
           if (journey.telegramChatId && allowTelegramIntent) {
             const tgText = formatTelegramAlertText({
               trainANumber: journey.trainANumber,
@@ -479,6 +511,7 @@ export async function runMonitorTick(
               requiredTransferMinutes: journey.requiredTransferMinutes,
               evaluation,
               alertKind: decision.alertKind,
+              notifyLevel: decision.notifyLevel,
               language: journey.language,
               reminderNumber: decision.reminderNumber,
             });
@@ -507,6 +540,28 @@ export async function runMonitorTick(
           }
         }
 
+        const prevSrcAMs = journey.alertState.lastSourceUpdatedAtA
+          ? Date.parse(journey.alertState.lastSourceUpdatedAtA)
+          : Number.NaN;
+        const prevSrcBMs = journey.alertState.lastSourceUpdatedAtB
+          ? Date.parse(journey.alertState.lastSourceUpdatedAtB)
+          : Number.NaN;
+        const evalSrcAMs = evaluation.sourceUpdatedAtA
+          ? Date.parse(evaluation.sourceUpdatedAtA)
+          : Number.NaN;
+        const evalSrcBMs = evaluation.sourceUpdatedAtB
+          ? Date.parse(evaluation.sourceUpdatedAtB)
+          : Number.NaN;
+        const sourceRegressed =
+          (!Number.isNaN(prevSrcAMs) && !Number.isNaN(evalSrcAMs) && evalSrcAMs < prevSrcAMs) ||
+          (!Number.isNaN(prevSrcBMs) && !Number.isNaN(evalSrcBMs) && evalSrcBMs < prevSrcBMs);
+        const preserveLastRisk =
+          evaluation.level !== 'UNKNOWN' &&
+          Boolean(journey.lastRisk) &&
+          (decision.reason === 'CACHED_READ_NO_CLEARANCE' ||
+            decision.reason === 'CACHED_READ_NO_ESTIMATED_MISS' ||
+            (sourceRegressed && !decision.shouldNotify));
+
         const attemptEpochSeconds = Math.floor(Date.parse(attemptIso) / 1000);
         commitRes = await deps.repos.journeys.commitTickEvaluation({
           journeyId: journey.journeyId,
@@ -517,10 +572,12 @@ export async function runMonitorTick(
           updates: {
             alertState: {
               ...decision.nextState,
-              lastFreshKey: freshKey,
+              lastFreshKey: decision.isFreshUpdate
+                ? (decision.nextState.lastFreshKey ?? freshKey)
+                : journey.alertState.lastFreshKey,
             },
-            previousRisk: journey.lastRisk,
-            lastRisk: evaluation,
+            previousRisk: preserveLastRisk ? journey.previousRisk : journey.lastRisk,
+            lastRisk: preserveLastRisk && journey.lastRisk ? journey.lastRisk : evaluation,
             lastCheckedAt: attemptIso,
             lastProcessedTickId: tick.tickId,
             lastTickScheduledAt: tick.scheduledAt,
@@ -535,6 +592,7 @@ export async function runMonitorTick(
             tickScheduledAt: tick.scheduledAt,
             evaluation,
             decisionReason: decision.reason,
+            assessmentDisposition: preserveLastRisk ? 'REJECTED' : 'ACCEPTED',
             alertDecision: notificationIntents.length > 0 ? 'INTENT_TRIGGERED' : 'NONE',
             notificationIntentRequested: notificationIntents.length > 0,
             notificationIntentStatus: notificationIntents.length > 0 ? 'PERSISTED_CLAIMED' : 'NONE',

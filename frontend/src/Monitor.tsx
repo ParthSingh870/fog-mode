@@ -10,7 +10,7 @@ import { stationName } from './journey';
 import { monitorJourney, readRecords, type Check } from './monitoring';
 import { JourneyControls } from './JourneyControls';
 import { AlternativesPanel } from './AlternativesPanel';
-import { ActionWindow, IMMEDIATE_ADVICE } from './ActionWindow';
+import { ActionWindow, verdictPresentation } from './ActionWindow';
 
 const guidance: Record<RiskLevel, string> = {
   SAFE: 'Connection looks comfortable',
@@ -26,7 +26,7 @@ const clock = new Intl.DateTimeFormat('en-GB', {
   hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
 
-function Train({ name, number, date, point, age, event, updated, scheduled }: {
+function Train({ name, number, date, point, age, assessmentAge, event, updated, scheduled }: {
   updated?: string;
   scheduled?: string;
   name: string;
@@ -34,9 +34,14 @@ function Train({ name, number, date, point, age, event, updated, scheduled }: {
   date: string;
   point?: TimePoint;
   age?: number;
+  assessmentAge?: number;
   event: string;
 }) {
   const provenanceLabel = point ? point.provenance.charAt(0).toUpperCase() + point.provenance.slice(1) : undefined;
+  const showAssessmentAge =
+    assessmentAge !== undefined &&
+    age !== undefined &&
+    Math.abs(assessmentAge - age) >= 1 / 60;
   return (
     <div className="train-card">
       <div className="train-card-head">
@@ -58,35 +63,50 @@ function Train({ name, number, date, point, age, event, updated, scheduled }: {
       </div>
       <div className="train-meta-row tabular">
         <span>{updated ? 'Source update: ' + clock.format(Date.parse(updated)) : 'Source update: unavailable'}</span>
-        <span>Update age at check: {age === undefined ? 'unknown' : formatMinutesAndSeconds(age)}</span>
+        <span>
+          Update age at check: {age === undefined ? 'unknown' : formatMinutesAndSeconds(age)}
+          {showAssessmentAge ? ` (at assessment: ${formatMinutesAndSeconds(assessmentAge)})` : ''}
+        </span>
       </div>
     </div>
   );
 }
 
-export function Assessment({ journey: j, result, continuous = false, confirmed, backup }: {
+export function Assessment({ journey: j, result, continuous = false, confirmed, lastCheckedAt, backup }: {
   backup?: React.ReactNode;
   confirmed?: RiskLevel;
   continuous?: boolean;
+  lastCheckedAt?: string;
   journey: PublicJourneySummary;
   result: JourneyRiskResult;
 }) {
   const { evaluation: ev } = result;
-  const title = guidance[ev.level];
-  const { Icon } = RISK_META[ev.level];
+  const verdict = verdictPresentation(ev, j.requiredTransferMinutes);
+  const title = verdict.headline ?? guidance[ev.level];
+  const { Icon } = RISK_META[verdict.tone];
   const departed = ev.transferState === 'CONNECTING_DEPARTED';
+  const rawExplanation = result.explanation.en.replace(/^\[(LIVE|SIMULATED|RECORDED)\]\s*/, '');
+  const arrived = ev.transferState === 'ARRIVED_PROGRESS_UNKNOWN';
+  const remaining = ev.timeUntilDepartureMinutes;
+  const hasContradictoryExplanation =
+    arrived && !ev.stale && ev.level !== 'UNKNOWN' && /comfortable|\bYou have\s/i.test(rawExplanation);
+  const originalGap = ev.connectionGapMinutes ?? ev.availableMinutes;
   const explanation = departed && ev.level !== 'MISSED'
     ? 'Departure was observed. Train times alone cannot tell us whether you boarded.'
     : ev.dataLabel === 'SIMULATED' && ev.reasons.some(r => r === 'MISSING_ARRIVAL_A' || r === 'MISSING_DEPARTURE_B')
       ? continuous
         ? 'Waiting for both simulated trains. Check that the simulation worker is running.'
         : 'No complete simulation for these details. Use Reset demo in Setup to restore the example.'
-      : result.explanation.en.replace(/^\[(LIVE|SIMULATED|RECORDED)\]\s*/, '');
-  const immediateAction = ev.stale ? IMMEDIATE_ADVICE.UNKNOWN : IMMEDIATE_ADVICE[ev.level];
+      : hasContradictoryExplanation
+        ? remaining !== undefined && Number.isFinite(remaining) && remaining > 0
+          ? `${formatMinutesAndSeconds(remaining)} until expected departure. Your transfer progress is unknown.`
+          : 'Your transfer progress is unknown. Check the official station board or ask station staff.'
+        : rawExplanation;
+  const immediateAction = verdict.advice;
 
   return <>
     {/* 1. Current connection risk & 2. Recommended immediate action */}
-    <section className={'panel verdict ' + ev.level} role="status">
+    <section className={'panel verdict ' + verdict.tone} role="status">
       <div className="verdict-top">
         <div className="flex flex-wrap items-center gap-2">
           <RiskBadge level={ev.level} size="lg" />
@@ -94,6 +114,9 @@ export function Assessment({ journey: j, result, continuous = false, confirmed, 
         </div>
         <span className="small tabular">
           Evaluated {clock.format(Date.parse(ev.evaluatedAt))} IST
+          {ev.projectedAt && Date.parse(ev.projectedAt) !== Date.parse(ev.evaluatedAt)
+            ? ` · Projected ${clock.format(Date.parse(ev.projectedAt))} IST`
+            : ''}
         </span>
       </div>
 
@@ -108,7 +131,21 @@ export function Assessment({ journey: j, result, continuous = false, confirmed, 
         </h1>
       </div>
 
+      {verdict.qualifySafe && remaining !== undefined && Number.isFinite(remaining) && remaining > 0 && (
+        <p className="mt-2 mb-0 text-sm font-bold tabular">
+          {formatMinutesAndSeconds(remaining)} until expected departure.
+        </p>
+      )}
+
       <p className="verdict-explain">{explanation}</p>
+
+      {verdict.qualifySafe && (
+        <p className="mt-2 mb-0 text-sm font-semibold">
+          Evaluated risk is SAFE based on the original transfer gap
+          {originalGap !== undefined && Number.isFinite(originalGap) ? ` (${formatMinutesAndSeconds(originalGap)})` : ''}.{' '}
+          Guidance reflects unknown transfer progress and remaining departure time.
+        </p>
+      )}
 
       {ev.level === 'MISSED' && (
         <p className="mt-2 mb-0 text-sm font-semibold">
@@ -131,15 +168,20 @@ export function Assessment({ journey: j, result, continuous = false, confirmed, 
       </div>
 
       {continuous && (
-        <div className="verdict-policy">
-          <span>
+        <details className="verdict-details">
+          <summary>
             Evaluated risk: {ev.level.replace('_', ' ')} ·{' '}
             <strong>Confirmed alert level: {confirmed?.replace('_', ' ') ?? 'Unavailable for this check'}</strong>
-          </span>
-          <span className="verdict-policy-note">
+          </summary>
+          <p className="verdict-policy-note">
             Confirmed alert policy can differ from evaluated risk while fresh updates are being verified.
-          </span>
-        </div>
+          </p>
+          {lastCheckedAt && Date.parse(lastCheckedAt) !== Date.parse(ev.evaluatedAt) && (
+            <p className="verdict-policy-note tabular">
+              Last check attempt: {clock.format(Date.parse(lastCheckedAt))} IST (does not indicate newer railway evidence).
+            </p>
+          )}
+        </details>
       )}
     </section>
 
@@ -161,6 +203,7 @@ export function Assessment({ journey: j, result, continuous = false, confirmed, 
           point={ev.etaA}
           event="Arrival"
           age={ev.ageMinutesA}
+          assessmentAge={ev.assessmentAgeMinutesA}
           updated={ev.sourceUpdatedAtA}
           scheduled={ev.scheduledArrivalA}
         />
@@ -178,6 +221,7 @@ export function Assessment({ journey: j, result, continuous = false, confirmed, 
           point={ev.etdB}
           event="Departure"
           age={ev.ageMinutesB}
+          assessmentAge={ev.assessmentAgeMinutesB}
           updated={ev.sourceUpdatedAtB}
           scheduled={ev.scheduledDepartureB}
         />
@@ -199,6 +243,9 @@ const reasons: Record<string, string> = {
   AWAITING_RECOVERY_CONFIRMATION: 'The transfer looks easier. Another fresh update is needed to confirm recovery.',
   CACHED_READ_NO_RECOVERY: 'A repeated reading cannot confirm recovery.',
   CONFIRMED_RECOVERY_TO_SAFE: 'Recovery confirmed',
+  CONFIRMED_RECOVERY_TO_SAFE_NO_PRIOR_CHANNEL_ALERT: 'Recovery confirmed. No prior alert was sent.',
+  CONFIRMED_IMPROVEMENT_TO_WATCH: 'Improved to WATCH. Transfer is still tight.',
+  CONFIRMED_IMPROVEMENT_TO_WATCH_NO_ELIGIBLE_WARNING: 'Improved to WATCH. No recovery notice needed.',
   CRITICAL_REMINDER_SUPPRESSED_BY_ACK: 'Reminder withheld after acknowledgment',
 };
 
@@ -215,7 +262,11 @@ export function RiskHistory({ check, mode }: { check: Check; mode: PublicJourney
       </div>
       <p className="small mt-1 mb-0">Oldest first · An alert decision is not proof of delivery.</p>
       {check.transitionsError && <p className="error" role="alert">History unavailable. {check.transitionsError}</p>}
-      {rows?.length === 0 && <p className="mt-3 text-sm text-slate-600">Waiting for the first monitoring check.</p>}
+      {rows?.length === 0 && <p className="mt-3 text-sm text-slate-600">
+        {check.transitions?.historyHasMore
+          ? 'This history page has no entries. Additional records may be available.'
+          : 'Waiting for the first monitoring check.'}
+      </p>}
       <ol>
         {rows?.map((row, i) => (
           <li key={row.evaluatedAt + i}>
@@ -259,6 +310,7 @@ export function Monitor({ journey, api, continuous, alternatives, closed, setClo
   const [busy, setBusy] = useState(false);
   const [hidden, setHidden] = useState(() => typeof document !== 'undefined' && document.hidden);
   const newest = useRef(-Infinity);
+  const newestProjection = useRef(-Infinity);
   const last = useRef<string | undefined>(undefined);
 
   useEffect(() => {
@@ -274,12 +326,13 @@ export function Monitor({ journey, api, continuous, alternatives, closed, setClo
     if (closed || busy || (continuous && hidden)) return;
     return monitorJourney(api, journey, continuous, snapshot => {
       newest.current = snapshot.latestEvaluation ?? newest.current;
+      newestProjection.current = snapshot.latestProjection ?? newestProjection.current;
       if (snapshot.result) last.current = snapshot.result.evaluation.evaluatedAt;
       setCheck(snapshot);
       if (snapshot.terminal) {
         setClosed(snapshot.terminal);
       }
-    }, undefined, newest.current);
+    }, undefined, newest.current, newestProjection.current);
   }, [api, journey, continuous, refresh, hidden, busy, closed, setClosed]);
 
   // A stop can land between polls. Read the final records once, never restart risk polling.
@@ -377,7 +430,14 @@ export function Monitor({ journey, api, continuous, alternatives, closed, setClo
       ) : !check ? (
         <p role="status" className="panel font-semibold text-slate-700">Checking both trains…</p>
       ) : check.result && (!continuous || check.stalled === false || check.result.evaluation.level !== 'SAFE') ? (
-        <Assessment journey={journey} result={check.result} continuous={continuous} confirmed={check.confirmed} backup={backup} />
+        <Assessment
+          journey={journey}
+          result={check.result}
+          continuous={continuous}
+          confirmed={check.confirmed}
+          lastCheckedAt={check.summary?.journey.lastCheckedAt}
+          backup={backup}
+        />
       ) : (
         <div className="panel space-y-3">
           <h1>Check unavailable</h1>

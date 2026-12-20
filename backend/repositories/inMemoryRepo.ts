@@ -26,6 +26,7 @@ import {
   type ProofRequestCategory,
   type RiskEvaluation,
   type RiskHistoryEntry,
+  type RiskHistoryPage,
   type RiskLevel,
   type RiskRepo,
   type SnapshotRepo,
@@ -42,6 +43,7 @@ import {
   type WatchdogState,
 } from '../../shared/types';
 import { PollerLeaseLostError, toUtcIso } from './timeUtils';
+import { decodeRiskCursor, encodeRiskCursor, isRejectedHistoryEntry } from './riskHistoryFilter';
 import { resolveCampaignReopenCounters } from '../services/proofCampaign';
 
 function clone<T>(value: T): T {
@@ -590,6 +592,63 @@ export class InMemoryRiskRepo implements RiskRepo {
       .filter((item) => item.ttl > nowEpochSeconds)
       .map((item) => clone(item.entry));
     return list.slice(-limit);
+  }
+
+  async listAcceptedByJourneyPage(
+    journeyId: string,
+    options: {
+      limit: number;
+      nowEpochSeconds?: number;
+      cursor?: string;
+      maxRawPages?: number;
+      pageSize?: number;
+    }
+  ): Promise<RiskHistoryPage> {
+    const limit = Math.max(1, options.limit);
+    const nowEpochSeconds = options.nowEpochSeconds ?? Math.floor(Date.now() / 1000);
+    const maxRawPages = Math.max(1, options.maxRawPages ?? 10);
+    const pageSize = Math.max(1, options.pageSize ?? 100);
+    const maxRawItems = maxRawPages * pageSize;
+    const cursorSk = decodeRiskCursor(options.cursor);
+
+    const all = this.store.get(journeyId) ?? [];
+    const collected: RiskHistoryEntry[] = [];
+    let scannedCount = 0;
+    let hasMore = false;
+    let nextCursor: string | undefined;
+
+    for (let idx = all.length - 1; idx >= 0; idx -= 1) {
+      const item = all[idx]!;
+      if (cursorSk && item.sk >= cursorSk) {
+        continue;
+      }
+      scannedCount += 1;
+      if (item.ttl > nowEpochSeconds && !isRejectedHistoryEntry(item.entry)) {
+        collected.push(clone(item.entry));
+        if (collected.length >= limit) {
+          hasMore = idx > 0;
+          if (hasMore) {
+            nextCursor = encodeRiskCursor(item.sk);
+          }
+          break;
+        }
+      }
+      if (scannedCount >= maxRawItems) {
+        hasMore = idx > 0;
+        if (hasMore) {
+          nextCursor = encodeRiskCursor(item.sk);
+        }
+        break;
+      }
+    }
+
+    collected.reverse();
+    return {
+      items: collected,
+      ...(nextCursor ? { nextCursor } : {}),
+      scannedCount,
+      truncated: hasMore,
+    };
   }
 }
 

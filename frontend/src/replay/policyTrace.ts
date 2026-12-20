@@ -36,6 +36,8 @@ export function policyTrace(frames: AssessmentFrame[], options: Options = {}) {
     if (status !== 'ACTIVE') break;
     const sent = options.receipt !== 'none' && previousState.episodeActive
       ? events.filter(e => e.episode === previousState.episodeId) : [];
+    const lastWatchImp = sent.filter(e => e.kind === 'RECOVERY' && e.level === 'WATCH').at(-1);
+    const sentInCycle = lastWatchImp ? sent.slice(sent.lastIndexOf(lastWatchImp) + 1) : sent;
     const ack = passengerAck ?? (options.ack && Date.parse(options.ack.ackedAt) <= now ? options.ack : null);
     const decision = decide({
       previousState, evaluation, now: at, journeyCreatedAt: frames[0]!.at, journeyStatus: status,
@@ -43,6 +45,8 @@ export function policyTrace(frames: AssessmentFrame[], options: Options = {}) {
       scheduledArrivalA: evaluation.scheduledArrivalA, scheduledDepartureB: evaluation.scheduledDepartureB,
       expectedDepartureB: evaluation.etdB?.at, interchangeTargetIso: evaluation.etaA?.at ?? evaluation.scheduledArrivalA,
       ack, hasDeliveredAlertInEpisode: sent.some(e => e.kind !== 'UNKNOWN_NOTICE'),
+      hasDeliveredActionableAlertInEpisode: sentInCycle.some(e =>
+        (e.kind === 'ESCALATION' || e.kind === 'REMINDER') && (e.level === 'CRITICAL' || e.level === 'AT_RISK')),
       criticalDeliveredAt: sent.find(e => e.kind === 'ESCALATION' && e.level === 'CRITICAL')?.at,
     });
     previousState = decision.nextState;

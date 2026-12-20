@@ -116,8 +116,8 @@ test('fictional recorded-mode adapter keeps unknown freshness and cannot publish
 test('original benchmark remains independent; needless warnings require ten minutes spare', () => {
   const r = backtest(cases());
   assert.deepEqual([r.scenarios, r.evaluated, r.excluded, r.framesPerMethod], [8, 35, 5, 120]);
-  assert.deepEqual(r.metrics.map(m => m.missed), [4, 3, 2]);
-  assert.deepEqual(r.policy.metrics.map(m => [m.total, m.missed]), [[29,4],[35,3],[39,2],[50,4]]);
+  assert.deepEqual(r.metrics.map(m => m.missed), [4, 3, 1, 2]);
+  assert.deepEqual(r.policy.metrics.map(m => [m.total, m.missed]), [[29,4],[35,3],[42,1],[39,2],[50,4]]);
   const twin = cases().find(c => c.scenario.id === 'twin-on-time')!;
   // Held-out 16:56 to 17:33 gives 37 minutes: exactly 10 spare versus 9.
   const result = backtest([twin], [27, 28].map(requiredTransferMinutes =>

@@ -41,6 +41,7 @@ export function readMode(value: string | undefined): DataLabel {
 
 const invalid = 'The journey service returned incomplete or inconsistent data. Please try again.';
 const levels = ['UNKNOWN', 'SAFE', 'WATCH', 'AT_RISK', 'CRITICAL', 'MISSED'];
+const alertKinds = ['ESCALATION', 'REMINDER', 'RECOVERY', 'UNKNOWN_NOTICE', 'MISSED_ESTIMATED', 'MISSED_CONFIRMED', 'ESTIMATED_MISSED_CLEARED'];
 const validKey = (key: unknown) => typeof key === 'string' && !!key.trim() && key.length <= 160;
 const validStatus = (value: unknown) => typeof value === 'string' && Object.hasOwn(lifecycle, value);
 
@@ -68,10 +69,13 @@ function verifyRisk(result: JourneyRiskResult, journey: PublicJourneySummary) {
       (ev.transferState !== undefined && !['BEFORE_ARRIVAL', 'ARRIVED_PROGRESS_UNKNOWN',
         'TRANSFER_CONFIRMED', 'CONNECTING_DEPARTED'].includes(ev.transferState)) ||
       (ev.ageMinutesA ?? 0) < 0 || (ev.ageMinutesB ?? 0) < 0 ||
-      [ev.sourceUpdatedAtA, ev.sourceUpdatedAtB, ev.scheduledArrivalA, ev.scheduledDepartureB]
+      (ev.assessmentAgeMinutesA ?? 0) < 0 || (ev.assessmentAgeMinutesB ?? 0) < 0 ||
+      [ev.sourceUpdatedAtA, ev.sourceUpdatedAtB, ev.scheduledArrivalA, ev.scheduledDepartureB, ev.projectedAt]
         .some(value => value !== undefined && !timestamp(value)) ||
+      (ev.projectedAt !== undefined && Date.parse(ev.projectedAt) < Date.parse(ev.evaluatedAt)) ||
       (ev.totalBufferMinutes ?? 0) < 0 ||
-      [ev.ageMinutesA, ev.ageMinutesB, ev.availableMinutes, ev.connectionGapMinutes, ev.marginMinutes, ev.timeUntilDepartureMinutes,
+      [ev.ageMinutesA, ev.ageMinutesB, ev.assessmentAgeMinutesA, ev.assessmentAgeMinutesB,
+        ev.availableMinutes, ev.connectionGapMinutes, ev.marginMinutes, ev.timeUntilDepartureMinutes,
         ev.totalBufferMinutes, ev.pessimisticMarginMinutes]
         .some(value => value !== undefined && !Number.isFinite(value))) {
     throw new ApiError(invalid);
@@ -209,6 +213,7 @@ export function journeyApi(base: string, timeout = 10_000) {
           current.interchangeStation !== j.interchangeStation || typeof current.telegramLinked !== 'boolean' ||
           current.trainANumber !== j.trainANumber || current.trainBNumber !== j.trainBNumber ||
           current.trainADate !== j.trainADate || current.trainBDate !== j.trainBDate ||
+          (current.lastCheckedAt !== undefined && !timestamp(current.lastCheckedAt)) ||
           !validStatus(current.status) || detail.lifecycle?.status !== current.status ||
           !levels.includes(detail.lifecycle.confirmedLevel) ||
           [detail.trainASummary, detail.trainBSummary].some((train, i) =>
@@ -224,6 +229,8 @@ export function journeyApi(base: string, timeout = 10_000) {
         '/journeys/' + encodeURIComponent(j.journeyId) + '/history?limit=100', signal);
       if (page?.journeyId !== j.journeyId || page.dataMode !== j.dataMode ||
           !validStatus(page.status) || !Array.isArray(page.history) ||
+          (page.historyHasMore !== undefined && typeof page.historyHasMore !== 'boolean') ||
+          (page.historyNextCursor !== undefined && (typeof page.historyNextCursor !== 'string' || !page.historyNextCursor.trim())) ||
           page.history.some(row => !row || !timestamp(row.evaluatedAt) || row.dataLabel !== j.dataMode ||
             !levels.includes(row.level) || typeof row.stale !== 'boolean' || (row.stale && row.level === 'SAFE') ||
             typeof row.decisionReason !== 'string' ||
@@ -241,10 +248,12 @@ export function journeyApi(base: string, timeout = 10_000) {
           !Array.isArray(page.dashboardNotifications) ||
           page.notifications.some(n => !n || !levels.includes(n.level) || !timestamp(n.createdAt) ||
             (n.notificationKey !== undefined && !validKey(n.notificationKey)) ||
+            (n.alertKind !== undefined && !alertKinds.includes(n.alertKind)) ||
             !['DASHBOARD','TELEGRAM'].includes(n.channel) ||
             !['SENT','ACKED','CLAIMED','PENDING','FAILED','SUPPRESSED','PERMANENT_FAILED'].includes(n.status)) ||
           page.dashboardNotifications.some(n => !n || n.journeyId !== j.journeyId || n.channel !== 'DASHBOARD' ||
             !validKey(n.notificationKey) || typeof n.messageText !== 'string' ||
+            (n.alertKind !== undefined && !alertKinds.includes(n.alertKind)) ||
             /Bearer\s|\?start=|\?token=/i.test(n.messageText) ||
             !levels.includes(n.level) || !timestamp(n.availableAt)) ||
           (page.ack && (page.ack.journeyId !== j.journeyId || !levels.includes(page.ack.ackedLevel) || !timestamp(page.ack.ackedAt))) ||

@@ -46,9 +46,9 @@ flowchart TD
 
 ## 4. EventBridge Scheduler Responsibility
 
-- Configured in [`template.yaml`](../template.yaml) as `FogMonitorSchedule` (`fog-monitor-1m`, `rate(1 minute)`, `FlexibleTimeWindow.Mode: OFF`) assuming `FogMonitorSchedulerRole` (`sqs:SendMessage` scoped solely to `FogMonitorQueue.Arn`).
+- Configured in [`template.yaml`](../template.yaml) as `FogMonitorSchedule` (`fog-monitor-1m`, `rate(1 minute)`, `FlexibleTimeWindow.Mode: OFF`, declaring `State: ENABLED` for deployed cloud SAM stacks) assuming `FogMonitorSchedulerRole` (`sqs:SendMessage` scoped solely to `FogMonitorQueue.Arn`).
 - Emits `{"type":"MONITOR_TICK","tickId":"<aws.scheduler.execution-id>","scheduledAt":"<aws.scheduler.scheduled-time>"}`.
-- Outside active verification/proof windows, `fog-monitor-1m` stays `DISABLED` (`npm run scheduler:pause`).
+- Outside active local live-proof windows on LocalStack, the persistent local schedule `fog-monitor-1m` is kept **`DISABLED`** (`npm run scheduler:pause`), while `npm run aws:proof` creates and deletes its own isolated `fog-monitor-proof-schedule-<id>`.
 
 ---
 
@@ -141,7 +141,8 @@ Important execution distinction:
 - LocalStack Community runs EventBridge Scheduler and SQS locally, but local Node scripts host the polling worker (`sqsWorker.ts` / `pollSqsOnce`) rather than AWS cloud Lambda service triggers.
 - DynamoDB Local `-sharedDb` / credential namespaces isolate host scripts vs SAM containers (`DYNAMODB_LOCAL_ACCESS_KEY_ID`).
 - LocalStack Scheduler timing (`rate(1 minute)`) depends on container clock/scheduler polling cadence (`~1–75 seconds`) rather than AWS production SLA jitter.
-- IAM policies declared in `template.yaml` are validated structurally (`template.test.ts` + `sam validate --lint`), not enforced dynamically by LocalStack Community IAM simulators.
+- IAM policies declared in `template.yaml` (scoped to `FogModeTable`, `GSI1`, and `FogMonitorQueue.Arn` with no wildcard `*` resources) are validated structurally (`backend/infrastructure/template.test.ts` + `sam validate --lint`), not enforced dynamically by LocalStack Community IAM simulators.
+- Protected endpoints (`GET /journeys/:id/alternatives`, `POST /acknowledge`, `POST /stop`, `GET /notifications`, `POST /telegram/link`) enforce header-only `Authorization: Bearer <token>` or `X-Journey-Token: <token>` against SHA-256 `tokenHash`, while `GET /journeys/:id`, `/risk`, and `/history` return allowlisted public summaries/evaluations without exposing tokens, `telegramChatId`, claim/lease tokens, or notification message text.
 
 ---
 

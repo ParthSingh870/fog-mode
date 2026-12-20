@@ -354,4 +354,415 @@ describe('shared/engine messages', () => {
     expect(derivedText).toContain('Estimated Arrival (12367): 00:00 IST (derived)');
     expect(derivedText).toContain('Scheduled Departure (20801): 00:45 IST (no live tracking)');
   });
+
+  it('B7.1: formats B_DEPARTED_OUTCOME_UNKNOWN truthfully without stale/incomplete wording and keeps short post-arrival explanation neutral', () => {
+    const depUnknownEval: RiskEvaluation = {
+      level: 'UNKNOWN',
+      stale: false,
+      reasons: ['B_DEPARTED_OUTCOME_UNKNOWN'],
+      dataLabel: 'LIVE',
+      etaA: { at: '2026-12-17T10:00:00+05:30', provenance: 'observed' },
+      etdB: { at: '2026-12-17T12:00:00+05:30', provenance: 'observed' },
+      availableMinutes: 120,
+      sourceUpdatedAtA: '2026-12-17T12:00:00+05:30',
+      sourceUpdatedAtB: '2026-12-17T12:00:00+05:30',
+      ageMinutesA: 0,
+      ageMinutesB: 0,
+      evaluatedAt: '2026-12-17T12:00:00+05:30',
+    };
+
+    const policyText = buildPolicyNotificationText({
+      evaluation: depUnknownEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'UNKNOWN_NOTICE',
+    });
+
+    for (const bad of ['incomplete', 'stale', 'adhura', 'purana', 'safe', 'missed', 'caught', 'successfully boarded']) {
+      expect(policyText.en.toLowerCase()).not.toContain(bad);
+      expect(policyText.hinglish.toLowerCase()).not.toContain(bad);
+    }
+    expect(policyText.en).toContain('20801 departed PNBE at 12:00 IST after 12367 arrived at 10:00 IST');
+    expect(policyText.en).toContain('Whether you boarded cannot be verified');
+    expect(policyText.en).toContain('check alternative trains');
+    expect(policyText.hinglish).toContain('12:00 IST');
+    expect(policyText.hinglish).toContain('10:00 IST');
+    expect(policyText.hinglish).toContain('alternative trains');
+
+    const tgEn = formatTelegramAlertText({
+      evaluation: depUnknownEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'UNKNOWN_NOTICE',
+      language: 'en',
+    });
+    const tgHi = formatTelegramAlertText({
+      evaluation: depUnknownEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'UNKNOWN_NOTICE',
+      language: 'hinglish',
+    });
+    expect(tgEn).toContain('Whether you boarded cannot be verified');
+    expect(tgEn.toLowerCase()).not.toContain('stale');
+    expect(tgEn.toLowerCase()).not.toContain('incomplete');
+    expect(tgHi).toContain('alternative trains');
+    expect(tgHi.toLowerCase()).not.toContain('adhura');
+    expect(tgHi.toLowerCase()).not.toContain('purana');
+
+    // Short post-arrival explanation when gap level is SAFE stays neutral without saying "comfortable" or "safe"
+    const shortPostArrival = buildExplanation({
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      evaluation: {
+        level: 'SAFE',
+        stale: false,
+        reasons: ['TRANSFER_PROGRESS_UNKNOWN', 'SAFE_MARGIN'],
+        dataLabel: 'LIVE',
+        etaA: { at: '2026-12-17T10:00:00+05:30', provenance: 'observed' },
+        etdB: { at: '2026-12-17T12:00:00+05:30', provenance: 'predicted' },
+        connectionGapMinutes: 120,
+        elapsedSinceArrivalMinutes: 118,
+        timeUntilDepartureMinutes: 2,
+        transferState: 'ARRIVED_PROGRESS_UNKNOWN',
+        availableMinutes: 120,
+        evaluatedAt: '2026-12-17T11:58:00+05:30',
+      },
+    });
+    expect(shortPostArrival.en).toContain('Only 2 min remain');
+    expect(shortPostArrival.en).toContain('check your platform and proceed promptly');
+    expect(shortPostArrival.en.toLowerCase()).not.toContain('comfortable');
+    expect(shortPostArrival.en.toLowerCase()).not.toContain('safe');
+
+    // B7.1A: post-arrival RECOVERY notification with 2m remaining never says "SAFE zone" or "comfortable"
+    const postArrivalRecoveryShort = buildPolicyNotificationText({
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'RECOVERY',
+      evaluation: {
+        level: 'SAFE',
+        stale: false,
+        reasons: ['TRANSFER_PROGRESS_UNKNOWN', 'SAFE_MARGIN'],
+        dataLabel: 'LIVE',
+        etaA: { at: '2026-12-17T10:00:00+05:30', provenance: 'observed' },
+        etdB: { at: '2026-12-17T12:00:00+05:30', provenance: 'predicted' },
+        connectionGapMinutes: 120,
+        elapsedSinceArrivalMinutes: 118,
+        timeUntilDepartureMinutes: 2,
+        transferState: 'ARRIVED_PROGRESS_UNKNOWN',
+        availableMinutes: 120,
+        evaluatedAt: '2026-12-17T11:58:00+05:30',
+      },
+    });
+    expect(postArrivalRecoveryShort.en).toContain('only 2 min remain before departure');
+    expect(postArrivalRecoveryShort.en).toContain('transfer progress is unconfirmed');
+    expect(postArrivalRecoveryShort.en.toLowerCase()).not.toContain('safe');
+    expect(postArrivalRecoveryShort.en.toLowerCase()).not.toContain('comfortable');
+    expect(postArrivalRecoveryShort.hinglish).toContain('sirf 2 min bache hain');
+    expect(postArrivalRecoveryShort.hinglish.toLowerCase()).not.toContain('safe');
+
+    // B7.1A: B_DEPARTED_OUTCOME_UNKNOWN with predicted/derived Train A arrival never describes it as observed fact
+    const predDepOutcomeEval: RiskEvaluation = {
+      ...depUnknownEval,
+      etaA: { at: '2026-12-17T11:50:00+05:30', provenance: 'predicted' },
+      etdB: { at: '2026-12-17T12:00:00+05:30', provenance: 'observed' },
+      availableMinutes: 10,
+    };
+    for (const rendered of [
+      buildExplanation({
+        evaluation: predDepOutcomeEval,
+        trainANumber: '12367',
+        trainBNumber: '20801',
+        interchangeStation: 'PNBE',
+        requiredTransferMinutes: 15,
+      }),
+      buildPolicyNotificationText({
+        evaluation: predDepOutcomeEval,
+        trainANumber: '12367',
+        trainBNumber: '20801',
+        interchangeStation: 'PNBE',
+        requiredTransferMinutes: 15,
+        alertKind: 'UNKNOWN_NOTICE',
+      }),
+    ]) {
+      expect(rendered.en).toContain('not yet observed');
+      expect(rendered.en.toLowerCase()).not.toContain('arrived');
+      expect(rendered.en.toLowerCase()).not.toContain('safe');
+      expect(rendered.hinglish).toContain('observe nahi hua hai');
+      expect(rendered.hinglish.toLowerCase()).not.toContain('pahunchi thi');
+    }
+
+    // B7.1B boundary 1: observed equal arrival and departure timestamps (same-day and midnight UTC/IST instant equality)
+    for (const [etaIso, etdIso, hmLabel] of [
+      ['2026-12-17T12:00:00+05:30', '2026-12-17T12:00:00+05:30', '12:00 IST'],
+      ['2026-12-17T18:30:00Z', '2026-12-18T00:00:00+05:30', '00:00 IST'],
+    ] as const) {
+      const equalObservedEval: RiskEvaluation = {
+        ...depUnknownEval,
+        etaA: { at: etaIso, provenance: 'observed' },
+        etdB: { at: etdIso, provenance: 'observed' },
+        availableMinutes: 0,
+      };
+      for (const rendered of [
+        buildExplanation({
+          evaluation: equalObservedEval,
+          trainANumber: '12367',
+          trainBNumber: '20801',
+          interchangeStation: 'PNBE',
+          requiredTransferMinutes: 15,
+        }),
+        buildPolicyNotificationText({
+          evaluation: equalObservedEval,
+          trainANumber: '12367',
+          trainBNumber: '20801',
+          interchangeStation: 'PNBE',
+          requiredTransferMinutes: 15,
+          alertKind: 'UNKNOWN_NOTICE',
+        }),
+      ]) {
+        expect(rendered.en).toContain('Both trains');
+        expect(rendered.en).toContain(hmLabel);
+        expect(rendered.en).toContain('Train timings alone cannot confirm whether you boarded');
+        expect(rendered.en.toLowerCase()).not.toContain('after ');
+        expect(rendered.hinglish).toContain('ek hi samay');
+        expect(rendered.hinglish).toContain(hmLabel);
+      }
+
+      const tgEqualEn = formatTelegramAlertText({
+        evaluation: equalObservedEval,
+        trainANumber: '12367',
+        trainBNumber: '20801',
+        interchangeStation: 'PNBE',
+        requiredTransferMinutes: 15,
+        alertKind: 'UNKNOWN_NOTICE',
+        language: 'en',
+      });
+      expect(tgEqualEn).toContain('Both trains');
+      expect(tgEqualEn.toLowerCase()).not.toContain('after 12367 arrived');
+    }
+
+    // Equal timestamps when Train A is predicted still reports predicted as not yet observed
+    const equalPredEval: RiskEvaluation = {
+      ...depUnknownEval,
+      etaA: { at: '2026-12-17T12:00:00+05:30', provenance: 'predicted' },
+      etdB: { at: '2026-12-17T12:00:00+05:30', provenance: 'observed' },
+      availableMinutes: 0,
+    };
+    const equalPredMsg = buildPolicyNotificationText({
+      evaluation: equalPredEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'UNKNOWN_NOTICE',
+    });
+    expect(equalPredMsg.en).toContain('not yet observed');
+    expect(equalPredMsg.en).not.toContain('Both trains');
+
+    // Midnight crossing with distinct observed timestamps still uses "after ... arrived"
+    const midnightDiffEval: RiskEvaluation = {
+      ...depUnknownEval,
+      etaA: { at: '2026-12-17T23:50:00+05:30', provenance: 'observed' },
+      etdB: { at: '2026-12-18T00:10:00+05:30', provenance: 'observed' },
+      availableMinutes: 20,
+    };
+    const midnightDiffMsg = buildPolicyNotificationText({
+      evaluation: midnightDiffEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'UNKNOWN_NOTICE',
+    });
+    expect(midnightDiffMsg.en).toContain('20801 departed PNBE at 00:10 IST after 12367 arrived at 23:50 IST');
+
+    // B7.1B boundary 2: timeUntilDepartureMinutes === 0 says departure is due now & unconfirmed (not "has passed"), while < 0 preserves overdue wording
+    const dueNowEval: RiskEvaluation = {
+      level: 'SAFE',
+      stale: false,
+      reasons: ['TRANSFER_PROGRESS_UNKNOWN', 'SAFE_MARGIN'],
+      dataLabel: 'LIVE',
+      etaA: { at: '2026-12-17T10:00:00+05:30', provenance: 'observed' },
+      etdB: { at: '2026-12-17T12:00:00+05:30', provenance: 'predicted' },
+      connectionGapMinutes: 120,
+      elapsedSinceArrivalMinutes: 120,
+      timeUntilDepartureMinutes: 0,
+      transferState: 'ARRIVED_PROGRESS_UNKNOWN',
+      availableMinutes: 120,
+      evaluatedAt: '2026-12-17T12:00:00+05:30',
+    };
+    const dueNowExpl = buildExplanation({
+      evaluation: dueNowEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+    });
+    const dueNowRec = buildPolicyNotificationText({
+      evaluation: dueNowEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'RECOVERY',
+    });
+    for (const rendered of [dueNowExpl, dueNowRec]) {
+      expect(rendered.en).toContain('due now');
+      expect(rendered.en).toContain('unconfirmed');
+      expect(rendered.en.toLowerCase()).not.toContain('has passed');
+      expect(rendered.hinglish).toContain('due hai');
+      expect(rendered.hinglish.toLowerCase()).not.toContain('beet chuka');
+    }
+    const dueNowTgEn = formatTelegramAlertText({
+      evaluation: dueNowEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'RECOVERY',
+      language: 'en',
+    });
+    expect(dueNowTgEn).toContain('Departure due now (unconfirmed)');
+    expect(dueNowTgEn.toLowerCase()).not.toContain('has passed');
+
+    const overdueEval: RiskEvaluation = {
+      ...dueNowEval,
+      level: 'CRITICAL',
+      timeUntilDepartureMinutes: -2,
+      elapsedSinceArrivalMinutes: 122,
+      evaluatedAt: '2026-12-17T12:02:00+05:30',
+    };
+    const overdueExpl = buildExplanation({
+      evaluation: overdueEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+    });
+    const overdueRec = buildPolicyNotificationText({
+      evaluation: overdueEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'RECOVERY',
+    });
+    expect(overdueExpl.en).toContain('has passed without observed departure confirmation');
+    expect(overdueExpl.hinglish).toContain('beet chuka hai');
+    expect(overdueRec.en).toContain('has passed without observed departure confirmation');
+    expect(overdueRec.hinglish).toContain('beet chuka hai');
+
+    // B7.2: pre-arrival & post-arrival WATCH improvement messages (English, Hinglish, Telegram)
+    const preArrivalImpEval: RiskEvaluation = {
+      level: 'WATCH',
+      stale: false,
+      reasons: ['WATCH_BUFFER_TIGHT'],
+      dataLabel: 'LIVE',
+      transferState: 'BEFORE_ARRIVAL',
+      etaA: { at: '2026-12-17T10:20:00+05:30', provenance: 'predicted' },
+      etdB: { at: '2026-12-17T10:50:00+05:30', provenance: 'predicted' },
+      availableMinutes: 30,
+      evaluatedAt: '2026-12-17T10:00:00+05:30',
+    };
+    const preImpMsg = buildPolicyNotificationText({
+      evaluation: preArrivalImpEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'RECOVERY',
+      notifyLevel: 'WATCH',
+    });
+    expect(preImpMsg.en).toContain('has improved since the earlier warning. The transfer is still tight. Continue monitoring both trains and check platform updates.');
+    expect(preImpMsg.hinglish).toContain('pehle se behtar hua hai. Transfer abhi bhi tight hai.');
+    for (const forbidden of ['guaranteed', 'successful transfer', 'confirmed boarding', 'no further action', 'safe']) {
+      expect(preImpMsg.en.toLowerCase()).not.toContain(forbidden);
+      expect(preImpMsg.hinglish.toLowerCase()).not.toContain(forbidden);
+    }
+
+    const preImpTgEn = formatTelegramAlertText({
+      evaluation: preArrivalImpEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'RECOVERY',
+      notifyLevel: 'WATCH',
+      language: 'en',
+    });
+    expect(preImpTgEn).toContain('FOG MODE CONNECTION IMPROVED [LIVE]');
+    expect(preImpTgEn).toContain('has improved since the earlier warning');
+
+    const postArrivalImpEval: RiskEvaluation = {
+      level: 'WATCH',
+      stale: false,
+      reasons: ['TRANSFER_PROGRESS_UNKNOWN', 'WATCH_BUFFER_TIGHT'],
+      dataLabel: 'LIVE',
+      transferState: 'ARRIVED_PROGRESS_UNKNOWN',
+      etaA: { at: '2026-12-17T10:00:00+05:30', provenance: 'observed' },
+      etdB: { at: '2026-12-17T10:35:00+05:30', provenance: 'predicted' },
+      connectionGapMinutes: 35,
+      elapsedSinceArrivalMinutes: 15,
+      timeUntilDepartureMinutes: 20,
+      availableMinutes: 35,
+      evaluatedAt: '2026-12-17T10:15:00+05:30',
+    };
+    const postImpMsg = buildPolicyNotificationText({
+      evaluation: postArrivalImpEval,
+      trainANumber: '12367',
+      trainBNumber: '20801',
+      interchangeStation: 'PNBE',
+      requiredTransferMinutes: 15,
+      alertKind: 'RECOVERY',
+      notifyLevel: 'WATCH',
+    });
+    expect(postImpMsg.en).toContain('20 min remain');
+    expect(postImpMsg.en).toContain('transfer progress is unconfirmed');
+    expect(postImpMsg.hinglish).toContain('20 min bache hain');
+    expect(postImpMsg.hinglish).toContain('transfer progress confirm nahi hai');
+  });
+});
+
+describe('post-arrival passenger guidance', () => {
+  it('uses the profile duration with a 30-minute floor for explanation and recovery wording', () => {
+    for (const [required, remaining, caution] of [
+      [15, 29, true], [25, 30, false], [30, 30, false],
+      [35, 32, true], [35, 35, false], [45, 40, true],
+      [45, 45, false], [60, 50, true], [60, 61, false],
+    ] as const) {
+      const departure = '2026-12-19T12:00:00+05:30';
+      const evaluation: RiskEvaluation = {
+        level: 'SAFE', transferState: 'ARRIVED_PROGRESS_UNKNOWN',
+        etaA: { at: '2026-12-19T10:00:00+05:30', provenance: 'observed' },
+        etdB: { at: departure, provenance: 'predicted' },
+        timeUntilDepartureMinutes: remaining, availableMinutes: 120,
+        evaluatedAt: new Date(Date.parse(departure) - remaining * 60_000).toISOString(),
+        stale: false, dataLabel: 'SIMULATED', reasons: ['TRANSFER_PROGRESS_UNKNOWN'],
+      };
+      const ctx = {
+        evaluation, requiredTransferMinutes: required, trainANumber: '99201',
+        trainBNumber: '99202', interchangeStation: 'PNBE',
+      };
+      expect(buildExplanation(ctx).en.includes('Only ')).toBe(caution);
+      expect(buildExplanation(ctx).hinglish.includes('Ab sirf')).toBe(caution);
+      for (const notifyLevel of ['SAFE', 'WATCH'] as const) {
+        const recovery = { ...ctx, alertKind: 'RECOVERY' as const, notifyLevel };
+        const text = buildPolicyNotificationText(recovery);
+        expect(text.en.includes('Check your platform immediately')).toBe(caution);
+        expect(text.hinglish.includes('Turant platform')).toBe(caution);
+        expect(formatTelegramAlertText({ ...recovery, language: 'en' })).toContain(text.en);
+        expect(formatTelegramAlertText({ ...recovery, language: 'hinglish' })).toContain(text.hinglish);
+      }
+    }
+  });
 });

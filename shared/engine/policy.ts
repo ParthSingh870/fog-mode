@@ -24,6 +24,8 @@ export interface DecideInput {
   ack?: AckRecord | null;
   /** True when at least one non-UNKNOWN episode alert was actually delivered on the channel */
   hasDeliveredAlertInEpisode?: boolean;
+  /** True when a CRITICAL or AT_RISK warning in the current warning cycle was delivered on channel */
+  hasDeliveredActionableAlertInEpisode?: boolean;
   /** Timestamp of the delivered CRITICAL escalation in the active episode (anchors reminders) */
   criticalDeliveredAt?: string;
   config?: Partial<PolicyConfig>;
@@ -123,6 +125,12 @@ function ensureEpisode(state: AlertState): string {
   state.episodeActive = true;
   state.escalationSeq = 0;
   state.channelNotifiedInEpisode = false;
+  state.actionableWarningNotifiedInEpisode = false;
+  state.actionableWarningSeq = 0;
+  state.lastImprovementActionableSeq = undefined;
+  state.lastImprovementEscalationSeq = undefined;
+  state.lastImprovementAt = undefined;
+  state.improvementSeq = 0;
   state.missedEstimatedNotifiedInEpisode = false;
   state.missedConfirmedNotifiedInEpisode = false;
   state.reminders = 0;
@@ -274,6 +282,38 @@ export function decide(input: DecideInput): PolicyDecision {
     // Preserve previous confirmedLevel; never treat UNKNOWN as recovery
     next.confirmedLevel = prev.confirmedLevel;
 
+    if (ev.reasons.includes('B_DEPARTED_OUTCOME_UNKNOWN')) {
+      if (prev.departureOutcomeUnknownNotified) {
+        return {
+          action: 'NONE',
+          shouldNotify: false,
+          episodeKey: prev.episodeId,
+          reason: 'DEPARTURE_OUTCOME_UNKNOWN_ALREADY_NOTIFIED',
+          isFreshUpdate: false,
+          nextState: next,
+        };
+      }
+
+      const nextUnknownSeq = (prev.unknownNoticeSeq ?? 0) + 1;
+      next.unknownNoticeSeq = nextUnknownSeq;
+      next.unknownNoticeActive = true;
+      next.departureOutcomeUnknownNotified = true;
+      next.staleNotified = true;
+      next.lastUnknownNotifiedAt = input.now;
+      const scope = prev.episodeId ?? 'pre';
+      return {
+        action: 'NOTIFY_STALE',
+        shouldNotify: true,
+        alertKind: 'UNKNOWN_NOTICE',
+        notifyLevel: 'UNKNOWN',
+        episodeKey: prev.episodeId ?? scope,
+        notificationKey: `UNKNOWN:${scope}:${nextUnknownSeq}`,
+        reason: 'B_DEPARTED_OUTCOME_UNKNOWN',
+        isFreshUpdate: false,
+        nextState: next,
+      };
+    }
+
     const targetIso = input.interchangeTargetIso ?? ev.etaA?.at ?? input.scheduledArrivalA;
     const targetMs = parseMs(targetIso);
     const minsUntilInterchange =
@@ -327,11 +367,26 @@ export function decide(input: DecideInput): PolicyDecision {
   }
 
   // Trustworthy non-UNKNOWN data clears active UNKNOWN gate
-  next.unknownNoticeActive = false;
-  next.staleNotified = false;
+  if (!ev.stale) {
+    next.unknownNoticeActive = false;
+    next.staleNotified = false;
+  }
 
-  // 4. Handle disproved MISSED_ESTIMATED when newer evidence shows connecting train is NOT missed
+  // 4. Handle disproved MISSED_ESTIMATED only when fresh non-stale evidence shows connecting train is NOT missed
   if (prev.missedEstimatedNotifiedInEpisode && ev.level !== 'MISSED') {
+    if (ev.stale || !isFreshUpdate) {
+      next.unknownNoticeActive = prev.unknownNoticeActive;
+      next.staleNotified = prev.staleNotified;
+      return {
+        action: 'NONE',
+        shouldNotify: false,
+        episodeKey: prev.episodeId,
+        reason: 'CACHED_READ_NO_CLEARANCE',
+        isFreshUpdate: false,
+        nextState: next,
+      };
+    }
+
     const ep = ensureEpisode(next);
     const nextEsc = (next.escalationSeq ?? 0) + 1;
     next.escalationSeq = nextEsc;
@@ -357,8 +412,23 @@ export function decide(input: DecideInput): PolicyDecision {
     };
   }
 
-  // 5. Handle MISSED_ESTIMATED (immediate cautious alert, keeps journey ACTIVE)
+  // 5. Handle MISSED_ESTIMATED (immediate cautious alert on fresh non-stale evidence; keeps journey ACTIVE)
   if (ev.level === 'MISSED' && ev.missedCertainty === 'ESTIMATED') {
+    if (ev.stale || !isFreshUpdate) {
+      next.unknownNoticeActive = prev.unknownNoticeActive;
+      next.staleNotified = prev.staleNotified;
+      return {
+        action: 'NONE',
+        shouldNotify: false,
+        episodeKey: prev.episodeId,
+        reason: prev.missedEstimatedNotifiedInEpisode
+          ? 'ESTIMATED_MISSED_ALREADY_NOTIFIED'
+          : 'CACHED_READ_NO_ESTIMATED_MISS',
+        isFreshUpdate: false,
+        nextState: next,
+      };
+    }
+
     clearPendingCounts(next);
     const ep = ensureEpisode(next);
     next.confirmedLevel = 'MISSED';
@@ -447,6 +517,8 @@ export function decide(input: DecideInput): PolicyDecision {
 
       next.lastNotifiedLevel = 'CRITICAL';
       next.lastNotifiedAt = input.now;
+      next.actionableWarningNotifiedInEpisode = true;
+      next.actionableWarningSeq = (prev.actionableWarningSeq ?? 0) + 1;
       recordLevelCooldown(next, 'CRITICAL', input.now);
       return {
         action: 'NOTIFY',
@@ -515,6 +587,8 @@ export function decide(input: DecideInput): PolicyDecision {
 
       next.lastNotifiedLevel = 'AT_RISK';
       next.lastNotifiedAt = input.now;
+      next.actionableWarningNotifiedInEpisode = true;
+      next.actionableWarningSeq = (prev.actionableWarningSeq ?? 0) + 1;
       recordLevelCooldown(next, 'AT_RISK', input.now);
       return {
         action: 'NOTIFY',
@@ -654,6 +728,8 @@ export function decide(input: DecideInput): PolicyDecision {
         if (prev.reminders === 0 && elapsedMinutes >= cfg.firstCriticalReminderMinutes) {
           next.reminders = 1;
           next.lastReminderAt = input.now;
+          next.actionableWarningNotifiedInEpisode = true;
+          next.actionableWarningSeq = Math.max(prev.actionableWarningSeq ?? 0, 1);
           return {
             action: 'REMIND_CRITICAL',
             shouldNotify: true,
@@ -670,6 +746,8 @@ export function decide(input: DecideInput): PolicyDecision {
         if (prev.reminders === 1 && elapsedMinutes >= cfg.secondCriticalReminderMinutes) {
           next.reminders = 2;
           next.lastReminderAt = input.now;
+          next.actionableWarningNotifiedInEpisode = true;
+          next.actionableWarningSeq = Math.max(prev.actionableWarningSeq ?? 0, 1);
           return {
             action: 'REMIND_CRITICAL',
             shouldNotify: true,
@@ -754,7 +832,14 @@ export function decide(input: DecideInput): PolicyDecision {
     const ep = prev.episodeId ?? 'ep_1';
     const shouldSendRecovery = Boolean(prev.episodeActive) && hasDeliveredInEpisode;
     next.episodeActive = false;
+    next.escalationSeq = 0;
     next.channelNotifiedInEpisode = false;
+    next.actionableWarningNotifiedInEpisode = false;
+    next.actionableWarningSeq = 0;
+    next.lastImprovementActionableSeq = undefined;
+    next.lastImprovementEscalationSeq = undefined;
+    next.lastImprovementAt = undefined;
+    next.improvementSeq = 0;
     next.missedEstimatedNotifiedInEpisode = false;
     next.missedConfirmedNotifiedInEpisode = false;
     next.reminders = 0;
@@ -787,7 +872,58 @@ export function decide(input: DecideInput): PolicyDecision {
     };
   }
 
-  // Intermediate step-down (e.g., CRITICAL -> AT_RISK/WATCH or AT_RISK -> WATCH): update confirmedLevel silently
+  if (worstRecoveryTarget === 'WATCH') {
+    const ep = prev.episodeId ?? 'ep_1';
+    const legacyEligibleWithoutSeq =
+      prev.actionableWarningSeq === undefined &&
+      prev.lastImprovementActionableSeq === undefined &&
+      (prev.lastNotifiedLevel === 'CRITICAL' ||
+        prev.lastNotifiedLevel === 'AT_RISK' ||
+        (prev.lastNotifiedLevel === undefined &&
+          Boolean(prev.episodeActive) &&
+          hasDeliveredInEpisode &&
+          (prev.confirmedLevel === 'CRITICAL' || prev.confirmedLevel === 'AT_RISK')));
+
+    const actionableSeq = prev.actionableWarningSeq ?? (legacyEligibleWithoutSeq ? 1 : 0);
+    const hasNotifiedActionableCycle =
+      actionableSeq > (prev.lastImprovementActionableSeq ?? 0) || legacyEligibleWithoutSeq;
+    const hasDeliveredActionable =
+      input.hasDeliveredActionableAlertInEpisode !== undefined
+        ? input.hasDeliveredActionableAlertInEpisode
+        : hasDeliveredInEpisode;
+
+    if (Boolean(prev.episodeActive) && hasNotifiedActionableCycle && hasDeliveredActionable) {
+      const nextImpSeq = (prev.improvementSeq ?? 0) + 1;
+      next.actionableWarningNotifiedInEpisode = true;
+      next.actionableWarningSeq = actionableSeq;
+      next.improvementSeq = nextImpSeq;
+      next.lastImprovementActionableSeq = actionableSeq;
+      next.lastImprovementEscalationSeq = prev.escalationSeq ?? 0;
+      next.lastImprovementAt = input.now;
+      return {
+        action: 'NOTIFY_RECOVERY',
+        shouldNotify: true,
+        alertKind: 'RECOVERY',
+        notifyLevel: 'WATCH',
+        episodeKey: ep,
+        notificationKey: `RECOVERY:${ep}:WATCH:${nextImpSeq}`,
+        reason: 'CONFIRMED_IMPROVEMENT_TO_WATCH',
+        isFreshUpdate: true,
+        nextState: next,
+      };
+    }
+
+    return {
+      action: 'NONE',
+      shouldNotify: false,
+      episodeKey: prev.episodeId,
+      reason: 'CONFIRMED_IMPROVEMENT_TO_WATCH_NO_ELIGIBLE_WARNING',
+      isFreshUpdate: true,
+      nextState: next,
+    };
+  }
+
+  // Intermediate step-down to AT_RISK (CRITICAL -> AT_RISK): still actionable, update silently
   return {
     action: 'NONE',
     shouldNotify: false,

@@ -81,13 +81,27 @@ test('authenticated GET only on demand; scheduled backups are qualified, arrival
   const html = render(await api.alternatives(j, signal));
   assert.match(html, /Timetable only/);
   assert.match(html, /running status unverified/);
+  assert.match(html, /prov-pill scheduled/);
+  assert.match(html, /risk-badge risk-UNKNOWN/);
+  assert.doesNotMatch(html, /risk-badge risk-SAFE/);
+  assert.match(html, /SAFE margin · unverified/);
   assert.match(html, /45 min 30 s spare after buffer/);
   assert.match(html, /19 min 30 s buffer/);
-  assert.match(html, /calculated margin/);
   assert.match(html, /Time unavailable/);
   assert.match(html, /Seat availability not verified/);
   assert.match(html, /120 s/);
   assert.ok(!html.includes(token));
+
+  // Predicted option preserves its live provenance pill and SAFE tier badge.
+  const predicted: Alternatives = {
+    ...r,
+    alternatives: [{ ...r.alternatives[0]!, provenance: 'predicted', reasons: ['MARGIN_SAFE', 'DEPARTURE_PREDICTED'] }],
+  };
+  const liveHtml = render(predicted);
+  assert.match(liveHtml, /prov-pill predicted[^>]*>Predicted/);
+  assert.match(liveHtml, /risk-badge risk-SAFE/);
+  assert.match(liveHtml, /calculated margin/);
+  assert.doesNotMatch(liveHtml, /Timetable only/);
   assert.equal(transport.mock.callCount(), 2);
   await assert.rejects(api.alternatives({ ...j }, signal), /access unavailable/);
 });
@@ -136,6 +150,32 @@ test('predicted next-day departure, destination provenance and invalidation at n
   assert.doesNotMatch(render(r), /Timetable only/);
   assert.equal(superseded(r, { evaluatedAt:at('20:01') } as RiskEvaluation), true);
   assert.equal(superseded(r, { evaluatedAt:at('20:00') } as RiskEvaluation), false);
+});
+
+test('read-time projections invalidate obsolete alternatives without treating the projection clock as new evidence', async t => {
+  const { j, r } = await session(t);
+  const risk = {
+    evaluatedAt: r.evaluatedAt,
+    projectedAt: at('20:05'),
+    level: 'CRITICAL',
+    stale: false,
+  } as RiskEvaluation;
+  assert.equal(superseded(r, risk), false, 'projectedAt alone must not invalidate a valid result');
+  assert.equal(superseded(r, { ...risk, projectedAt: at('20:06') }), false,
+    'equivalent projections must not cause repeated invalidation');
+
+  const unknownProjection: RiskEvaluation = {
+    ...risk, level: 'UNKNOWN', reasons: ['DEPARTURE_DUE_UNCONFIRMED'],
+  };
+  assert.equal(searchEligible('ACTIVE', unknownProjection), false);
+  assert.equal(superseded(r, unknownProjection), true,
+    'an eligible ACTIVE result cannot survive a legitimate UNKNOWN projection');
+
+  const safeProjection: RiskEvaluation = { ...risk, level: 'SAFE' };
+  assert.equal(superseded(r, safeProjection), true, 'loss of ACTIVE alternatives eligibility invalidates the result');
+  assert.equal(superseded(r, unknownProjection, 'RESOLVED_MISSED_CONFIRMED'), false,
+    'the backend terminal search window remains status-eligible');
+  assert.equal(j.dataMode, 'SIMULATED');
 });
 
 test('single flight, abort even with late transport response, no automatic retry and cooldown', async t => {

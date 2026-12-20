@@ -142,7 +142,7 @@ test('assumption-only model: forecasts and held-out actuals cannot change earlie
   assert.equal(later.at(-1)!.fogMode.etaA?.at, new Date(at('23:49')).toISOString());
   const report = historical(f.input, undefined, true);
   const c = report.reconstruction!.comparison!;
-  assert.equal(c.decisions.length, 4);
+  assert.equal(c.decisions.length, 5);
   assert.equal(c.cases, 5);
   assert.equal(report.archivedForecastMetrics, null);
   a.data.route[1]!.predictedArrival = at('23:58');

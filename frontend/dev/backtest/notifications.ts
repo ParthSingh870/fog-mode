@@ -4,7 +4,7 @@ import type { RiskLevel } from '../../../shared/types';
 import type { AssessmentFrame } from '../../src/replay/engine';
 
 export const warningLevels: RiskLevel[] = ['AT_RISK', 'CRITICAL', 'MISSED'];
-export const strategies = ['naive', 'marginOnly', 'fogMode', 'policy'] as const;
+export const strategies = ['naive', 'marginOnly', 'fixedBuffer10', 'fogMode', 'policy'] as const;
 export type Strategy = typeof strategies[number];
 export type Check = { at: string } & Record<Exclude<Strategy, 'policy'>, RiskLevel>;
 export function category(event: Notice) {
@@ -39,8 +39,11 @@ export function compareDecisions(frames: AssessmentFrame[], checks: Check[]) {
   return {
     policyTrace: trace,
     decisions: {
-      naive: immediate(checks, 'naive'), marginOnly: immediate(checks, 'marginOnly'),
-      fogMode: immediate(checks, 'fogMode'), policy: events,
+      naive: immediate(checks, 'naive'),
+      marginOnly: immediate(checks, 'marginOnly'),
+      fixedBuffer10: immediate(checks, 'fixedBuffer10'),
+      fogMode: immediate(checks, 'fogMode'),
+      policy: events,
     },
   };
 }
