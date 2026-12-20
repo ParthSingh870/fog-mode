@@ -8,7 +8,7 @@ During winter fog, your train is 33 minutes late. What if your connecting train 
 
 **Team NeuralNexus** · Simulated demo · AWS services tested locally
 
-[Try the replay](#try-the-replay) · [Architecture](#architecture) · [Local AWS proof](#local-aws-proof) · [Results](#results) · [Limitations](#limitations)
+[Watch the demo (2:45)](https://youtu.be/8NbyDquJuCs) · [Try the replay](#try-the-replay) · [Architecture](#architecture) · [Local AWS proof](#local-aws-proof) · [Results](#results) · [Limitations](#limitations)
 
 ## One connection, two answers
 
