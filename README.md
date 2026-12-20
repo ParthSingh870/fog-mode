@@ -1,10 +1,22 @@
 # Fog Mode — Connection Intelligence
 
-Fog Mode tracks both trains in a connection and tells passengers when to act. A late first train may still leave enough time if the second train is delayed too.
+Fog Mode tracks both trains in a railway connection and tells passengers when to act. Built by **Team NeuralNexus** for **AWS Winter Hacks 2026**.
 
-Built by **Team NeuralNexus** for **AWS Winter Hacks 2026**.
+## 1. 60-Second Overview
 
-**Try the simulated replay** from the repository root with Node 22.14.0 and npm 10. No API keys or Docker are needed.
+- **The Real-World Problem:** During winter fog across Northern India, long-distance trains frequently lose or recover time over multi-hour runs. Passengers transferring at a junction often see isolated rolling delay numbers in the middle of the night and have to guess whether their connection is safe, tight, or lost.
+- **Why Tracking Only Train A Misleads:** A single-train tracker causes **false panic** when Train A is late but connecting Train B is also delayed—and **false reassurance** when stale updates, unconfirmed predictions, or physical transfer needs (luggage, family, senior mobility) shrink an apparently positive paper gap.
+- **How Fog Mode Evaluates Connections:** Fog Mode jointly monitors incoming Train A and connecting Train B in `+05:30` IST, applies the passenger's transfer requirement (`15–45` min presets or `1–240` min custom), adds provenance and horizon uncertainty buffers, fails closed to `UNKNOWN` when evidence is stale (`> 15` min) or incomplete, and uses a stateful alert policy rather than raw single-train delay thresholds.
+- **Simulated Patna Replay Example (`SIM-A7 -> SIM-B8 @ PNBE`, `SIMULATED`):**
+  - **09:33 IST decision:** Train A arrives `33` minutes late (`09:33` vs. scheduled `09:00`). A **Naive tracker** comparing against Train B's scheduled `09:52` departure alerts **CRITICAL**, while **Fog Mode** uses Train B's latest upstream delay (`10:16` IST estimated departure at `09:33`) and classifies the connection as **WATCH**.
+  - **Final observed simulated transfer gap (`33` minutes, `09:33` arrival -> `10:06` IST final observed departure):** The same two trains yield opposite outcomes by passenger profile—a **Luggage** transfer (`25` min needed) finishes with **`+8` minutes**, whereas a **Senior** transfer (`35` min needed) finishes at **`-2` minutes**.
+  - *Note:* Simulated replay outcomes model reconstructed timings and do **not** guarantee real-world boarding or physical station transfer.
+
+---
+
+## 2. Try the Simulated Replay (Quick Start)
+
+Run the simulated replay from the repository root with Node 22.14.0 and npm 10. No API keys or Docker are needed.
 
 ```sh
 npm ci
@@ -13,20 +25,6 @@ npm --prefix frontend run dev
 ```
 
 Open [Interactive Replay](http://127.0.0.1:5173/#replay) and compare the two methods as the second train’s departure changes. If Vite prints a different address, append `/#replay` to that address. Stop Vite with Ctrl+C before starting the continuous demo in section 10.
-
----
-
-## 1. Real-World Problem
-
-During winter fog across Northern India, long-distance trains frequently lose or recover time across multi-hour runs. When a passenger transfers from an incoming train onto a connecting train at a junction, ordinary railway trackers give rolling delay figures in isolation—forcing travelers to guess in the middle of the night whether they are still safe, need to rush across platforms, or should book an alternative train before it sells out or departs.
-
----
-
-## 2. Why Tracking Only One Train Is Insufficient
-
-Monitoring only incoming Train A breaks in both directions:
-- **False Panic:** If Train A is 40 minutes late, a single-train tracker warns the connection is lost—even when connecting Train B is *also* 40 minutes late and the true transfer window remains intact.
-- **False Reassurance:** If both trains have raw margin on paper, stale updates, predicted (rather than observed) arrival times, or a passenger’s physical mobility needs (e.g., family luggage or senior assistance) still turn a narrow gap into a missed connection.
 
 ---
 
@@ -102,7 +100,15 @@ flowchart TD
 
 ---
 
-## 8. AWS Service Mapping (Local proof and SAM template)
+## 8. AWS Architecture & Execution Reality
+
+Fog Mode separates its local development runtime, local AWS emulation proof, and SAM deployment definition:
+
+- **In-Memory Simulated Demo (Modes A–C):** `npm run dev:stack -- --seed` + Vite (`127.0.0.1:3001` / `5173`) and `#replay` run entirely in memory with `SIMULATED` data—zero Docker, AWS emulation, or API keys required.
+- **LocalStack & DynamoDB Local Proof (Mode E):** `npm run aws:proof`, `npm run test:ddb`, and `npm run test:localstack` execute real AWS SDK v3 calls against local Docker emulators (`DynamoDB Local` on `127.0.0.1:8000` and `LocalStack` on `127.0.0.1:4566`).
+- **SAM Infrastructure Definition:** [template.yaml](template.yaml) defines the serverless stack (`FogModeTable`, `FogMonitorQueue`, `FogMonitorDLQ`, `FogModeApiFunction`, `FogModeMonitorTickFunction`, `FogMonitorSchedule`, `FogMonitorSchedulerRole`) and passes `sam validate --lint --region us-east-1`.
+- **Components Implemented Locally:** The Lambda-compatible handlers (`backend/handlers/api.ts` and `backend/handlers/monitorTick.ts`) bundle via `npm run build:lambdas` (`esbuild`) and are invoked locally by the Node HTTP dev/API server and `sqsPoller.ts`. Separate local background workers handle outbox notification delivery (`outboxService.ts`) and Telegram Bot API `getUpdates` polling/commands (`telegramWorker.ts`).
+- **Actual AWS Cloud Deployment Status:** **Not deployed.** Fog Mode has not been deployed to a live AWS cloud account; no live cloud API Gateway, Lambda, DynamoDB, SQS, or EventBridge execution or billing has been run.
 
 | AWS Component (`template.yaml`) | Responsibility | Current Execution Reality |
 |---|---|---|
@@ -112,7 +118,7 @@ flowchart TD
 | **Amazon DynamoDB** | Single-table (`PK/SK`, `GSI1` for due journeys & sparse outbox, `ttl`), atomic transactions & budget reserve locks | Executed on **DynamoDB Local** (`127.0.0.1:8000`) |
 | **Amazon API Gateway** | REST endpoints & CORS headers (`GET, POST, OPTIONS`), SHA-256 `tokenHash` + header-only auth on mutations/notifications/alternatives | Declared in `template.yaml`; served locally via Node HTTP (`127.0.0.1:3001`) or `sam local start-api` (`127.0.0.1:3000`) |
 
-> Fog Mode runs locally against `DynamoDB Local` and `LocalStack` and has **not** been deployed to a live AWS cloud account. See [docs/aws-architecture.md](docs/aws-architecture.md) and [docs/aws-cost-estimate.md](docs/aws-cost-estimate.md).
+> See [docs/aws-architecture.md](docs/aws-architecture.md) and [docs/aws-cost-estimate.md](docs/aws-cost-estimate.md) for architecture details and pricing formulas.
 
 ---
 
